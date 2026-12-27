@@ -43,12 +43,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.smhasnan.openvpn.config.ProfileSummary
+import com.smhasnan.openvpn.ui.components.BrandMark
 import com.smhasnan.openvpn.ui.components.DeleteProfileDialog
 import com.smhasnan.openvpn.ui.components.EmojiPickerDialog
 import com.smhasnan.openvpn.ui.components.EmptyState
@@ -96,7 +98,6 @@ fun ProfilesScreen(
     ) {
         item {
             ScreenHeader(
-                eyebrow = "Library",
                 title = "Profiles",
                 subtitle = if (profiles.isEmpty()) {
                     "Import your first OpenVPN profile"
@@ -107,9 +108,9 @@ fun ProfilesScreen(
                     Button(
                         onClick = onImport,
                         enabled = !importing,
-                        shape = RoundedCornerShape(50),
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                        modifier = Modifier.height(42.dp),
+                        shape = RoundedCornerShape(Dimens.ControlRadius),
+                        contentPadding = PaddingValues(horizontal = 14.dp),
+                        modifier = Modifier.height(40.dp),
                     ) {
                         if (importing) {
                             CircularProgressIndicator(
@@ -124,7 +125,7 @@ fun ProfilesScreen(
                                 contentDescription = null,
                                 modifier = Modifier.size(18.dp),
                             )
-                            Spacer(Modifier.width(6.dp))
+                            Spacer(Modifier.width(4.dp))
                         }
                         Text(
                             text = if (importing) "Importing" else "Import",
@@ -139,8 +140,9 @@ fun ProfilesScreen(
             item {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(50),
-                    color = MaterialTheme.colorScheme.surfaceContainer,
+                    shape = RoundedCornerShape(Dimens.ControlRadius),
+                    color = MaterialTheme.colorScheme.surface,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 ) {
                     Row(
                         modifier = Modifier.padding(horizontal = 14.dp),
@@ -185,12 +187,11 @@ fun ProfilesScreen(
             item {
                 SectionCard {
                     EmptyState(
-                        icon = { ProfileAvatar(emoji = "🛡️", size = 52.dp) },
+                        icon = { BrandMark(size = 30.dp) },
                         title = "No profiles yet",
                         message = "Import one or more .ovpn files to get started. Include external certificate or key files in the same picker.",
                         actionLabel = if (importing) "Importing…" else "Import .ovpn",
                         onAction = if (importing) null else onImport,
-                        iconBackground = false,
                     )
                 }
             }
@@ -198,12 +199,18 @@ fun ProfilesScreen(
             item {
                 SectionCard {
                     EmptyState(
-                        icon = { ProfileAvatar(emoji = "🔎", size = 52.dp) },
+                        icon = {
+                            Icon(
+                                imageVector = Icons.Filled.Search,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(26.dp),
+                            )
+                        },
                         title = "No matches",
                         message = "No profile matches “$query”.",
                         actionLabel = "Clear search",
                         onAction = { query = "" },
-                        iconBackground = false,
                     )
                 }
             }
@@ -265,26 +272,24 @@ private fun ProfileCard(
 ) {
     var menuOpen by remember { mutableStateOf(false) }
     val scheme = MaterialTheme.colorScheme
-    val dark = scheme.background.luminanceCompat() < 0.5f
-    val selectedContainer = scheme.primaryContainer.copy(alpha = if (dark) 0.5f else 0.35f)
 
     Surface(
         modifier = Modifier
             .fillMaxWidth()
+            .clip(RoundedCornerShape(Dimens.CardRadius))
             .clickable(onClick = onSelect),
-        shape = RoundedCornerShape(18.dp),
-        color = if (selected) selectedContainer else scheme.surface,
-        border = if (selected) {
-            BorderStroke(1.dp, scheme.primary.copy(alpha = 0.55f))
-        } else {
-            null
-        },
+        shape = RoundedCornerShape(Dimens.CardRadius),
+        color = scheme.surface,
+        border = BorderStroke(
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) scheme.primary else scheme.outlineVariant,
+        ),
     ) {
         Row(
             modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 2.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ProfileAvatar(profile.emoji, size = 46.dp, selected = selected)
+            ProfileAvatar(profile.emoji, size = 42.dp, selected = selected)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
@@ -360,10 +365,4 @@ private fun authModeLabel(profile: ProfileSummary): String = when {
     !profile.metadata.autologin -> "Requires sign-in"
     profile.metadata.privateKeyPasswordRequired -> "Private key password"
     else -> "Certificate"
-}
-
-private fun Color.luminanceCompat(): Float {
-    fun channel(value: Float): Float =
-        if (value <= 0.03928f) value / 12.92f else ((value + 0.055f) / 1.055f).let { it * it * it }
-    return 0.2126f * channel(red) + 0.7152f * channel(green) + 0.0722f * channel(blue)
 }

@@ -23,7 +23,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import com.smhasnan.openvpn.ui.components.BrandMark
@@ -43,11 +42,7 @@ fun LockScreen(
     Box(
         modifier = modifier
             .fillMaxSize()
-            .background(
-                Brush.verticalGradient(
-                    listOf(colors.background, colors.surfaceContainer, colors.background),
-                ),
-            )
+            .background(colors.background)
             .padding(horizontal = Dimens.ScreenPadding, vertical = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -55,18 +50,18 @@ fun LockScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
             modifier = Modifier
-                .widthIn(max = 420.dp)
+                .widthIn(max = 400.dp)
                 .fillMaxWidth(),
         ) {
             Box(
                 modifier = Modifier
-                    .size(78.dp)
+                    .size(72.dp)
                     .background(colors.surfaceContainer, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
-                BrandMark(size = 52.dp)
+                BrandMark(size = 42.dp)
             }
-            Spacer(Modifier.height(22.dp))
+            Spacer(Modifier.height(20.dp))
             Text(
                 "App locked",
                 style = MaterialTheme.typography.headlineMedium,
@@ -79,7 +74,7 @@ fun LockScreen(
                 color = colors.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
                 "An active VPN continues to run while this screen is locked.",
                 style = MaterialTheme.typography.bodySmall,
@@ -99,7 +94,7 @@ fun LockScreen(
                 Spacer(Modifier.height(16.dp))
                 OutlinedButton(
                     onClick = onOpenSecuritySettings,
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(Dimens.ControlRadius),
                 ) {
                     Text(
                         "Open security settings",
@@ -107,14 +102,14 @@ fun LockScreen(
                     )
                 }
             } else {
-                Spacer(Modifier.height(26.dp))
+                Spacer(Modifier.height(24.dp))
                 Button(
                     onClick = onUnlock,
                     enabled = !authenticating,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(Dimens.PrimaryActionHeight),
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(Dimens.ControlRadius),
                 ) {
                     Icon(
                         Icons.Filled.Lock,

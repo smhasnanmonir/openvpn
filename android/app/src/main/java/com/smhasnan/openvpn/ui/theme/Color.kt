@@ -3,79 +3,45 @@ package com.smhasnan.openvpn.ui.theme
 import androidx.compose.ui.graphics.Color
 
 // ---------------------------------------------------------------------------
-// Brand and hero palette
-//
-// "Playful garden": a vivid spring-green hero with a fresh mint accent, warm
-// amber and coral support tones. The hero owns the attention; everything else
-// stays calm and neutral.
+// Neutral surfaces with one calm blue accent. The palette stays quiet so the
+// connection state and the primary action are the only things that stand out.
 // ---------------------------------------------------------------------------
 
-val HeroTop = Color(0xFF0D4034)
-val HeroBottom = Color(0xFF12996B)
-val HeroAccent = Color(0xFF9BF0C7)
-val HeroText = Color(0xFFF4FFF8)
-val HeroMuted = Color(0xFFBCE3CF)
-val HeroLine = Color(0xFF2E6B55)
-val HeroDanger = Color(0xFFFF9F8A)
+// Light
+val LightBackground = Color(0xFFF6F7F9)
+val LightSurface = Color(0xFFFFFFFF)
+val LightSurfaceMuted = Color(0xFFF1F3F6)
+val LightSurfaceHigh = Color(0xFFE9ECF1)
+val LightText = Color(0xFF111827)
+val LightTextMuted = Color(0xFF667085)
+val LightLine = Color(0xFFE4E7EC)
+val LightLineStrong = Color(0xFFD0D5DD)
+val LightAccent = Color(0xFF2563EB)
+val LightAccentSoft = Color(0xFFE6EEFD)
+val LightAccentInk = Color(0xFF0F2E6B)
 
-// ---------------------------------------------------------------------------
-// Light neutrals
-// ---------------------------------------------------------------------------
+// Dark
+val DarkBackground = Color(0xFF0D1117)
+val DarkSurface = Color(0xFF151B23)
+val DarkSurfaceMuted = Color(0xFF1C2430)
+val DarkSurfaceHigh = Color(0xFF232D3A)
+val DarkText = Color(0xFFE6EDF3)
+val DarkTextMuted = Color(0xFF9AA6B6)
+val DarkLine = Color(0xFF2A3441)
+val DarkAccent = Color(0xFF7AA2FF)
+val DarkAccentSoft = Color(0xFF1D3768)
+val DarkAccentInk = Color(0xFFDCE8FF)
 
-val Paper = Color(0xFFF7F9F4)
-val Cloud = Color(0xFFFFFFFF)
-val Ink = Color(0xFF11241E)
-val InkMuted = Color(0xFF587268)
-val Line = Color(0xFFE4ECE6)
-val LineStrong = Color(0xFFC8D9CF)
-val Emerald = Color(0xFF0E8F62)
-val EmeraldSoft = Color(0xFFC9F2DE)
-val EmeraldInk = Color(0xFF06402F)
-
-// ---------------------------------------------------------------------------
-// Dark neutrals
-// ---------------------------------------------------------------------------
-
-val Night = Color(0xFF071410)
-val NightSurface = Color(0xFF0D1B16)
-val NightRaised = Color(0xFF122119)
-val NightHigh = Color(0xFF192B24)
-val NightLine = Color(0xFF24382E)
-val Mist = Color(0xFFEAF7F0)
-val MistMuted = Color(0xFF9FBBAE)
-val Mint = Color(0xFF7CF0BF)
-val MintInk = Color(0xFF03291C)
-val MintContainer = Color(0xFF10513C)
-val MintOnContainer = Color(0xFFDDFBEC)
-
-// ---------------------------------------------------------------------------
-// Status colors (kept stable; used by badges, log rows and banners)
-// ---------------------------------------------------------------------------
-
-val StatusGreen = Color(0xFF189A6C)
-val StatusGreenLight = Color(0xFF6FE3C0)
-val StatusAmber = Color(0xFF9A5F00)
-val StatusAmberLight = Color(0xFFFFC266)
-val StatusRed = Color(0xFFB3261E)
-val StatusRedLight = Color(0xFFFFB4AB)
-val StatusBlue = Color(0xFF2E6FD8)
-val StatusBlueLight = Color(0xFF9EC3FF)
-
-// Darker foreground variants for small uppercase labels on tinted containers in
-// the light theme (WCAG AA for small text, unlike the base status colors).
-val StatusGreenInk = Color(0xFF0B5D45)
-val StatusAmberInk = Color(0xFF7A4A00)
-val StatusRedInk = Color(0xFF9B1C15)
-val StatusBlueInk = Color(0xFF1E40AF)
-
-// ---------------------------------------------------------------------------
-// Legacy aliases kept so older references keep compiling.
-// ---------------------------------------------------------------------------
-
-val DeepInk = Night
-val DeepForest = Emerald
-val MintBright = HeroAccent
-val Sand = Paper
-val Slate = InkMuted
-val Graphite = NightSurface
-val Charcoal = NightRaised
+// Status colors (used by badges, banners and log rows).
+val StatusGreen = Color(0xFF067647)
+val StatusGreenLight = Color(0xFF4CC38A)
+val StatusGreenInk = Color(0xFF05603A)
+val StatusAmber = Color(0xFFB54708)
+val StatusAmberLight = Color(0xFFE3B341)
+val StatusAmberInk = Color(0xFF93370D)
+val StatusRed = Color(0xFFB42318)
+val StatusRedLight = Color(0xFFFF8A7A)
+val StatusRedInk = Color(0xFF912018)
+val StatusBlue = Color(0xFF2563EB)
+val StatusBlueLight = Color(0xFF9EC0FF)
+val StatusBlueInk = Color(0xFF1D4ED8)

@@ -109,23 +109,18 @@ private fun ProfileSwitchRow(
         onClick = onClick,
         enabled = enabled,
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
-        color = if (selected) {
-            scheme.primaryContainer.copy(alpha = 0.45f)
-        } else {
-            scheme.surfaceContainerLow
-        },
-        border = if (selected) {
-            BorderStroke(1.dp, scheme.primary.copy(alpha = 0.5f))
-        } else {
-            null
-        },
+        shape = RoundedCornerShape(12.dp),
+        color = scheme.surface,
+        border = BorderStroke(
+            if (selected) 1.5.dp else 1.dp,
+            if (selected) scheme.primary else scheme.outlineVariant,
+        ),
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            ProfileAvatar(profile.emoji, size = 40.dp, selected = selected)
+            ProfileAvatar(profile.emoji, size = 38.dp, selected = selected)
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(

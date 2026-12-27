@@ -182,7 +182,7 @@ fun SplitTunnelScreen(
             Column(modifier = Modifier.weight(1f)) {
                 Text(
                     text = "Per-app routing",
-                    style = MaterialTheme.typography.headlineSmall,
+                    style = MaterialTheme.typography.titleLarge,
                     color = MaterialTheme.colorScheme.onBackground,
                 )
                 Text(
@@ -382,7 +382,7 @@ fun SplitTunnelScreen(
                     )
                     if (connected) {
                         Spacer(Modifier.height(12.dp))
-                        Button(onClick = onReconnect, shape = RoundedCornerShape(50)) {
+                        Button(onClick = onReconnect, shape = RoundedCornerShape(Dimens.ControlRadius)) {
                             Text("Reconnect now")
                         }
                     }

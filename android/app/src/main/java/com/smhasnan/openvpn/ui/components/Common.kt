@@ -38,7 +38,6 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
@@ -69,23 +68,20 @@ import com.smhasnan.openvpn.vpn.VpnState
 @Composable
 fun BrandMark(modifier: Modifier = Modifier, size: Dp = 26.dp) {
     val primary = MaterialTheme.colorScheme.primary
-    val container = MaterialTheme.colorScheme.primaryContainer
+    val onPrimary = MaterialTheme.colorScheme.onPrimary
     Canvas(modifier.size(size)) {
         val w = this.size.width
         val h = this.size.height
         val shield = Path().apply {
-            moveTo(w * 0.5f, h * 0.04f)
-            lineTo(w * 0.9f, h * 0.22f)
-            lineTo(w * 0.9f, h * 0.5f)
-            cubicTo(w * 0.9f, h * 0.76f, w * 0.72f, h * 0.9f, w * 0.5f, h * 0.98f)
-            cubicTo(w * 0.28f, h * 0.9f, w * 0.1f, h * 0.76f, w * 0.1f, h * 0.5f)
-            lineTo(w * 0.1f, h * 0.22f)
+            moveTo(w * 0.5f, h * 0.05f)
+            lineTo(w * 0.89f, h * 0.22f)
+            lineTo(w * 0.89f, h * 0.5f)
+            cubicTo(w * 0.89f, h * 0.75f, w * 0.72f, h * 0.89f, w * 0.5f, h * 0.96f)
+            cubicTo(w * 0.28f, h * 0.89f, w * 0.11f, h * 0.75f, w * 0.11f, h * 0.5f)
+            lineTo(w * 0.11f, h * 0.22f)
             close()
         }
-        drawPath(
-            path = shield,
-            brush = Brush.verticalGradient(listOf(primary, primary.copy(alpha = 0.7f))),
-        )
+        drawPath(path = shield, color = primary)
         val check = Path().apply {
             moveTo(w * 0.31f, h * 0.5f)
             lineTo(w * 0.44f, h * 0.63f)
@@ -93,8 +89,8 @@ fun BrandMark(modifier: Modifier = Modifier, size: Dp = 26.dp) {
         }
         drawPath(
             path = check,
-            color = container,
-            style = Stroke(width = w * 0.085f, cap = StrokeCap.Round),
+            color = onPrimary,
+            style = Stroke(width = w * 0.09f, cap = StrokeCap.Round),
         )
     }
 }
@@ -103,20 +99,20 @@ fun BrandMark(modifier: Modifier = Modifier, size: Dp = 26.dp) {
 fun ProfileAvatar(
     emoji: String,
     modifier: Modifier = Modifier,
-    size: Dp = 46.dp,
+    size: Dp = 44.dp,
     selected: Boolean = false,
 ) {
     val scheme = MaterialTheme.colorScheme
-    val borderColor = if (selected) scheme.primary else scheme.outlineVariant.copy(alpha = 0.7f)
+    val borderColor = if (selected) scheme.primary else scheme.outlineVariant
     // A custom icon may use two emoji; render those slightly smaller and on one
     // line so they stay inside the circle instead of wrapping or clipping.
     val clusters = EmojiCatalog.clusterCount(emoji).coerceIn(1, 2)
-    val emojiScale = if (clusters > 1) 0.30f else 0.42f
+    val emojiScale = if (clusters > 1) 0.28f else 0.4f
     Box(
         modifier = modifier
             .size(size)
             .clip(CircleShape)
-            .background(scheme.primaryContainer.copy(alpha = 0.55f))
+            .background(scheme.surfaceContainer)
             .border(if (selected) 2.dp else 1.dp, borderColor, CircleShape),
         contentAlignment = Alignment.Center,
     ) {
@@ -136,30 +132,16 @@ fun ProfileAvatar(
 // Headers and sections
 // ---------------------------------------------------------------------------
 
-/**
- * Screen-level header: optional uppercase eyebrow, a title with the brand mark,
- * an optional supporting line, and an optional trailing action.
- */
+/** Screen-level header: a title, an optional short supporting line and action. */
 @Composable
 fun ScreenHeader(
     title: String,
     subtitle: String? = null,
     modifier: Modifier = Modifier,
-    eyebrow: String? = null,
     action: (@Composable () -> Unit)? = null,
 ) {
     Column(modifier = modifier.fillMaxWidth()) {
-        if (eyebrow != null) {
-            Text(
-                text = eyebrow.uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.primary,
-            )
-            Spacer(Modifier.height(6.dp))
-        }
         Row(verticalAlignment = Alignment.CenterVertically) {
-            BrandMark(size = 22.dp)
-            Spacer(Modifier.width(9.dp))
             Text(
                 text = title,
                 style = MaterialTheme.typography.headlineMedium,
@@ -172,7 +154,7 @@ fun ScreenHeader(
             }
         }
         if (subtitle != null) {
-            Spacer(Modifier.height(6.dp))
+            Spacer(Modifier.height(4.dp))
             Text(
                 text = subtitle,
                 style = MaterialTheme.typography.bodyMedium,
@@ -182,27 +164,24 @@ fun ScreenHeader(
     }
 }
 
-/** Small uppercase label that introduces a group of cards. */
+/** Quiet label that introduces a group of cards. */
 @Composable
 fun SectionLabel(text: String, modifier: Modifier = Modifier) {
     Text(
-        text = text.uppercase(),
-        style = MaterialTheme.typography.labelSmall,
+        text = text,
+        style = MaterialTheme.typography.titleSmall,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
         modifier = modifier.padding(start = 4.dp, bottom = 8.dp),
     )
 }
 
-/**
- * Neutral content card. Layering comes from the tonal surface color; a border is
- * only added when a caller explicitly needs one.
- */
+/** Neutral content card: white surface on the grey canvas with a hairline border. */
 @Composable
 fun SectionCard(
     modifier: Modifier = Modifier,
     contentPadding: PaddingValues = PaddingValues(Dimens.CardPadding),
     containerColor: Color = MaterialTheme.colorScheme.surface,
-    border: BorderStroke? = null,
+    border: BorderStroke? = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
     content: @Composable () -> Unit,
 ) {
     Surface(
@@ -221,11 +200,6 @@ fun SectionCard(
 
 /**
  * Key/value line used by diagnostics and connection details.
- *
- * The label keeps its intrinsic width and the value owns the remaining space
- * with right alignment and wrapping. On very narrow layouts the row collapses
- * into a stacked label/value pair so long values (the OpenVPN platform string,
- * the core revision, the app version) never break mid-token.
  */
 @Composable
 fun KeyValueRow(
@@ -239,13 +213,13 @@ fun KeyValueRow(
     BoxWithConstraints(modifier = modifier.fillMaxWidth()) {
         val stacked = maxWidth < 280.dp
         if (stacked) {
-            Column(modifier = Modifier.padding(vertical = 9.dp)) {
+            Column(modifier = Modifier.padding(vertical = 8.dp)) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = value,
                     style = MaterialTheme.typography.bodyMedium,
@@ -258,14 +232,14 @@ fun KeyValueRow(
             }
         } else {
             Row(
-                modifier = Modifier.padding(vertical = 9.dp),
+                modifier = Modifier.padding(vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
                     text = label,
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.widthIn(min = 88.dp),
+                    modifier = Modifier.widthIn(min = 96.dp),
                 )
                 Spacer(Modifier.width(12.dp))
                 Text(
@@ -297,7 +271,7 @@ fun ToggleRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 7.dp),
+            .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -307,7 +281,7 @@ fun ToggleRow(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             if (subtitle != null) {
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -332,9 +306,9 @@ fun LinkRow(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(14.dp))
+            .clip(RoundedCornerShape(10.dp))
             .clickable(onClick = onClick)
-            .padding(vertical = 9.dp),
+            .padding(vertical = 8.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(modifier = Modifier.weight(1f)) {
@@ -344,7 +318,7 @@ fun LinkRow(
                 color = MaterialTheme.colorScheme.onSurface,
             )
             if (subtitle != null) {
-                Spacer(Modifier.height(3.dp))
+                Spacer(Modifier.height(2.dp))
                 Text(
                     text = subtitle,
                     style = MaterialTheme.typography.bodySmall,
@@ -376,7 +350,7 @@ fun DividerLine(modifier: Modifier = Modifier) {
         modifier = modifier
             .fillMaxWidth()
             .height(1.dp)
-            .background(MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f)),
+            .background(MaterialTheme.colorScheme.outlineVariant),
     )
 }
 
@@ -389,11 +363,11 @@ fun StatusBadge(state: VpnState, label: String? = null, modifier: Modifier = Mod
     val (foreground, container) = statusColors(state)
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(50),
+        shape = RoundedCornerShape(8.dp),
         color = container,
     ) {
         Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
@@ -403,7 +377,7 @@ fun StatusBadge(state: VpnState, label: String? = null, modifier: Modifier = Mod
                     .background(foreground, CircleShape),
             )
             Text(
-                text = (label ?: statusLabel(state)).uppercase(),
+                text = label ?: statusLabel(state),
                 style = MaterialTheme.typography.labelSmall,
                 color = foreground,
             )
@@ -416,16 +390,16 @@ fun statusColors(state: VpnState): Pair<Color, Color> {
     val dark = MaterialTheme.colorScheme.background.luminance() < 0.5f
     return when (state) {
         VpnState.CONNECTED -> (if (dark) StatusGreenLight else StatusGreenInk) to
-            (if (dark) Color(0xFF0F3B2D) else Color(0xFFDCF3E9))
+            (if (dark) Color(0xFF12382A) else Color(0xFFE7F6EF))
         VpnState.CONNECTING, VpnState.PREPARING, VpnState.RECONNECTING, VpnState.DISCONNECTING ->
             (if (dark) StatusAmberLight else StatusAmberInk) to
-                (if (dark) Color(0xFF3A2A0C) else Color(0xFFFBEBC9))
+                (if (dark) Color(0xFF3A2C10) else Color(0xFFFDF2E3))
         VpnState.AUTH_FAILED, VpnState.ERROR -> (if (dark) StatusRedLight else StatusRedInk) to
-            (if (dark) Color(0xFF4A1210) else Color(0xFFFADAD6))
+            (if (dark) Color(0xFF431B17) else Color(0xFFFEECEA))
         VpnState.NEEDS_CHALLENGE -> (if (dark) StatusBlueLight else StatusBlueInk) to
-            (if (dark) Color(0xFF122744) else Color(0xFFDCE8FF))
+            (if (dark) Color(0xFF16294B) else Color(0xFFE8F0FE))
         VpnState.DISCONNECTED -> MaterialTheme.colorScheme.onSurfaceVariant to
-            MaterialTheme.colorScheme.surfaceContainerHigh
+            MaterialTheme.colorScheme.surfaceContainer
     }
 }
 
@@ -454,26 +428,28 @@ fun <T> SegmentedOptions(
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .clip(RoundedCornerShape(50))
+            .clip(RoundedCornerShape(Dimens.ControlRadius))
             .background(scheme.surfaceContainer)
-            .padding(4.dp),
-        horizontalArrangement = Arrangement.spacedBy(4.dp),
+            .border(1.dp, scheme.outlineVariant, RoundedCornerShape(Dimens.ControlRadius))
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
     ) {
         options.forEach { option ->
             val isSelected = option == selected
             Surface(
                 onClick = { onSelect(option) },
                 modifier = Modifier.weight(1f),
-                shape = RoundedCornerShape(50),
+                shape = RoundedCornerShape(9.dp),
                 color = if (isSelected) scheme.primary else Color.Transparent,
             ) {
                 Box(
-                    modifier = Modifier.padding(vertical = 9.dp),
+                    modifier = Modifier.padding(vertical = 8.dp, horizontal = 4.dp),
                     contentAlignment = Alignment.Center,
                 ) {
                     Text(
                         text = label(option),
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = FontWeight.SemiBold,
                         color = if (isSelected) scheme.onPrimary else scheme.onSurfaceVariant,
                         maxLines = 1,
                     )
@@ -483,20 +459,20 @@ fun <T> SegmentedOptions(
     }
 }
 
-/** Compact pill used for profile traits such as the authentication mode. */
+/** Compact chip used for profile traits and small metadata. */
 @Composable
 fun MetaChip(text: String, modifier: Modifier = Modifier, emphasized: Boolean = false) {
     val scheme = MaterialTheme.colorScheme
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(50),
-        color = if (emphasized) scheme.primaryContainer else scheme.surfaceContainerHigh,
+        shape = RoundedCornerShape(6.dp),
+        color = if (emphasized) scheme.primaryContainer else scheme.surfaceContainer,
     ) {
         Text(
             text = text,
-            style = MaterialTheme.typography.labelMedium,
+            style = MaterialTheme.typography.labelSmall,
             color = if (emphasized) scheme.onPrimaryContainer else scheme.onSurfaceVariant,
-            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
+            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
         )
     }
 }
@@ -506,7 +482,7 @@ fun SelectedCheck(selected: Boolean, modifier: Modifier = Modifier) {
     if (selected) {
         Box(
             modifier = modifier
-                .size(22.dp)
+                .size(20.dp)
                 .background(MaterialTheme.colorScheme.primary, CircleShape),
             contentAlignment = Alignment.Center,
         ) {
@@ -514,7 +490,7 @@ fun SelectedCheck(selected: Boolean, modifier: Modifier = Modifier) {
                 Icons.Filled.Check,
                 contentDescription = "Selected profile",
                 tint = MaterialTheme.colorScheme.onPrimary,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(13.dp),
             )
         }
     }
@@ -533,16 +509,16 @@ fun StatTile(
     val scheme = MaterialTheme.colorScheme
     Column(
         modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
+            .clip(RoundedCornerShape(10.dp))
             .background(scheme.surfaceContainer)
-            .padding(horizontal = 12.dp, vertical = 11.dp),
+            .padding(horizontal = 12.dp, vertical = 10.dp),
     ) {
         Text(
-            text = label.uppercase(),
+            text = label,
             style = MaterialTheme.typography.labelSmall,
             color = scheme.onSurfaceVariant,
         )
-        Spacer(Modifier.height(5.dp))
+        Spacer(Modifier.height(4.dp))
         Text(
             text = value,
             style = MaterialTheme.typography.titleMedium,
@@ -568,14 +544,14 @@ fun EmptyState(
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 26.dp, horizontal = 8.dp),
+            .padding(vertical = 24.dp, horizontal = 8.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         if (iconBackground) {
             Box(
                 modifier = Modifier
-                    .size(64.dp)
-                    .background(scheme.primaryContainer.copy(alpha = 0.6f), CircleShape),
+                    .size(56.dp)
+                    .background(scheme.surfaceContainer, CircleShape),
                 contentAlignment = Alignment.Center,
             ) {
                 icon()
@@ -583,7 +559,7 @@ fun EmptyState(
         } else {
             icon()
         }
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
         Text(
             text = title,
             style = MaterialTheme.typography.titleLarge,
@@ -600,8 +576,8 @@ fun EmptyState(
             overflow = TextOverflow.Ellipsis,
         )
         if (actionLabel != null && onAction != null) {
-            Spacer(Modifier.height(18.dp))
-            Button(onClick = onAction, shape = RoundedCornerShape(50)) {
+            Spacer(Modifier.height(16.dp))
+            Button(onClick = onAction, shape = RoundedCornerShape(Dimens.ControlRadius)) {
                 Text(actionLabel)
             }
         }
@@ -622,11 +598,11 @@ fun MessageBanner(
     val content = if (isError) scheme.onErrorContainer else scheme.onSecondaryContainer
     Surface(
         modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(Dimens.ControlRadius),
         color = container,
     ) {
         Row(
-            modifier = Modifier.padding(start = 14.dp, top = 12.dp, bottom = 12.dp, end = 8.dp),
+            modifier = Modifier.padding(start = 12.dp, top = 10.dp, bottom = 10.dp, end = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
@@ -646,7 +622,7 @@ fun MessageBanner(
                 TextButton(onClick = onAction) {
                     Text(
                         text = actionLabel,
-                        style = MaterialTheme.typography.labelLarge,
+                        style = MaterialTheme.typography.labelMedium,
                         color = content,
                     )
                 }
@@ -675,21 +651,22 @@ fun <T> FilterPillRow(
 ) {
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(6.dp),
     ) {
         options.forEach { option ->
             val isSelected = option == selected
             val scheme = MaterialTheme.colorScheme
             Surface(
                 onClick = { onSelect(option) },
-                shape = RoundedCornerShape(50),
-                color = if (isSelected) scheme.primary else scheme.surfaceContainer,
+                shape = RoundedCornerShape(8.dp),
+                color = if (isSelected) scheme.primary else scheme.surface,
+                border = if (isSelected) null else BorderStroke(1.dp, scheme.outlineVariant),
             ) {
                 Text(
                     text = label(option),
                     style = MaterialTheme.typography.labelMedium,
                     color = if (isSelected) scheme.onPrimary else scheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 13.dp, vertical = 7.dp),
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
                 )
             }
         }

@@ -1,10 +1,7 @@
 package com.smhasnan.openvpn.ui
 
-import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -16,7 +13,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.KeyboardArrowDown
@@ -28,6 +24,7 @@ import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -41,15 +38,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.graphics.Brush
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.repeatOnLifecycle
@@ -60,20 +53,14 @@ import com.smhasnan.openvpn.ui.components.EmptyState
 import com.smhasnan.openvpn.ui.components.KeyValueRow
 import com.smhasnan.openvpn.ui.components.MessageBanner
 import com.smhasnan.openvpn.ui.components.MetaChip
+import com.smhasnan.openvpn.ui.components.ProfileAvatar
 import com.smhasnan.openvpn.ui.components.ProfileSwitcherSheet
 import com.smhasnan.openvpn.ui.components.ScreenHeader
 import com.smhasnan.openvpn.ui.components.SectionCard
 import com.smhasnan.openvpn.ui.components.SectionLabel
 import com.smhasnan.openvpn.ui.components.StatTile
+import com.smhasnan.openvpn.ui.components.StatusBadge
 import com.smhasnan.openvpn.ui.theme.Dimens
-import com.smhasnan.openvpn.ui.theme.HeroAccent
-import com.smhasnan.openvpn.ui.theme.HeroBottom
-import com.smhasnan.openvpn.ui.theme.HeroDanger
-import com.smhasnan.openvpn.ui.theme.HeroMuted
-import com.smhasnan.openvpn.ui.theme.HeroText
-import com.smhasnan.openvpn.ui.theme.HeroTop
-import com.smhasnan.openvpn.ui.theme.StatusAmberLight
-import com.smhasnan.openvpn.ui.theme.StatusBlueLight
 import com.smhasnan.openvpn.util.ByteFormat
 import com.smhasnan.openvpn.util.DurationFormat
 import com.smhasnan.openvpn.vpn.PortalState
@@ -133,16 +120,15 @@ fun HomeScreen(
         contentPadding = PaddingValues(
             start = Dimens.ScreenPadding,
             end = Dimens.ScreenPadding,
-            top = 12.dp,
+            top = 16.dp,
             bottom = 24.dp,
         ),
-        verticalArrangement = Arrangement.spacedBy(Dimens.SectionGap),
+        verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         item {
             ScreenHeader(
-                eyebrow = "OpenVPN Client",
                 title = "Home",
-                subtitle = "Private by design",
+                subtitle = if (profile == null) null else "Your private connection",
             )
         }
 
@@ -150,7 +136,7 @@ fun HomeScreen(
             if (profile == null) {
                 SectionCard {
                     EmptyState(
-                        icon = { BrandMark(size = 34.dp) },
+                        icon = { BrandMark(size = 30.dp) },
                         title = "No profile yet",
                         message = "Import a .ovpn profile to start a private tunnel to your own OpenVPN server.",
                         actionLabel = if (importing) "Importing…" else "Import profile",
@@ -164,7 +150,7 @@ fun HomeScreen(
                     }
                 }
             } else {
-                ConnectionHero(
+                ConnectionCard(
                     snapshot = snapshot,
                     profile = profile,
                     elapsedMillis = elapsedMillis,
@@ -232,10 +218,6 @@ fun HomeScreen(
 
         if (profile != null && snapshot.state == VpnState.CONNECTED) {
             item {
-                SectionLabel("This session")
-                SessionCard(snapshot = snapshot, elapsedMillis = elapsedMillis)
-            }
-            item {
                 SectionLabel("Connection details")
                 ConnectionDetailsCard(snapshot = snapshot, onReconnect = onReconnect)
             }
@@ -248,20 +230,6 @@ fun HomeScreen(
                 connected = snapshot.state == VpnState.CONNECTED,
                 onRefresh = onRefreshIp,
             )
-        }
-
-        if (profile == null) {
-            item {
-                SectionLabel("About the engine")
-                SectionCard {
-                    Text(
-                        text = "Profiles are parsed by the official OpenVPN 3 Core engine, " +
-                            "encrypted with Android Keystore, and never logged.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
-                }
-            }
         }
     }
 
@@ -284,7 +252,7 @@ fun HomeScreen(
 }
 
 @Composable
-private fun ConnectionHero(
+private fun ConnectionCard(
     snapshot: VpnSnapshot,
     profile: ProfileSummary,
     elapsedMillis: Long,
@@ -295,6 +263,7 @@ private fun ConnectionHero(
     onRespondChallenge: () -> Unit,
     onResumeAfterPortal: () -> Unit,
 ) {
+    val scheme = MaterialTheme.colorScheme
     val paused = snapshot.pausedForPortal
     val connected = snapshot.state == VpnState.CONNECTED && !paused
     val busy = snapshot.state == VpnState.PREPARING ||
@@ -303,282 +272,163 @@ private fun ConnectionHero(
         snapshot.state == VpnState.DISCONNECTING
     val failed = snapshot.state == VpnState.ERROR || snapshot.state == VpnState.AUTH_FAILED
 
-    Box(
-        modifier = Modifier
-            .fillMaxWidth()
-            .clip(RoundedCornerShape(30.dp))
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(HeroTop, HeroBottom),
-                ),
-            )
-            .padding(22.dp),
-    ) {
-        Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Row(
-                    modifier = Modifier
-                        .weight(1f)
-                        .clip(RoundedCornerShape(14.dp))
-                        .then(
-                            if (canSwitchProfile) {
-                                Modifier.clickable(
-                                    onClickLabel = "Switch profile",
-                                    onClick = onOpenProfileSwitcher,
-                                )
-                            } else {
-                                Modifier
-                            },
-                        )
-                        .padding(vertical = 2.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .background(HeroAccent.copy(alpha = 0.14f), CircleShape),
-                        contentAlignment = Alignment.Center,
-                    ) {
-                        Text(
-                            text = profile.emoji,
-                            fontSize = 20.sp,
-                            lineHeight = 22.sp,
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = profile.name,
-                            style = MaterialTheme.typography.titleMedium,
-                            color = HeroText,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        Spacer(Modifier.height(2.dp))
-                        Text(
-                            text = listOfNotNull(
-                                profile.metadata.displayServer,
-                                profile.metadata.protocolLabel,
-                            ).joinToString(" · ").ifBlank { "OpenVPN profile" },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = HeroMuted,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    if (canSwitchProfile) {
-                        Spacer(Modifier.width(4.dp))
-                        Icon(
-                            imageVector = Icons.Filled.KeyboardArrowDown,
-                            contentDescription = "Switch profile",
-                            tint = HeroMuted,
-                            modifier = Modifier.size(20.dp),
-                        )
-                    }
-                }
-                Spacer(Modifier.width(8.dp))
-                HeroStatusPill(state = snapshot.state, paused = paused)
-            }
-
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalAlignment = Alignment.CenterHorizontally,
-            ) {
-                if (connected) {
-                    Text(
-                        text = DurationFormat.format(elapsedMillis),
-                        style = MaterialTheme.typography.displaySmall,
-                        color = HeroText,
-                        fontFamily = FontFamily.Monospace,
-                    )
-                    Spacer(Modifier.height(4.dp))
-                    Text(
-                        text = "Encrypted session · tap disconnect to close",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HeroMuted,
-                        textAlign = TextAlign.Center,
-                    )
-                } else {
-                    Text(
-                        text = heroHeadline(snapshot.state, paused),
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = if (failed) HeroDanger else HeroText,
-                        textAlign = TextAlign.Center,
-                    )
-                    Spacer(Modifier.height(6.dp))
-                    Text(
-                        text = heroSupporting(snapshot.state, paused, profile),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = HeroMuted,
-                        textAlign = TextAlign.Center,
-                    )
-                }
-
-                Spacer(Modifier.height(18.dp))
-
-                Button(
-                    onClick = {
-                        if (paused) {
-                            onResumeAfterPortal()
-                            return@Button
-                        }
-                        when (snapshot.state) {
-                            VpnState.CONNECTED, VpnState.RECONNECTING,
-                            VpnState.PREPARING, VpnState.CONNECTING -> onDisconnect()
-                            VpnState.NEEDS_CHALLENGE -> onRespondChallenge()
-                            VpnState.DISCONNECTING -> Unit
-                            else -> onConnect()
-                        }
-                    },
-                    enabled = snapshot.state != VpnState.DISCONNECTING,
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .height(Dimens.PrimaryActionHeight),
-                    shape = RoundedCornerShape(50),
-                    colors = if (connected) {
-                        ButtonDefaults.buttonColors(
-                            containerColor = Color.White.copy(alpha = 0.10f),
-                            contentColor = HeroAccent,
-                            disabledContainerColor = Color.White.copy(alpha = 0.06f),
-                            disabledContentColor = HeroMuted,
-                        )
-                    } else {
-                        ButtonDefaults.buttonColors(
-                            containerColor = HeroAccent,
-                            contentColor = HeroTop,
-                            disabledContainerColor = HeroAccent.copy(alpha = 0.4f),
-                            disabledContentColor = HeroTop.copy(alpha = 0.6f),
-                        )
-                    },
-                    border = if (connected) {
-                        BorderStroke(1.dp, HeroAccent.copy(alpha = 0.45f))
-                    } else {
-                        null
-                    },
-                ) {
-                    if (busy) {
-                        CircularProgressIndicator(
-                            modifier = Modifier.size(16.dp),
-                            strokeWidth = 2.dp,
-                            color = if (connected) HeroAccent else HeroTop,
-                        )
-                        Spacer(Modifier.width(10.dp))
-                    }
-                    Text(
-                        text = heroActionLabel(snapshot.state, paused),
-                        style = MaterialTheme.typography.labelLarge,
-                    )
-                }
-
-                if (connected && snapshot.stats.hasData) {
-                    Spacer(Modifier.height(14.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        HeroStat(
-                            label = "Down",
-                            value = ByteFormat.format(snapshot.stats.bytesIn),
-                            modifier = Modifier.weight(1f),
-                        )
-                        HeroStat(
-                            label = "Up",
-                            value = ByteFormat.format(snapshot.stats.bytesOut),
-                            modifier = Modifier.weight(1f),
-                        )
-                    }
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HeroStatusPill(state: VpnState, paused: Boolean) {
-    val dotColor = when {
-        paused -> StatusAmberLight
-        state == VpnState.CONNECTED -> HeroAccent
-        state == VpnState.CONNECTING || state == VpnState.PREPARING ||
-            state == VpnState.RECONNECTING || state == VpnState.DISCONNECTING -> StatusAmberLight
-        state == VpnState.AUTH_FAILED || state == VpnState.ERROR -> HeroDanger
-        state == VpnState.NEEDS_CHALLENGE -> StatusBlueLight
-        else -> HeroMuted
-    }
-    Surface(
-        shape = RoundedCornerShape(50),
-        color = Color.White.copy(alpha = 0.10f),
-    ) {
-        Row(
-            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp),
-        ) {
-            Box(
+    SectionCard {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Row(
                 modifier = Modifier
-                    .size(6.dp)
-                    .background(dotColor, CircleShape),
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .then(
+                        if (canSwitchProfile) {
+                            Modifier.clickable(
+                                onClickLabel = "Switch profile",
+                                onClick = onOpenProfileSwitcher,
+                            )
+                        } else {
+                            Modifier
+                        },
+                    )
+                    .padding(vertical = 2.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                ProfileAvatar(emoji = profile.emoji, size = 40.dp)
+                Spacer(Modifier.width(12.dp))
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = profile.name,
+                        style = MaterialTheme.typography.titleMedium,
+                        color = scheme.onSurface,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(Modifier.height(1.dp))
+                    Text(
+                        text = listOfNotNull(
+                            profile.metadata.displayServer,
+                            profile.metadata.protocolLabel,
+                        ).joinToString(" · ").ifBlank { "OpenVPN profile" },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = scheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
+                if (canSwitchProfile) {
+                    Spacer(Modifier.width(4.dp))
+                    Icon(
+                        imageVector = Icons.Filled.KeyboardArrowDown,
+                        contentDescription = "Switch profile",
+                        tint = scheme.onSurfaceVariant,
+                        modifier = Modifier.size(20.dp),
+                    )
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+            StatusBadge(
+                state = if (paused) VpnState.CONNECTING else snapshot.state,
+                label = if (paused) "Paused" else null,
             )
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        if (connected) {
             Text(
-                text = heroStatusLabel(state, paused).uppercase(),
-                style = MaterialTheme.typography.labelSmall,
-                color = HeroText,
+                text = DurationFormat.format(elapsedMillis),
+                style = MaterialTheme.typography.displaySmall,
+                color = scheme.onSurface,
+                fontFamily = FontFamily.Monospace,
             )
+            Spacer(Modifier.height(4.dp))
+            Text(
+                text = "Encrypted session",
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+            )
+        } else {
+            Text(
+                text = connectionHeadline(snapshot.state, paused),
+                style = MaterialTheme.typography.headlineSmall,
+                color = if (failed) scheme.error else scheme.onSurface,
+            )
+            Spacer(Modifier.height(6.dp))
+            Text(
+                text = connectionSupporting(snapshot.state, paused, profile),
+                style = MaterialTheme.typography.bodyMedium,
+                color = scheme.onSurfaceVariant,
+            )
+        }
+
+        Spacer(Modifier.height(20.dp))
+
+        if (paused) {
+            Button(
+                onClick = onResumeAfterPortal,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(Dimens.PrimaryActionHeight),
+                shape = RoundedCornerShape(Dimens.ControlRadius),
+            ) {
+                Text("Resume VPN", style = MaterialTheme.typography.labelLarge)
+            }
+        } else if (snapshot.state == VpnState.CONNECTED) {
+            OutlinedButton(
+                onClick = onDisconnect,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(Dimens.PrimaryActionHeight),
+                shape = RoundedCornerShape(Dimens.ControlRadius),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = scheme.onSurface),
+            ) {
+                Text("Disconnect", style = MaterialTheme.typography.labelLarge)
+            }
+        } else {
+            Button(
+                onClick = {
+                    when (snapshot.state) {
+                        VpnState.CONNECTING, VpnState.PREPARING, VpnState.RECONNECTING -> onDisconnect()
+                        VpnState.NEEDS_CHALLENGE -> onRespondChallenge()
+                        VpnState.DISCONNECTING -> Unit
+                        else -> onConnect()
+                    }
+                },
+                enabled = snapshot.state != VpnState.DISCONNECTING,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(Dimens.PrimaryActionHeight),
+                shape = RoundedCornerShape(Dimens.ControlRadius),
+            ) {
+                if (busy) {
+                    CircularProgressIndicator(
+                        modifier = Modifier.size(16.dp),
+                        strokeWidth = 2.dp,
+                        color = scheme.onPrimary,
+                    )
+                    Spacer(Modifier.width(10.dp))
+                }
+                Text(
+                    text = connectionActionLabel(snapshot.state),
+                    style = MaterialTheme.typography.labelLarge,
+                )
+            }
         }
     }
 }
 
-@Composable
-private fun HeroStat(label: String, value: String, modifier: Modifier = Modifier) {
-    Column(
-        modifier = modifier
-            .clip(RoundedCornerShape(18.dp))
-            .background(Color.White.copy(alpha = 0.08f))
-            .padding(horizontal = 12.dp, vertical = 10.dp),
-    ) {
-        Text(
-            text = label.uppercase(),
-            style = MaterialTheme.typography.labelSmall,
-            color = HeroMuted,
-        )
-        Spacer(Modifier.height(4.dp))
-        Text(
-            text = value,
-            style = MaterialTheme.typography.titleMedium,
-            fontFamily = FontFamily.Monospace,
-            color = HeroText,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis,
-        )
-    }
-}
-
-private fun heroStatusLabel(state: VpnState, paused: Boolean): String = when {
-    paused -> "Paused"
-    state == VpnState.DISCONNECTED -> "Inactive"
-    state == VpnState.PREPARING -> "Preparing"
-    state == VpnState.CONNECTING -> "Connecting"
-    state == VpnState.CONNECTED -> "Protected"
-    state == VpnState.RECONNECTING -> "Reconnecting"
-    state == VpnState.DISCONNECTING -> "Closing"
-    state == VpnState.NEEDS_CHALLENGE -> "Action needed"
-    state == VpnState.AUTH_FAILED -> "Sign-in failed"
-    else -> "Error"
-}
-
-private fun heroHeadline(state: VpnState, paused: Boolean): String = when {
+private fun connectionHeadline(state: VpnState, paused: Boolean): String = when {
     paused -> "VPN paused for sign-in"
     state == VpnState.PREPARING -> "Preparing the tunnel"
-    state == VpnState.CONNECTING -> "Establishing a session"
-    state == VpnState.RECONNECTING -> "Restoring the session"
-    state == VpnState.DISCONNECTING -> "Closing the tunnel"
+    state == VpnState.CONNECTING -> "Connecting"
+    state == VpnState.RECONNECTING -> "Reconnecting"
+    state == VpnState.DISCONNECTING -> "Disconnecting"
     state == VpnState.NEEDS_CHALLENGE -> "Verification required"
     state == VpnState.AUTH_FAILED -> "Sign-in was rejected"
     state == VpnState.ERROR -> "Connection stopped"
-    state == VpnState.DISCONNECTED -> "You are not protected"
+    state == VpnState.DISCONNECTED -> "Not connected"
     else -> "Connected"
 }
 
-private fun heroSupporting(
+private fun connectionSupporting(
     state: VpnState,
     paused: Boolean,
     profile: ProfileSummary,
@@ -597,13 +447,12 @@ private fun heroSupporting(
     else -> "Your traffic is routed through the tunnel."
 }
 
-private fun heroActionLabel(state: VpnState, paused: Boolean): String = when {
-    paused -> "Resume VPN"
-    state == VpnState.CONNECTED || state == VpnState.RECONNECTING -> "Disconnect"
-    state == VpnState.PREPARING || state == VpnState.CONNECTING -> "Cancel"
-    state == VpnState.DISCONNECTING -> "Disconnecting…"
-    state == VpnState.NEEDS_CHALLENGE -> "Respond to server"
-    state == VpnState.ERROR || state == VpnState.AUTH_FAILED -> "Try again"
+private fun connectionActionLabel(state: VpnState): String = when (state) {
+    VpnState.CONNECTED, VpnState.RECONNECTING -> "Disconnect"
+    VpnState.PREPARING, VpnState.CONNECTING -> "Cancel"
+    VpnState.DISCONNECTING -> "Disconnecting…"
+    VpnState.NEEDS_CHALLENGE -> "Respond to server"
+    VpnState.ERROR, VpnState.AUTH_FAILED -> "Try again"
     else -> "Connect"
 }
 
@@ -620,10 +469,10 @@ private fun PausedForPortalBanner(
     val scheme = MaterialTheme.colorScheme
     Surface(
         modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(20.dp),
+        shape = RoundedCornerShape(Dimens.ControlRadius),
         color = scheme.errorContainer,
     ) {
-        Column(modifier = Modifier.padding(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 6.dp)) {
+        Column(modifier = Modifier.padding(start = 14.dp, top = 12.dp, end = 14.dp, bottom = 8.dp)) {
             Row(verticalAlignment = Alignment.Top) {
                 Icon(
                     imageVector = Icons.Filled.Warning,
@@ -640,7 +489,7 @@ private fun PausedForPortalBanner(
                         style = MaterialTheme.typography.titleSmall,
                         color = scheme.onErrorContainer,
                     )
-                    Spacer(Modifier.height(3.dp))
+                    Spacer(Modifier.height(2.dp))
                     Text(
                         text = "Your traffic is NOT protected. Sign in to this network, then " +
                             "resume the VPN.",
@@ -661,7 +510,7 @@ private fun PausedForPortalBanner(
                 Spacer(Modifier.width(4.dp))
                 Button(
                     onClick = onResume,
-                    shape = RoundedCornerShape(50),
+                    shape = RoundedCornerShape(Dimens.ControlRadius),
                 ) { Text("Resume VPN") }
             }
         }
@@ -669,7 +518,7 @@ private fun PausedForPortalBanner(
 }
 
 @Composable
-private fun SessionCard(snapshot: VpnSnapshot, elapsedMillis: Long) {
+private fun ConnectionDetailsCard(snapshot: VpnSnapshot, onReconnect: () -> Unit) {
     SectionCard {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text(
@@ -677,14 +526,9 @@ private fun SessionCard(snapshot: VpnSnapshot, elapsedMillis: Long) {
                 style = MaterialTheme.typography.titleMedium,
                 modifier = Modifier.weight(1f),
             )
-            Text(
-                text = DurationFormat.format(elapsedMillis),
-                style = MaterialTheme.typography.titleMedium,
-                fontFamily = FontFamily.Monospace,
-                color = MaterialTheme.colorScheme.primary,
-            )
+            TextButton(onClick = onReconnect) { Text("Reconnect") }
         }
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(8.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             StatTile(
                 label = "Download",
@@ -703,27 +547,14 @@ private fun SessionCard(snapshot: VpnSnapshot, elapsedMillis: Long) {
             )
         }
         if (!snapshot.stats.hasData) {
-            Spacer(Modifier.height(10.dp))
+            Spacer(Modifier.height(8.dp))
             Text(
                 text = "Traffic counters appear after the first packets cross the tunnel.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
-    }
-}
-
-@Composable
-private fun ConnectionDetailsCard(snapshot: VpnSnapshot, onReconnect: () -> Unit) {
-    SectionCard {
-        Row(verticalAlignment = Alignment.CenterVertically) {
-            Text(
-                text = "Route",
-                style = MaterialTheme.typography.titleMedium,
-                modifier = Modifier.weight(1f),
-            )
-            TextButton(onClick = onReconnect) { Text("Reconnect") }
-        }
+        Spacer(Modifier.height(8.dp))
         DividerLine()
         Spacer(Modifier.height(4.dp))
         KeyValueRow("Server", snapshot.details.serverLabel ?: "—")
@@ -773,37 +604,19 @@ private fun publicIpSubtitle(state: PublicIpState, connected: Boolean): String =
 
 /**
  * Deliberately static placeholder: a shimmer/spinner would keep animating (and
- * waking the frame clock) for the whole request, which is exactly the kind of
- * avoidable work this screen is trying to remove.
+ * waking the frame clock) for the whole request.
  */
 @Composable
 private fun PublicIpLoading(throughTunnel: Boolean) {
-    val scheme = MaterialTheme.colorScheme
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.45f)
-                .height(26.dp)
-                .clip(RoundedCornerShape(8.dp))
-                .background(scheme.surfaceContainerHigh),
-        )
-        Box(
-            modifier = Modifier
-                .fillMaxWidth(0.62f)
-                .height(12.dp)
-                .clip(RoundedCornerShape(6.dp))
-                .background(scheme.surfaceContainerHigh.copy(alpha = 0.7f)),
-        )
-        Text(
-            text = if (throughTunnel) {
-                "Querying the IP service through the active tunnel…"
-            } else {
-                "Querying the IP service on the active network…"
-            },
-            style = MaterialTheme.typography.bodySmall,
-            color = scheme.onSurfaceVariant,
-        )
-    }
+    Text(
+        text = if (throughTunnel) {
+            "Querying the IP service through the active tunnel…"
+        } else {
+            "Querying the IP service on the active network…"
+        },
+        style = MaterialTheme.typography.bodyMedium,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
 }
 
 @Composable
@@ -825,7 +638,7 @@ private fun PublicIpError(message: String, onRefresh: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurface,
             )
-            Spacer(Modifier.height(4.dp))
+            Spacer(Modifier.height(2.dp))
             TextButton(onClick = onRefresh) { Text("Try again") }
         }
     }
@@ -883,14 +696,10 @@ private fun PublicIpEmpty(onRefresh: () -> Unit) {
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.onSurfaceVariant,
     )
-    Spacer(Modifier.height(10.dp))
-    Button(
+    Spacer(Modifier.height(12.dp))
+    OutlinedButton(
         onClick = onRefresh,
-        shape = RoundedCornerShape(50),
-        colors = ButtonDefaults.buttonColors(
-            containerColor = MaterialTheme.colorScheme.secondaryContainer,
-            contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
-        ),
+        shape = RoundedCornerShape(Dimens.ControlRadius),
     ) {
         Text("Check IP address")
     }
