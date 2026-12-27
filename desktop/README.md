@@ -59,11 +59,11 @@ where OpenVPN runs as a privileged system process.
 - **Always-on/lockdown** is an Android platform feature. The desktop offers an
   explicit nftables kill switch instead; when it is off, the app does not claim
   system-wide protection.
-- **Storage unlock** is automatic per user: there is no master password, lock
-  screen or recovery key. The local file is encrypted with a random key protected
-  by DPAPI (Windows), libsecret (Linux when available) or a private key file.
-  An unreadable legacy password-protected file is backed up and replaced on
-  first launch.
+- **Storage** opens automatically per user: there is no master password,
+  vault screen or recovery key. Profiles, credentials and settings live in one
+  AES-256-GCM file encrypted with a random key protected by DPAPI (Windows),
+  libsecret (Linux when available) or a private `0600` key file. An unreadable
+  legacy password-protected file is backed up and replaced on first launch.
 - **Captive portals** use an explicit HTTP connectivity probe rather than an
   OS connectivity API. The app can pause the tunnel, open the portal's
   validated http(s) URL, and reconnect after a successful check. There is no
@@ -136,12 +136,12 @@ Release flow, signing secrets and the platform verification checklist:
 with free [SignPath Foundation signing](docs/signpath.md); the
 [`code signing policy`](../CODE_SIGNING.md) lists what would be signed.
 
-The packages contain the GUI **and** the platform helper. On first connect,
-open **Settings → Privileged helper** and press **Install privileged helper**.
-The app asks for administrator approval once, installs the helper in a
-privileged location and rechecks it without restarting. The helper writes its
-version next to the installed binary; after an app update, Settings shows
-**Update privileged helper** if the service is stale.
+The packages contain the GUI **and** the platform helper. The first **Connect**
+(or **Settings → Privileged helper → Install privileged helper**) asks for
+administrator approval once, installs the helper in a privileged location and
+rechecks it without restarting. The helper writes its version next to the
+installed binary; after an app update, Settings shows **Update privileged
+helper** if the service is stale.
 
 - **Linux:** the `.deb`/`.rpm` place the root-owned helper in
   `/opt/openvpn-desktop/`; the GUI uses `pkexec` to install a polkit action.
@@ -196,7 +196,7 @@ or `~/Library/Application Support/openvpn-desktop` on macOS.
 
 ```bash
 cd desktop
-go test ./...                # 102 test functions across 15 packages
+go test ./...                # all packages and unit tests
 go vet ./...
 go build ./...
 go tool mygo build
@@ -265,12 +265,14 @@ the window keeps the app running in the system tray.
 
 - **File → Import Profile…** (`Ctrl+O`), **Quit** (`Ctrl+Q`).
 - **Connection → Connect** (`Ctrl+Shift+C`), **Disconnect**
-  (`Ctrl+Shift+D`), **Check Public IP**.
+  (`Ctrl+Shift+D`), **Check Public IP**. Disconnect stops the tunnel and keeps
+  the app open on the home screen.
 - Desktop notifications on connect, disconnect and failure (clicking one shows
   the window).
 - System tray: clicking the icon reopens the window; right-click shows the
   current status, Show Window, Connect or Disconnect, Check Public IP and Quit.
-  Closing or minimizing the main window hides it to the tray.
+  Closing or minimizing the main window hides it to the tray instead of
+  quitting; use **File → Quit**, `Ctrl+Q` or the tray **Quit** item to exit.
 
 ---
 
@@ -284,6 +286,11 @@ the window keeps the app running in the system tray.
   route-up/down scripts, `auth-nocache`, credentials path) itself.
 - The helper resolves binaries only from fixed root-owned locations and runs
   them with a minimal environment; it never uses a user `PATH`.
+- Profiles, credentials and settings are stored in one AES-256-GCM file. The
+  random data key is protected per user by DPAPI (Windows), libsecret (Linux)
+  or a private `0600` key-file fallback; Windows data/key files use explicit
+  user + SYSTEM ACLs and the in-memory key is zeroed when the app quits. There
+  is no master password or vault screen.
 - Credentials are written to `0600` files for the life of a connection,
   overwritten with zeroes and removed when it ends; `--auth-nocache` keeps
   OpenVPN from caching them.
@@ -311,6 +318,7 @@ Full threat model, cryptographic details, limitations and reporting:
 | Per-app split will not start | It needs Linux cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`), `nft`, `ip`, a non-VPN default route and the privileged helper. The connection is aborted rather than silently ignoring the setting. |
 | A newly started app uses the wrong path for a moment | The monitor scans once per second; there is a short window. Select the real executable (`/proc/PID/exe`), not a wrapper script. |
 | Tray icon does not appear | The desktop needs a StatusNotifier/AppIndicator host. The app logs `tray icon unavailable` and does not hide the window on close in that case. |
+| Window disappeared after closing or minimizing | The app is still running in the system tray. Left-click the tray icon to restore it, or right-click for Connect, Disconnect and Quit. |
 | Start at login opens but does not connect | Enable **Connect automatically when the app starts** in Settings, or use `--autoconnect`. |
 | Captive portal still detected after signing in | Press **I signed in — reconnect**; it probes the network and only reconnects after a 204. Change the probe URL in Settings if the network blocks the default endpoint. |
 | Connection stops with a DNS message | The server pushed no usable resolver and **Require tunnel DNS** is on. Add a fallback resolver in Settings or use a profile that pushes DNS. This is fail-closed by design. |
@@ -341,7 +349,7 @@ desktop/
   internal/winhelper          Windows service install/run
   internal/security           log redaction
   internal/settings           validated preferences
-  internal/vault              auto-unlocked local encrypted data store
+  internal/vault              automatically opened local encrypted data store
   scripts/                    install/uninstall helper, live tunnel test
   docs/                       architecture, testing, parity, windows-macos
 ```

@@ -36,9 +36,14 @@ go tool mygo build               # Linux packages, Windows installer, macOS app
 ./build/linux-amd64/openvpn-desktop
 ```
 
-The packaged app contains the GUI and the privileged helper. On first launch,
-open **Settings → Privileged helper → Install privileged helper**; one
-administrator prompt installs it. Terminal fallbacks are
+The packaged app contains the GUI and the privileged helper. It opens directly
+to Home with no master password; profiles, credentials and settings are stored
+encrypted with a per-user key protected by the OS credential store (or a
+private key file fallback). Closing or minimizing the window keeps the app in
+the system tray, where the icon menu offers Show Window, Connect/Disconnect,
+Check Public IP and Quit. On first connect, approve the single administrator
+prompt to install the helper, or use **Settings → Privileged helper**.
+Terminal fallbacks are
 `sudo ./scripts/install-helper.sh` (Linux),
 `sudo ./scripts/install-macos-service.sh` (macOS) and the elevated PowerShell
 installer (Windows).
