@@ -118,7 +118,6 @@ fun SettingsScreen(
     ) {
         item {
             ScreenHeader(
-                eyebrow = "Preferences",
                 title = "Settings",
                 subtitle = "Security, network policy, and diagnostics",
             )
@@ -431,7 +430,7 @@ fun SettingsScreen(
                     Button(
                         onClick = onRunSelfTest,
                         enabled = selfTest != SelfTestState.Running,
-                        shape = RoundedCornerShape(50),
+                        shape = RoundedCornerShape(Dimens.ControlRadius),
                         colors = ButtonDefaults.buttonColors(
                             containerColor = MaterialTheme.colorScheme.secondaryContainer,
                             contentColor = MaterialTheme.colorScheme.onSecondaryContainer,

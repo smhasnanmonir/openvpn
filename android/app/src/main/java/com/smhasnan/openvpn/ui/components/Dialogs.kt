@@ -70,8 +70,8 @@ data class CredentialPrompt(
     val allowPasswordSave: Boolean = true,
 )
 
-private val DialogShape = RoundedCornerShape(26.dp)
-private val DialogActionShape = RoundedCornerShape(50)
+private val DialogShape = RoundedCornerShape(20.dp)
+private val DialogActionShape = RoundedCornerShape(12.dp)
 
 @Composable
 fun CredentialsDialog(
@@ -374,7 +374,7 @@ fun EmojiPickerDialog(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .aspectRatio(1f)
-                                .clip(RoundedCornerShape(12.dp))
+                                .clip(RoundedCornerShape(10.dp))
                                 .background(
                                     if (selected) MaterialTheme.colorScheme.primaryContainer
                                     else MaterialTheme.colorScheme.surfaceContainer,
@@ -382,7 +382,7 @@ fun EmojiPickerDialog(
                                 .border(
                                     if (selected) 2.dp else 0.dp,
                                     MaterialTheme.colorScheme.primary,
-                                    RoundedCornerShape(12.dp),
+                                    RoundedCornerShape(10.dp),
                                 )
                                 .clickable { onPick(emoji) },
                             contentAlignment = Alignment.Center,
