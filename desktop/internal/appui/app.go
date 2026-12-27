@@ -40,14 +40,8 @@ type App struct {
 	resourcesDir string
 	helperError  string
 
-	svc      *app.Service
-	unlocked bool
-	creating bool
-
-	password    string
-	confirm     string
-	unlockError string
-	remember    bool
+	svc          *app.Service
+	startupError string
 
 	tab        int
 	toast      string
@@ -105,30 +99,20 @@ type App struct {
 	forceQuit          atomic.Bool
 }
 
-// New builds the app state. If OPENVPN_DESKTOP_PASSPHRASE is set and a vault
-// exists, it is unlocked automatically (useful for tests and headless runs).
+// New builds the app state. Profiles, credentials and settings are opened
+// automatically using a key protected by the OS credential store; there is no
+// master-password prompt or lock screen.
 func New(vaultPath, dataDir string, helper ovpn.HelperInfo, autoConnect ...bool) *App {
 	a := &App{vaultPath: vaultPath, dataDir: dataDir, helper: helper}
 	if len(autoConnect) > 0 {
 		a.autoConnectFlag = autoConnect[0]
 	}
-	a.remember = vault.RememberSupported()
-	if !vault.Exists(vaultPath) {
-		a.creating = true
-	} else if pass := os.Getenv("OPENVPN_DESKTOP_PASSPHRASE"); pass != "" {
-		if v, err := vault.Open(vaultPath, pass); err == nil {
-			a.attach(v)
-		} else {
-			a.unlockError = err.Error()
-		}
-	} else if pass := vault.LoadRemembered(vaultPath); pass != "" {
-		// A saved password that no longer opens the vault (restored backup,
-		// changed password) falls through to the unlock form instead of
-		// blocking the app on an error the user cannot act on.
-		if v, err := vault.Open(vaultPath, pass); err == nil {
-			a.attach(v)
-		}
+	v, err := vault.OpenOrCreate(vaultPath)
+	if err != nil {
+		a.startupError = err.Error()
+		return a
 	}
+	a.attach(v)
 	return a
 }
 
@@ -167,9 +151,6 @@ func (a *App) recheckHelper() {
 // OpenImportDialog is the menu entry point.
 func (a *App) OpenImportDialog() { a.openImportDialog() }
 
-// LockVault is the menu entry point.
-func (a *App) LockVault() { a.lock() }
-
 // ConnectFromMenu is the menu entry point.
 func (a *App) ConnectFromMenu() { a.connect() }
 
@@ -191,11 +172,7 @@ func (a *App) Notify(title, body string) {
 
 func (a *App) attach(v *vault.Vault) {
 	a.svc = app.New(v, a.dataDir, a.helper, a)
-	a.unlocked = true
-	a.creating = false
-	a.password = ""
-	a.confirm = ""
-	a.unlockError = ""
+	a.startupError = ""
 	a.settingsLoaded = false
 	a.loadSettings()
 	a.autostartInstalled = autostart.Supported() && autostart.Installed()
@@ -207,75 +184,6 @@ func (a *App) attach(v *vault.Vault) {
 	if a.autoConnectFlag || a.svc.Settings().AutoConnect {
 		a.pendingAutoConnect = true
 	}
-}
-
-func (a *App) submitUnlock() {
-	a.unlockError = ""
-	pass := a.password
-	if a.creating {
-		if len(pass) < 8 {
-			a.unlockError = "Use at least 8 characters for the master password."
-			return
-		}
-		if pass != a.confirm {
-			a.unlockError = "The two passwords do not match."
-			return
-		}
-		v, err := vault.Create(a.vaultPath, pass)
-		if err != nil {
-			a.unlockError = err.Error()
-			return
-		}
-		a.rememberPassword(pass)
-		a.attach(v)
-		a.setToast("Vault created. Import a .ovpn profile to begin.")
-		a.tab = 1
-		return
-	}
-	v, err := vault.Open(a.vaultPath, pass)
-	if err != nil {
-		a.unlockError = err.Error()
-		return
-	}
-	a.rememberPassword(pass)
-	a.attach(v)
-}
-
-// rememberPassword keeps the master password in the system credential store
-// when the user asked for it, so the next launch opens without a prompt.
-func (a *App) rememberPassword(pass string) {
-	if !vault.RememberSupported() {
-		return
-	}
-	if a.remember {
-		_ = vault.SaveRemembered(a.vaultPath, pass)
-		return
-	}
-	_ = vault.ClearRemembered(a.vaultPath)
-}
-
-// ForgetRemembered stops opening the vault without a password.
-func (a *App) ForgetRemembered() {
-	if err := vault.ClearRemembered(a.vaultPath); err != nil {
-		a.setToast(err.Error())
-		return
-	}
-	a.remember = false
-	a.setToast("Saved password removed. The next launch asks for it.")
-}
-
-func (a *App) lock() {
-	if a.svc != nil {
-		a.svc.Close()
-		a.svc = nil
-	}
-	a.unlocked = false
-	a.creating = false
-	a.password = ""
-	a.confirm = ""
-	a.unlockError = ""
-	a.settingsLoaded = false
-	a.tab = 0
 }
 
 func (a *App) setToast(msg string) {
@@ -427,7 +335,7 @@ func (a *App) saveCredentials() {
 		a.setToast(err.Error())
 		return
 	}
-	a.setToast("Credentials saved in the encrypted vault.")
+	a.setToast("Credentials saved.")
 }
 
 func (a *App) deleteProfile(id, name string) {

@@ -7,10 +7,10 @@ main.go
   │  window, menus, data directory, helper discovery
   ▼
 internal/appui (MyGo native UI)
-  │  App state, unlock, Home/Profiles/Logs/Settings, dialogs, notifications
+  │  App state, Home/Profiles/Logs/Settings, dialogs, notifications
   ▼
 internal/app (service)
-  │  vault, profiles, import, session supervisor, retry, logs, public IP
+  │  local store, profiles, import, session supervisor, retry, logs, public IP
   ▼
 internal/ovpn            internal/helper (root)
   │  Session/process       │  sanitize, argv, DNS up/down, kill switch
@@ -31,7 +31,7 @@ is safe to run as the user.
 
 1. The user selects a profile and presses **Connect**.
 2. `app.Service.Connect`:
-   - loads the encrypted profile and credentials from the vault;
+   - loads the profile and credentials from the local store;
    - validates credentials (username/password, static challenge);
    - calls `profile.BuildRuntimeConfig`, which:
      - re-validates the trust anchor (`CA` or `tls-remote`);
@@ -227,8 +227,8 @@ never stranded. A real quit sets `forceQuit` (via `OnBeforeQuit`) and calls
 
 `internal/autostart` writes
 `$XDG_CONFIG_HOME/autostart/openvpn-desktop.desktop` with
-`Exec="<absolute app path>" --autoconnect`. It stores no password: the app
-opens locked, and the pending auto-connect runs after `attach`/unlock. The
+`Exec="<absolute app path>" --autoconnect`. The app opens its local data store
+automatically and the pending auto-connect runs after startup. The
 `--autoconnect` flag and `OPENVPN_DESKTOP_AUTOCONNECT=1` do the same for
 headless launches.
 
@@ -247,12 +247,18 @@ headless launches.
 It is off by default. Normal exit removes it; `openvpn-desktop-helper cleanup`
 recovers from a crash. The helper's `doctor` command lists the trusted tools.
 
-## Vault
+## Local data store
 
 See [`../SECURITY.md`](../SECURITY.md). In code:
-`internal/vault/vault.go` — Argon2id → AES-256-GCM, magic/version AAD, atomic
-`0600` write in a `0700` directory. The service reads profiles/credentials
-through the vault's mutex-protected API; the UI never touches the file.
+`internal/vault/vault.go` + `auto.go` — AES-256-GCM with a random key stored
+through the OS credential store (DPAPI / libsecret) or a private `0600` key-file
+fallback, magic/version AAD, atomic `0600` write in a `0700` directory. The
+store opens automatically (`vault.OpenOrCreate`): no master password, unlock
+screen or lock action exists. An unreadable legacy password-protected file is
+renamed to a dated `.locked-backup-*` file before a fresh store is created, and
+Windows ACLs are repaired so files stay readable by the same user after restart.
+The service reads profiles/credentials through the store's mutex-protected API;
+the UI never touches the file.
 
 ## Importer
 
@@ -267,11 +273,12 @@ through the vault's mutex-protected API; the UI never touches the file.
   enforces the trust anchor, sanitizes scripts, and hashes the result;
 - deduplicates by hash (including the pre-hardening hash), warns on a same-named
   CA change, legacy ciphers, and ignored peer-fingerprint;
-- stores the profile encrypted and selects it.
+- stores the profile in the local data store and selects it.
 
 ## UI
 
-`internal/appui` is a single MyGo window with an unlock screen and four tabs.
+`internal/appui` is a single MyGo window with four sections (Home, Profiles,
+Logs, Settings) and no lock/unlock screen.
 The view polls thread-safe service snapshots every 750 ms (`Context.After`);
 background work never mutates view state directly. The layout uses
 `WidthPercent(100)` for nested rows/cards rather than `Fill()`, because a

@@ -16,7 +16,6 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/profile"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/settings"
-	"github.com/smhasnanmonir/openvpn/desktop/internal/vault"
 )
 
 // View is the MyGo native view. It runs on the UI thread; all slow work lives
@@ -29,7 +28,7 @@ func (a *App) View(c *ui.Context) {
 	c.SetTheme(appTheme(dark))
 
 	if a.svc == nil {
-		a.viewUnlock(c)
+		a.viewStartupError(c)
 		c.After(500 * time.Millisecond)
 		return
 	}
@@ -40,75 +39,20 @@ func (a *App) View(c *ui.Context) {
 	c.After(750 * time.Millisecond)
 }
 
-// ---------------------------------------------------------------------------
-// Unlock / create vault
-// ---------------------------------------------------------------------------
-
-func (a *App) viewUnlock(c *ui.Context) {
+func (a *App) viewStartupError(c *ui.Context) {
 	t := c.Theme()
-	action := "Unlock vault"
-	title := "Welcome back"
-	subtitle := "Enter your master password to unlock your saved profiles and settings."
-	if a.creating {
-		action = "Create vault"
-		title = "Create your vault"
-		subtitle = "Choose a master password. It encrypts every profile and credential on this computer."
-	}
-
 	ui.Row(c).Fill().Background(t.Background).Center().Padding(24).Children(func() {
-		ui.Column(c).WidthPercent(100).MaxWidth(420).Padding(26).Radius(14).Background(t.Surface).Border(1, t.Border).
-			Shadow(0, 8, 24, 0, softShadow(t)).Children(func() {
-			ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
-				ui.Box(c).Size(36, 36).Radius(9).Background(t.Accent).Center().Children(func() {
-					ui.Icon(c, iconShieldCheck).FontSize(20).TextColor(t.AccentText)
-				})
-				ui.Column(c).Gap(0).Children(func() {
-					ui.Text(c, "OpenVPN Desktop").FontSize(16).FontWeight(700).TextColor(t.Text).SingleLine()
-					ui.Text(c, "Private VPN client").FontSize(11.5).TextColor(t.TextMuted).SingleLine()
-				})
-			})
-			ui.Box(c).Height(22)
-			ui.Text(c, title).FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
-			ui.Box(c).Height(4)
-			ui.Text(c, subtitle).FontSize(12.5).TextColor(t.TextMuted).Wrap()
-			ui.Box(c).Height(18)
-
-			ui.Text(c, "Password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
-			first := ui.TextInput(c, &a.password).Password().Label("Master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
-			submit := first.Submitted()
-			if a.creating {
-				ui.Box(c).Height(12)
-				ui.Text(c, "Confirm password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
-				second := ui.TextInput(c, &a.confirm).Password().Label("Confirm master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
-				submit = submit || second.Submitted()
+		ui.Column(c).WidthPercent(100).MaxWidth(420).Padding(24).Radius(14).Background(t.Surface).Border(1, t.Border).Children(func() {
+			ui.Text(c, "OpenVPN Desktop").FontSize(18).FontWeight(700).TextColor(t.Text).SingleLine()
+			ui.Box(c).Height(8)
+			ui.Text(c, "The app could not open its local data.").FontSize(13).TextColor(t.Text).Wrap()
+			if a.startupError != "" {
+				ui.Box(c).Height(6)
+				ui.Text(c, a.startupError).FontSize(12).TextColor(t.Danger).Wrap()
 			}
-			if a.unlockError != "" {
-				ui.Box(c).Height(10)
-				ui.Row(c).Gap(7).AlignItems(ui.Start).Children(func() {
-					ui.Icon(c, iconAlert).FontSize(14).TextColor(t.Danger).Margin(1, 0, 0, 0)
-					ui.Text(c, a.unlockError).TextColor(t.Danger).FontSize(12).Wrap().Grow(1)
-				})
-			}
-			if vault.RememberSupported() {
-				ui.Box(c).Height(12)
-				ui.Checkbox(c, &a.remember, "Remember on this device")
-				ui.Text(c, "Stores the password in your system credential store so the app opens without asking. Anyone who can sign in as this user can then open the vault.").
-					FontSize(11).TextColor(t.TextMuted).Wrap()
-			}
-			ui.Box(c).Height(18)
-			if ui.PrimaryButton(c, action).WidthPercent(100).Padding(10, 14).Radius(8).Clicked() || submit {
-				a.submitUnlock()
-			}
-			ui.Box(c).Height(14)
-			ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
-				ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
-				ui.Text(c, "Protected with AES-256-GCM and an Argon2id key. There is no password recovery.").
-					FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
-			})
-			if !a.creating {
-				ui.Box(c).Height(8)
-				ui.Text(c, "Vault: "+a.vaultPath).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
-			}
+			ui.Box(c).Height(12)
+			ui.Text(c, "Close any other running copy of the app and check that the data folder is writable, then reopen.").
+				FontSize(12).TextColor(t.TextMuted).Wrap()
 		})
 	})
 }
@@ -663,7 +607,7 @@ func (a *App) emptyProfilesCard(c *ui.Context) {
 			})
 			ui.Text(c, "No profiles yet.").FontSize(19).FontWeight(700).TextColor(t.Text).SingleLine()
 		})
-		ui.Text(c, "Import a .ovpn file from your VPN provider. If it references certificates or keys, select them in the same dialog — the app inlines them and stores the result encrypted in your vault.").
+		ui.Text(c, "Import a .ovpn file from your VPN provider. If it references certificates or keys, select them in the same dialog — the app inlines them and stores the result on this computer.").
 			FontSize(12.5).TextColor(t.TextMuted).Wrap().MaxWidth(600)
 		ui.Row(c).Gap(10).AlignItems(ui.Center).Wrap().Children(func() {
 			if a.iconButton(c, iconPlus, "Import profile", true).Clicked() {
@@ -740,9 +684,9 @@ func (a *App) credentialsCard(c *ui.Context) {
 	}
 	md := p.Summary.Metadata
 	a.panel(c, panelOpts{title: "Sign-in details — " + p.Summary.Name,
-		subtitle: "Saved inside your encrypted vault on this computer."}, func() {
+		subtitle: "Saved on this computer."}, func() {
 		if md.NeedsPassword {
-			ui.Text(c, "Your VPN provider gave you an account. Type those details here once; they are stored encrypted.").
+			ui.Text(c, "Your VPN provider gave you an account. Type those details here once; they are stored on this computer.").
 				FontSize(12.5).TextColor(t.TextMuted).Wrap()
 		} else {
 			ui.Text(c, "This profile authenticates with certificates, so no username or password is needed. "+
@@ -753,7 +697,7 @@ func (a *App) credentialsCard(c *ui.Context) {
 				a.field(c, "Username", "The account name from your provider.", func() {
 					ui.TextInput(c, &a.credUsername).Label("Username").Width(250)
 				})
-				a.field(c, "Password", "Kept encrypted; used only while connecting.", func() {
+				a.field(c, "Password", "Kept on this computer; used only while connecting.", func() {
 					ui.TextInput(c, &a.credPassword).Password().Label("Password").Width(250)
 				})
 			}
@@ -1028,8 +972,8 @@ func (a *App) settings(c *ui.Context) {
 	a.settingsCard(c, "Startup and system tray", func() {
 		a.switchRow(c, &a.minimizeTray, "Keep running in the system tray when the window is closed",
 			"The tray icon offers Show Window, Connect, Disconnect and Quit.")
-		a.switchRow(c, &a.autoConnect, "Connect automatically after the vault is unlocked",
-			"The master password is never stored. Start at login opens the app locked; the tunnel connects only after you unlock it.")
+		a.switchRow(c, &a.autoConnect, "Connect automatically when the app starts",
+			"Useful with start at login: the tunnel starts as soon as the app opens.")
 		status := "not installed"
 		if a.autostartInstalled {
 			status = "installed for this user"
@@ -1111,29 +1055,10 @@ func (a *App) settings(c *ui.Context) {
 		}
 	})
 
-	a.settingsCard(c, "Vault and data", func() {
-		ui.Column(c).WidthPercent(100).Padding(10).Radius(8).Background(t.Background).Border(1, t.Border).Gap(3).Children(func() {
-			ui.Text(c, "Vault location").FontSize(11).FontWeight(600).TextColor(t.TextMuted)
-			ui.Text(c, a.vaultPath).FontSize(12).TextColor(t.Text).Wrap().Selectable()
-			if a.svc != nil {
-				ui.Text(c, "Salt fingerprint: "+a.svc.Vault().Fingerprint()).FontSize(11).TextColor(t.TextMuted).Wrap().Selectable()
-			}
-		})
-		if vault.RememberSupported() {
-			ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
-				if ui.Button(c, "Forget saved password").Padding(8, 13).Radius(8).Clicked() {
-					a.ForgetRemembered()
-				}
-				ui.Text(c, "The next launch asks for the master password again.").FontSize(11.5).TextColor(t.TextMuted).Wrap()
-			})
-		}
-		ui.Text(c, "Profiles, credentials and settings are encrypted together. Logs stay in memory and are never written to disk. There is no analytics, crash reporter or backend.").
+	a.settingsCard(c, "Data folder", func() {
+		ui.Text(c, a.dataDir).FontSize(12).TextColor(t.Text).Wrap().Selectable()
+		ui.Text(c, "Profiles, credentials and settings are stored on this computer. Logs stay in memory and are never written to disk. There is no analytics, crash reporter or backend.").
 			FontSize(11.5).TextColor(t.TextMuted).Wrap()
-		ui.Row(c).Children(func() {
-			if ui.Button(c, "Lock vault").TextColor(t.Danger).Padding(8, 13).Radius(8).Clicked() {
-				a.lock()
-			}
-		})
 	})
 }
 

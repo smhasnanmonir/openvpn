@@ -32,7 +32,7 @@ func main() {
 	// argument this app does not know (for example macOS's old -psn_… token).
 	flags := flag.NewFlagSet("openvpn-desktop", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	autoConnectFlag := flags.Bool("autoconnect", false, "connect the selected profile after the vault is unlocked")
+	autoConnectFlag := flags.Bool("autoconnect", false, "connect the selected profile when the app starts")
 	_ = flags.Parse(os.Args[1:])
 	autoConnect := *autoConnectFlag || os.Getenv("OPENVPN_DESKTOP_AUTOCONNECT") == "1"
 
@@ -55,9 +55,6 @@ func main() {
 			{Label: "File", Submenu: []*mygo.MenuItem{
 				{Label: "Import Profile…", Accelerator: "CmdOrCtrl+O", Click: func(*mygo.MenuItem, *mygo.Window) {
 					a.OpenImportDialog()
-				}},
-				{Label: "Lock Vault", Accelerator: "CmdOrCtrl+L", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.LockVault()
 				}},
 				mygo.Separator(),
 				updater.MenuItem(),

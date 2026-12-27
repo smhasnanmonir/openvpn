@@ -10,17 +10,14 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/model"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/settings"
-	"github.com/smhasnanmonir/openvpn/desktop/internal/vault"
 )
 
 func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 	dir := t.TempDir()
-	v, err := vault.Create(filepath.Join(dir, "vault.ovpnx"), "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	t.Cleanup(a.svc.Close)
 
 	if a.ShouldHideOnClose() {
@@ -48,12 +45,10 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 func TestInstallAutostartFromUI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
-	v, err := vault.Create(filepath.Join(dir, "vault.ovpnx"), "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	t.Cleanup(a.svc.Close)
 
 	a.installAutostart()
@@ -72,12 +67,10 @@ func TestInstallAutostartFromUI(t *testing.T) {
 func TestPendingAutoConnectStartsSession(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	v, err := vault.Create(path, "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	t.Cleanup(a.svc.Close)
 	out := a.svc.ImportFiles([]string{writeProfile(t, dir)})
 	if len(out) != 1 || !out[0].OK() {
