@@ -11,7 +11,7 @@ object Dimens {
     val ScreenPadding = 20.dp
 
     /** Padding inside a [com.smhasnan.openvpn.ui.components.SectionCard]. */
-    val CardPadding = 20.dp
+    val CardPadding = 16.dp
 
     /** Gap between major sections on a scrolling screen. */
     val SectionGap = 24.dp
@@ -19,9 +19,12 @@ object Dimens {
     /** Gap between cards inside one section. */
     val CardGap = 10.dp
 
-    /** Corner radius for cards, sheets and hero surfaces. */
-    val CardRadius = 26.dp
+    /** Corner radius for cards, sheets and dialogs. */
+    val CardRadius = 16.dp
+
+    /** Corner radius for buttons and fields. */
+    val ControlRadius = 12.dp
 
     /** Standard height for primary actions. */
-    val PrimaryActionHeight = 56.dp
+    val PrimaryActionHeight = 52.dp
 }
