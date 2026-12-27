@@ -44,15 +44,22 @@ func TestContentIsInsideTheViewport(t *testing.T) {
 			t.Fatalf("%q is outside the viewport: %+v", label, rect)
 		}
 	}
-	// The tab bar must stay near the top; a nested Fill() used to push it to
-	// the bottom of the window.
+	// Navigation lives in the fixed left rail near the top of the window; a
+	// nested Fill() used to push the old tab bar to the bottom. The page
+	// content must sit to the right of the rail, not underneath it.
 	tab, ok := tt.Find("Home")
-	if !ok || tab.Y > 200 {
-		t.Fatalf("tab bar is not at the top: %+v (ok=%v)", tab, ok)
+	if !ok || tab.Y > 200 || tab.X > railWidth {
+		t.Fatalf("navigation is not at the top of the left rail: %+v (ok=%v)", tab, ok)
+	}
+	for _, item := range []string{"Profiles", "Logs", "Settings"} {
+		nav, ok := tt.Find(item)
+		if !ok || nav.X > railWidth {
+			t.Fatalf("%q navigation is not in the left rail: %+v (ok=%v)", item, nav, ok)
+		}
 	}
 	conn, ok := tt.Find("Connection")
-	if !ok || conn.Y <= tab.Y {
-		t.Fatalf("Home content is not below the tabs: tab=%+v connection=%+v", tab, conn)
+	if !ok || conn.X < railWidth {
+		t.Fatalf("Home content is not beside the rail: nav=%+v connection=%+v", tab, conn)
 	}
 	assertVisible("Connection")
 	assertVisible("Network / captive portal")
