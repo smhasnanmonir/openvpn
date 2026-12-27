@@ -2,6 +2,7 @@ package appui
 
 import (
 	"encoding/base64"
+	"errors"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -58,8 +59,19 @@ func TestCreateVaultThroughViewAndShowTabs(t *testing.T) {
 	if err := tt.Click("Create vault"); err != nil {
 		t.Fatal(err)
 	}
+	tt.Frame()
+	if a.recoveryKey == "" || a.pendingVault == nil {
+		t.Fatalf("vault created without recovery key; error=%q texts=%v", a.unlockError, tt.Texts())
+	}
+	if !tt.HasText("Save your recovery key") {
+		t.Fatalf("recovery key view not shown; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("I saved it — continue"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
 	if a.svc == nil {
-		t.Fatalf("vault was not created; error=%q texts=%v", a.unlockError, tt.Texts())
+		t.Fatalf("vault was not attached; error=%q texts=%v", a.unlockError, tt.Texts())
 	}
 	if !tt.HasText("Profiles") || !tt.HasText("No profiles yet.") {
 		t.Fatalf("profiles tab not shown; texts: %v", tt.Texts())
@@ -109,6 +121,108 @@ func TestUnlockWrongPassword(t *testing.T) {
 	}
 	if !strings.Contains(a.unlockError, "wrong master password") {
 		t.Fatalf("unlock error = %q", a.unlockError)
+	}
+}
+
+func TestRecoveryKeyUnlocksAndResetsPassword(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	v, key, err := vault.CreateWithRecovery(path, "old-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.UpdateSettings(func(s *settings.Settings) error {
+		s.RequireTunnelDNS = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	v.Lock()
+
+	a := New(path, dir, ovpn.HelperInfo{})
+	tt := ui.NewTester(a.View, 1100, 780)
+	tt.Frame()
+	if err := tt.Click("Use recovery key instead"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if err := tt.Click("Recovery key"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type(key)
+	tt.Frame()
+	if err := tt.Click("Unlock with key"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Set a new master password") {
+		t.Fatalf("new-password step missing; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("New master password"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("new-password-456")
+	if err := tt.Click("Confirm new master password"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Type("new-password-456")
+	tt.Frame()
+	if err := tt.Click("Set password and unlock"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.svc == nil {
+		t.Fatalf("recovered vault did not attach; error=%q texts=%v", a.unlockError, tt.Texts())
+	}
+	if !a.svc.Settings().RequireTunnelDNS {
+		t.Fatal("vault contents were not preserved through recovery")
+	}
+	if _, err := vault.Open(path, "old-password-123"); !errors.Is(err, vault.ErrWrongPassword) {
+		t.Fatalf("old password still works: %v", err)
+	}
+	if _, err := vault.Open(path, "new-password-456"); err != nil {
+		t.Fatalf("new password does not work: %v", err)
+	}
+	if _, err := vault.OpenWithRecovery(path, key); err != nil {
+		t.Fatalf("recovery key no longer works: %v", err)
+	}
+}
+
+func TestResetVaultBacksUpLockedVault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	if _, err := vault.Create(path, "old-password-123"); err != nil {
+		t.Fatal(err)
+	}
+	a := New(path, dir, ovpn.HelperInfo{})
+	tt := ui.NewTester(a.View, 1100, 780)
+	tt.Frame()
+	if err := tt.Click("Reset vault"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("Back up and reset") {
+		t.Fatalf("reset confirmation not shown; texts: %v", tt.Texts())
+	}
+	if err := tt.Click("Back up and reset"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if a.svc != nil || !a.creating {
+		t.Fatalf("vault was not reset; error=%q texts=%v", a.unlockError, tt.Texts())
+	}
+	if vault.Exists(path) {
+		t.Fatal("old vault still exists at the active path")
+	}
+	backups, err := filepath.Glob(path + ".locked-backup-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups = %v, err = %v", backups, err)
+	}
+	if _, err := vault.Open(backups[0], "old-password-123"); err != nil {
+		t.Fatalf("backup is not the original vault: %v", err)
+	}
+	if !tt.HasText("Create your vault") {
+		t.Fatalf("create-vault view not shown; texts: %v", tt.Texts())
 	}
 }
 

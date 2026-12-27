@@ -1,6 +1,7 @@
 package appui
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -44,10 +45,19 @@ type App struct {
 	unlocked bool
 	creating bool
 
-	password    string
-	confirm     string
-	unlockError string
-	remember    bool
+	password     string
+	confirm      string
+	unlockError  string
+	unlockNotice string
+	remember     bool
+
+	// Unlock / recovery flow
+	recoveryKey    string
+	pendingVault   *vault.Vault
+	recoveryMode   bool
+	recoveryInput  string
+	recoveryOpened *vault.Vault
+	resetOpen      bool
 
 	tab        int
 	toast      string
@@ -221,15 +231,16 @@ func (a *App) submitUnlock() {
 			a.unlockError = "The two passwords do not match."
 			return
 		}
-		v, err := vault.Create(a.vaultPath, pass)
+		v, key, err := vault.CreateWithRecovery(a.vaultPath, pass)
 		if err != nil {
 			a.unlockError = err.Error()
 			return
 		}
-		a.rememberPassword(pass)
-		a.attach(v)
-		a.setToast("Vault created. Import a .ovpn profile to begin.")
-		a.tab = 1
+		// Keep the vault pending until the user confirms they saved the
+		// one-time recovery key shown by the view.
+		a.pendingVault = v
+		a.recoveryKey = key
+		a.unlockNotice = ""
 		return
 	}
 	v, err := vault.Open(a.vaultPath, pass)
@@ -239,6 +250,113 @@ func (a *App) submitUnlock() {
 	}
 	a.rememberPassword(pass)
 	a.attach(v)
+}
+
+// finishVaultSetup is called after the user confirms they saved the recovery
+// key shown at the end of vault creation.
+func (a *App) finishVaultSetup() {
+	if a.pendingVault == nil {
+		return
+	}
+	a.rememberPassword(a.password)
+	v := a.pendingVault
+	a.pendingVault = nil
+	a.recoveryKey = ""
+	a.unlockNotice = ""
+	a.attach(v)
+	a.setToast("Vault created. Import a .ovpn profile to begin.")
+	a.tab = 1
+}
+
+func (a *App) startRecovery() {
+	a.recoveryMode = true
+	a.recoveryInput = ""
+	a.recoveryOpened = nil
+	a.password = ""
+	a.confirm = ""
+	a.unlockError = ""
+	a.unlockNotice = ""
+}
+
+func (a *App) cancelRecovery() {
+	a.recoveryMode = false
+	a.recoveryInput = ""
+	a.recoveryOpened = nil
+	a.unlockError = ""
+}
+
+// submitRecoveryKey unlocks a v2 vault with its saved recovery key and moves
+// the view to the "choose a new master password" step.
+func (a *App) submitRecoveryKey() {
+	a.unlockError = ""
+	v, err := vault.OpenWithRecovery(a.vaultPath, a.recoveryInput)
+	if err != nil {
+		if errors.Is(err, vault.ErrRecoveryUnsupported) {
+			a.unlockError = "This vault was created before recovery keys were added. Reset the vault to start over."
+		} else if errors.Is(err, vault.ErrWrongRecoveryKey) {
+			a.unlockError = "That recovery key does not match this vault. Check it and try again."
+		} else {
+			a.unlockError = err.Error()
+		}
+		return
+	}
+	a.recoveryOpened = v
+	a.recoveryMode = false
+	a.recoveryInput = ""
+	a.password = ""
+	a.confirm = ""
+}
+
+// submitNewPassword sets a new master password on the vault unlocked with its
+// recovery key, then attaches it normally.
+func (a *App) submitNewPassword() {
+	a.unlockError = ""
+	if a.recoveryOpened == nil {
+		a.recoveryMode = true
+		return
+	}
+	pass := a.password
+	if len(pass) < 8 {
+		a.unlockError = "Use at least 8 characters for the master password."
+		return
+	}
+	if pass != a.confirm {
+		a.unlockError = "The two passwords do not match."
+		return
+	}
+	if err := a.recoveryOpened.SetPassword(pass); err != nil {
+		a.unlockError = err.Error()
+		return
+	}
+	a.rememberPassword(pass)
+	v := a.recoveryOpened
+	a.recoveryOpened = nil
+	a.attach(v)
+	a.setToast("Master password updated.")
+}
+
+// resetVault backs up the locked vault file and starts a fresh vault. The old
+// ciphertext is preserved on disk in case the password is found later.
+func (a *App) resetVault() {
+	a.resetOpen = false
+	backup := a.vaultPath + ".locked-backup-" + time.Now().Format("20060102-150405")
+	if vault.Exists(a.vaultPath) {
+		if err := os.Rename(a.vaultPath, backup); err != nil {
+			a.unlockError = "Could not back up the old vault: " + err.Error()
+			return
+		}
+		_ = vault.ClearRemembered(a.vaultPath)
+	}
+	a.pendingVault = nil
+	a.recoveryKey = ""
+	a.recoveryMode = false
+	a.recoveryInput = ""
+	a.recoveryOpened = nil
+	a.creating = true
+	a.password = ""
+	a.confirm = ""
+	a.unlockError = ""
+	a.unlockNotice = "Old vault backed up as " + backup + ". Choose a new master password."
 }
 
 // rememberPassword keeps the master password in the system credential store
@@ -274,6 +392,13 @@ func (a *App) lock() {
 	a.password = ""
 	a.confirm = ""
 	a.unlockError = ""
+	a.unlockNotice = ""
+	a.pendingVault = nil
+	a.recoveryKey = ""
+	a.recoveryMode = false
+	a.recoveryInput = ""
+	a.recoveryOpened = nil
+	a.resetOpen = false
 	a.settingsLoaded = false
 	a.tab = 0
 }

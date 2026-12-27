@@ -12,6 +12,7 @@ import (
 	"crypto/cipher"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 
 	"golang.org/x/crypto/argon2"
@@ -28,21 +30,30 @@ import (
 )
 
 const (
-	magic       = "OVPNDESK"
-	formatByte  = 1
-	saltLen     = 16
-	keyLen      = 32
-	argonTime   = 3
-	argonMemory = 64 * 1024
-	argonThread = 4
-	minPassword = 8
+	magic          = "OVPNDESK"
+	formatV1       = 1
+	formatV1Byte   = byte(formatV1)
+	formatV2       = 2
+	formatV2Byte   = byte(formatV2)
+	saltLen        = 16
+	keyLen         = 32
+	nonceLen       = 12
+	gcmTagLen      = 16
+	wrappedKeyLen  = nonceLen + keyLen + gcmTagLen
+	recoveryKeyLen = 20
+	argonTime      = 3
+	argonMemory    = 64 * 1024
+	argonThread    = 4
+	minPassword    = 8
 )
 
 var (
-	ErrNotInitialized = errors.New("vault does not exist yet")
-	ErrWrongPassword  = errors.New("wrong master password")
-	ErrLocked         = errors.New("vault is locked")
-	ErrExists         = errors.New("vault already exists")
+	ErrNotInitialized      = errors.New("vault does not exist yet")
+	ErrWrongPassword       = errors.New("wrong master password")
+	ErrWrongRecoveryKey    = errors.New("wrong recovery key")
+	ErrRecoveryUnsupported = errors.New("this vault has no recovery key; reset the vault to start over")
+	ErrLocked              = errors.New("vault is locked")
+	ErrExists              = errors.New("vault already exists")
 )
 
 // Data is the plaintext content of the vault.
@@ -65,11 +76,18 @@ func newData() *Data {
 
 // Vault is safe for concurrent use.
 type Vault struct {
-	mu   sync.RWMutex
-	path string
-	key  []byte
-	salt []byte
-	data *Data
+	mu      sync.RWMutex
+	path    string
+	version int
+	// key is the 32-byte data encryption key. In format v1 it is derived
+	// directly from the master password; in v2 it is random and wrapped
+	// separately by the password and recovery keys.
+	key     []byte
+	salt    []byte
+	pwWrap  []byte
+	recSalt []byte
+	recWrap []byte
+	data    *Data
 }
 
 // DefaultPath returns the per-user vault file. OPENVPN_DESKTOP_DATA_DIR
@@ -91,27 +109,67 @@ func Exists(path string) bool {
 	return err == nil && !st.IsDir()
 }
 
-// Create initializes a new vault. It fails if the file already exists.
+// Create initializes a new vault with a random recovery key that is discarded
+// by this helper. The desktop app uses CreateWithRecovery so it can show the
+// key to the user; tests and embedders that don't need recovery can use Create.
 func Create(path, password string) (*Vault, error) {
-	if len(password) < minPassword {
-		return nil, fmt.Errorf("the master password must be at least %d characters", minPassword)
-	}
-	if Exists(path) {
-		return nil, ErrExists
-	}
-	salt := make([]byte, saltLen)
-	if _, err := rand.Read(salt); err != nil {
-		return nil, err
-	}
-	key := deriveKey(password, salt)
-	v := &Vault{path: path, key: key, salt: salt, data: newData()}
-	if err := v.saveLocked(); err != nil {
-		return nil, err
-	}
-	return v, nil
+	v, _, err := CreateWithRecovery(path, password)
+	return v, err
 }
 
-// Open decrypts an existing vault.
+// CreateWithRecovery initializes a new v2 vault and returns the one-time
+// recovery key. The recovery key is never stored in plaintext: only a wrapped
+// copy of the data key, encrypted under a key derived from it, is written.
+func CreateWithRecovery(path, password string) (*Vault, string, error) {
+	if len(password) < minPassword {
+		return nil, "", fmt.Errorf("the master password must be at least %d characters", minPassword)
+	}
+	if Exists(path) {
+		return nil, "", ErrExists
+	}
+	salt, err := randomBytes(saltLen)
+	if err != nil {
+		return nil, "", err
+	}
+	recSalt, err := randomBytes(saltLen)
+	if err != nil {
+		return nil, "", err
+	}
+	key, err := randomBytes(keyLen)
+	if err != nil {
+		return nil, "", err
+	}
+	recoveryRaw, err := randomBytes(recoveryKeyLen)
+	if err != nil {
+		return nil, "", err
+	}
+	pwKek := deriveKey(password, salt)
+	recKek := deriveRecoveryKey(recoveryRaw, recSalt)
+	pwWrap, err := wrapKey(pwKek, key, v2AAD("key:password"))
+	if err != nil {
+		return nil, "", err
+	}
+	recWrap, err := wrapKey(recKek, key, v2AAD("key:recovery"))
+	if err != nil {
+		return nil, "", err
+	}
+	v := &Vault{
+		path:    path,
+		version: formatV2,
+		key:     key,
+		salt:    salt,
+		pwWrap:  pwWrap,
+		recSalt: recSalt,
+		recWrap: recWrap,
+		data:    newData(),
+	}
+	if err := v.saveLocked(); err != nil {
+		return nil, "", err
+	}
+	return v, formatRecoveryKey(recoveryRaw), nil
+}
+
+// Open decrypts an existing vault using the master password.
 func Open(path, password string) (*Vault, error) {
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -120,23 +178,164 @@ func Open(path, password string) (*Vault, error) {
 		}
 		return nil, err
 	}
-	if len(raw) < len(magic)+1+saltLen+12+16 {
+	if len(raw) < len(magic)+1 {
 		return nil, fmt.Errorf("vault file is truncated or not an OpenVPN Desktop vault")
 	}
 	if string(raw[:len(magic)]) != magic {
 		return nil, fmt.Errorf("not an OpenVPN Desktop vault")
 	}
-	if raw[len(magic)] != formatByte {
+	switch raw[len(magic)] {
+	case formatV1Byte:
+		return openV1(path, raw, password)
+	case formatV2Byte:
+		return openV2(path, raw, password)
+	default:
 		return nil, fmt.Errorf("unsupported vault format version %d", raw[len(magic)])
+	}
+}
+
+// OpenWithRecovery decrypts a v2 vault using its recovery key. The caller can
+// then call SetPassword to choose a new master password.
+func OpenWithRecovery(path, recoveryKey string) (*Vault, error) {
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, ErrNotInitialized
+		}
+		return nil, err
+	}
+	if len(raw) < len(magic)+1 {
+		return nil, fmt.Errorf("vault file is truncated or not an OpenVPN Desktop vault")
+	}
+	if string(raw[:len(magic)]) != magic {
+		return nil, fmt.Errorf("not an OpenVPN Desktop vault")
+	}
+	switch raw[len(magic)] {
+	case formatV1Byte:
+		return nil, ErrRecoveryUnsupported
+	case formatV2Byte:
+	default:
+		return nil, fmt.Errorf("unsupported vault format version %d", raw[len(magic)])
+	}
+	rawKey, err := decodeRecoveryKey(recoveryKey)
+	if err != nil {
+		return nil, ErrWrongRecoveryKey
+	}
+	parts, err := parseV2(raw)
+	if err != nil {
+		return nil, err
+	}
+	recKek := deriveRecoveryKey(rawKey, parts.recSalt)
+	key, err := unwrapKey(recKek, parts.recWrap, v2AAD("key:recovery"))
+	if err != nil {
+		return nil, ErrWrongRecoveryKey
+	}
+	v := &Vault{
+		path:    path,
+		version: formatV2,
+		key:     key,
+		salt:    parts.salt,
+		pwWrap:  parts.pwWrap,
+		recSalt: parts.recSalt,
+		recWrap: parts.recWrap,
+	}
+	if err := v.decryptData(parts.nonce, parts.ciphertext, v2AAD("data")); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+type v2Parts struct {
+	salt       []byte
+	recSalt    []byte
+	pwWrap     []byte
+	recWrap    []byte
+	nonce      []byte
+	ciphertext []byte
+}
+
+func parseV2(raw []byte) (v2Parts, error) {
+	const headerLen = len(magic) + 1 + saltLen + saltLen + wrappedKeyLen + wrappedKeyLen + nonceLen
+	if len(raw) < headerLen+gcmTagLen {
+		return v2Parts{}, fmt.Errorf("vault file is truncated")
+	}
+	off := len(magic) + 1
+	take := func(n int) []byte {
+		out := append([]byte(nil), raw[off:off+n]...)
+		off += n
+		return out
+	}
+	return v2Parts{
+		salt:       take(saltLen),
+		recSalt:    take(saltLen),
+		pwWrap:     take(wrappedKeyLen),
+		recWrap:    take(wrappedKeyLen),
+		nonce:      take(nonceLen),
+		ciphertext: raw[off:],
+	}, nil
+}
+
+func openV1(path string, raw []byte, password string) (*Vault, error) {
+	if len(raw) < len(magic)+1+saltLen+nonceLen+gcmTagLen {
+		return nil, fmt.Errorf("vault file is truncated or not an OpenVPN Desktop vault")
 	}
 	off := len(magic) + 1
 	salt := append([]byte(nil), raw[off:off+saltLen]...)
 	off += saltLen
-	nonce := raw[off : off+12]
-	off += 12
+	nonce := raw[off : off+nonceLen]
+	off += nonceLen
 	ciphertext := raw[off:]
-
 	key := deriveKey(password, salt)
+	plain, err := openData(key, nonce, ciphertext, v1AAD())
+	if err != nil {
+		return nil, ErrWrongPassword
+	}
+	data, err := decodeData(plain)
+	if err != nil {
+		return nil, err
+	}
+	return &Vault{path: path, version: formatV1, key: key, salt: salt, data: data}, nil
+}
+
+func openV2(path string, raw []byte, password string) (*Vault, error) {
+	parts, err := parseV2(raw)
+	if err != nil {
+		return nil, err
+	}
+	kek := deriveKey(password, parts.salt)
+	key, err := unwrapKey(kek, parts.pwWrap, v2AAD("key:password"))
+	if err != nil {
+		return nil, ErrWrongPassword
+	}
+	v := &Vault{
+		path:    path,
+		version: formatV2,
+		key:     key,
+		salt:    parts.salt,
+		pwWrap:  parts.pwWrap,
+		recSalt: parts.recSalt,
+		recWrap: parts.recWrap,
+	}
+	if err := v.decryptData(parts.nonce, parts.ciphertext, v2AAD("data")); err != nil {
+		return nil, err
+	}
+	return v, nil
+}
+
+func (v *Vault) decryptData(nonce, ciphertext, aad []byte) error {
+	plain, err := openData(v.key, nonce, ciphertext, aad)
+	if err != nil {
+		return fmt.Errorf("vault contents are corrupt: %w", err)
+	}
+	data, err := decodeData(plain)
+	if err != nil {
+		return err
+	}
+	v.data = data
+	return nil
+}
+
+func openData(key, nonce, ciphertext, aad []byte) ([]byte, error) {
 	block, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
@@ -145,10 +344,10 @@ func Open(path, password string) (*Vault, error) {
 	if err != nil {
 		return nil, err
 	}
-	plain, err := gcm.Open(nil, nonce, ciphertext, aad())
-	if err != nil {
-		return nil, ErrWrongPassword
-	}
+	return gcm.Open(nil, nonce, ciphertext, aad)
+}
+
+func decodeData(plain []byte) (*Data, error) {
 	var data Data
 	if err := json.Unmarshal(plain, &data); err != nil {
 		return nil, fmt.Errorf("vault contents are corrupt: %w", err)
@@ -160,15 +359,87 @@ func Open(path, password string) (*Vault, error) {
 		data.Credentials = map[string]model.Credentials{}
 	}
 	data.Settings = data.Settings.Normalize()
-	return &Vault{path: path, key: key, salt: salt, data: &data}, nil
+	return &data, nil
 }
 
-func aad() []byte {
-	return []byte(fmt.Sprintf("%s:%d", magic, formatByte))
+func v1AAD() []byte {
+	return []byte(fmt.Sprintf("%s:%d", magic, formatV1Byte))
+}
+
+func v2AAD(part string) []byte {
+	return []byte(fmt.Sprintf("%s:%d:%s", magic, formatV2Byte, part))
 }
 
 func deriveKey(password string, salt []byte) []byte {
 	return argon2.IDKey([]byte(password), salt, argonTime, argonMemory, argonThread, keyLen)
+}
+
+func deriveRecoveryKey(rawKey, salt []byte) []byte {
+	return argon2.IDKey(rawKey, salt, argonTime, argonMemory, argonThread, keyLen)
+}
+
+func wrapKey(kek, key, aad []byte) ([]byte, error) {
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	if _, err := rand.Read(nonce); err != nil {
+		return nil, err
+	}
+	out := make([]byte, 0, nonceLen+len(key)+gcmTagLen)
+	out = append(out, nonce...)
+	out = gcm.Seal(out, nonce, key, aad)
+	return out, nil
+}
+
+func unwrapKey(kek, wrapped, aad []byte) ([]byte, error) {
+	if len(wrapped) != wrappedKeyLen {
+		return nil, fmt.Errorf("invalid wrapped key length")
+	}
+	block, err := aes.NewCipher(kek)
+	if err != nil {
+		return nil, err
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, err
+	}
+	return gcm.Open(nil, wrapped[:nonceLen], wrapped[nonceLen:], aad)
+}
+
+func randomBytes(n int) ([]byte, error) {
+	out := make([]byte, n)
+	if _, err := rand.Read(out); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func formatRecoveryKey(raw []byte) string {
+	enc := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(raw)
+	var b strings.Builder
+	for i := 0; i < len(enc); i += 4 {
+		if b.Len() > 0 {
+			b.WriteByte('-')
+		}
+		b.WriteString(enc[i : i+4])
+	}
+	return b.String()
+}
+
+func decodeRecoveryKey(input string) ([]byte, error) {
+	cleaned := strings.ToUpper(strings.TrimSpace(input))
+	cleaned = strings.NewReplacer("-", "", " ", "", "\t", "", "\r", "", "\n", "").Replace(cleaned)
+	raw, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(cleaned)
+	if err != nil || len(raw) != recoveryKeyLen {
+		return nil, fmt.Errorf("invalid recovery key")
+	}
+	return raw, nil
 }
 
 func (v *Vault) saveLocked() error {
@@ -179,28 +450,58 @@ func (v *Vault) saveLocked() error {
 	if err != nil {
 		return err
 	}
-	block, err := aes.NewCipher(v.key)
-	if err != nil {
-		return err
-	}
-	gcm, err := cipher.NewGCM(block)
-	if err != nil {
-		return err
-	}
-	nonce := make([]byte, gcm.NonceSize())
-	if _, err := rand.Read(nonce); err != nil {
-		return err
-	}
-	ciphertext := gcm.Seal(nil, nonce, plain, aad())
-
 	var buf bytes.Buffer
 	buf.WriteString(magic)
-	buf.WriteByte(formatByte)
-	buf.Write(v.salt)
-	buf.Write(nonce)
-	buf.Write(ciphertext)
+	switch v.version {
+	case formatV1:
+		buf.WriteByte(formatV1Byte)
+		buf.Write(v.salt)
+		block, err := aes.NewCipher(v.key)
+		if err != nil {
+			return err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return err
+		}
+		nonce := make([]byte, gcm.NonceSize())
+		if _, err := rand.Read(nonce); err != nil {
+			return err
+		}
+		buf.Write(nonce)
+		buf.Write(gcm.Seal(nil, nonce, plain, v1AAD()))
+	case formatV2:
+		if len(v.salt) != saltLen || len(v.recSalt) != saltLen ||
+			len(v.pwWrap) != wrappedKeyLen || len(v.recWrap) != wrappedKeyLen {
+			return fmt.Errorf("vault is missing key material")
+		}
+		block, err := aes.NewCipher(v.key)
+		if err != nil {
+			return err
+		}
+		gcm, err := cipher.NewGCM(block)
+		if err != nil {
+			return err
+		}
+		nonce := make([]byte, gcm.NonceSize())
+		if _, err := rand.Read(nonce); err != nil {
+			return err
+		}
+		buf.WriteByte(formatV2Byte)
+		buf.Write(v.salt)
+		buf.Write(v.recSalt)
+		buf.Write(v.pwWrap)
+		buf.Write(v.recWrap)
+		buf.Write(nonce)
+		buf.Write(gcm.Seal(nil, nonce, plain, v2AAD("data")))
+	default:
+		return fmt.Errorf("unsupported vault format version %d", v.version)
+	}
+	return writeAtomic(v.path, buf.Bytes())
+}
 
-	dir := filepath.Dir(v.path)
+func writeAtomic(path string, body []byte) error {
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
@@ -214,7 +515,7 @@ func (v *Vault) saveLocked() error {
 		tmp.Close()
 		return err
 	}
-	if _, err := tmp.Write(buf.Bytes()); err != nil {
+	if _, err := tmp.Write(body); err != nil {
 		tmp.Close()
 		return err
 	}
@@ -225,7 +526,7 @@ func (v *Vault) saveLocked() error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpName, v.path); err != nil {
+	if err := os.Rename(tmpName, path); err != nil {
 		return err
 	}
 	if d, err := os.Open(dir); err == nil {
@@ -427,26 +728,73 @@ func (v *Vault) UpdateSettings(fn func(*settings.Settings) error) error {
 	return v.saveLocked()
 }
 
-// ChangePassword re-encrypts the vault with a new master password.
+// ChangePassword re-encrypts the vault with a new master password. Existing
+// v1 vaults are re-derived as before; v2 vaults keep the same data key and
+// recovery key and only replace the password-wrapped copy.
 func (v *Vault) ChangePassword(oldPassword, newPassword string) error {
 	if len(newPassword) < minPassword {
 		return fmt.Errorf("the new master password must be at least %d characters", minPassword)
 	}
-	if _, err := Open(v.path, oldPassword); err != nil {
+	opened, err := Open(v.path, oldPassword)
+	if err != nil {
 		return err
+	}
+	if opened.version == formatV1 {
+		salt, err := randomBytes(saltLen)
+		if err != nil {
+			return err
+		}
+		opened.key = deriveKey(newPassword, salt)
+		opened.salt = salt
+		if err := opened.saveLocked(); err != nil {
+			return err
+		}
+	} else if err := opened.SetPassword(newPassword); err != nil {
+		return err
+	}
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	v.version = opened.version
+	v.key = opened.key
+	v.salt = opened.salt
+	v.pwWrap = opened.pwWrap
+	v.recSalt = opened.recSalt
+	v.recWrap = opened.recWrap
+	v.data = opened.data
+	return nil
+}
+
+// SetPassword replaces the master password on an already-unlocked v2 vault.
+// The recovery key stays valid, so a user who recovered access can keep the
+// key they wrote down.
+func (v *Vault) SetPassword(newPassword string) error {
+	if len(newPassword) < minPassword {
+		return fmt.Errorf("the new master password must be at least %d characters", minPassword)
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
 	if v.locked() {
 		return ErrLocked
 	}
-	salt := make([]byte, saltLen)
-	if _, err := rand.Read(salt); err != nil {
+	if v.version != formatV2 {
+		return ErrRecoveryUnsupported
+	}
+	salt, err := randomBytes(saltLen)
+	if err != nil {
 		return err
 	}
-	v.key = deriveKey(newPassword, salt)
-	v.salt = salt
-	return v.saveLocked()
+	kek := deriveKey(newPassword, salt)
+	pwWrap, err := wrapKey(kek, v.key, v2AAD("key:password"))
+	if err != nil {
+		return err
+	}
+	oldSalt, oldWrap := v.salt, v.pwWrap
+	v.salt, v.pwWrap = salt, pwWrap
+	if err := v.saveLocked(); err != nil {
+		v.salt, v.pwWrap = oldSalt, oldWrap
+		return err
+	}
+	return nil
 }
 
 // Fingerprint returns a short non-secret identifier for the vault file, useful

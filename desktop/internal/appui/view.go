@@ -46,17 +46,8 @@ func (a *App) View(c *ui.Context) {
 
 func (a *App) viewUnlock(c *ui.Context) {
 	t := c.Theme()
-	action := "Unlock vault"
-	title := "Welcome back"
-	subtitle := "Enter your master password to unlock your saved profiles and settings."
-	if a.creating {
-		action = "Create vault"
-		title = "Create your vault"
-		subtitle = "Choose a master password. It encrypts every profile and credential on this computer."
-	}
-
 	ui.Row(c).Fill().Background(t.Background).Center().Padding(24).Children(func() {
-		ui.Column(c).WidthPercent(100).MaxWidth(420).Padding(26).Radius(14).Background(t.Surface).Border(1, t.Border).
+		ui.Column(c).WidthPercent(100).MaxWidth(440).Padding(26).Radius(14).Background(t.Surface).Border(1, t.Border).
 			Shadow(0, 8, 24, 0, softShadow(t)).Children(func() {
 			ui.Row(c).Gap(11).AlignItems(ui.Center).Children(func() {
 				ui.Box(c).Size(36, 36).Radius(9).Background(t.Accent).Center().Children(func() {
@@ -68,49 +59,208 @@ func (a *App) viewUnlock(c *ui.Context) {
 				})
 			})
 			ui.Box(c).Height(22)
-			ui.Text(c, title).FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
-			ui.Box(c).Height(4)
-			ui.Text(c, subtitle).FontSize(12.5).TextColor(t.TextMuted).Wrap()
-			ui.Box(c).Height(18)
-
-			ui.Text(c, "Password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
-			first := ui.TextInput(c, &a.password).Password().Label("Master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
-			submit := first.Submitted()
-			if a.creating {
-				ui.Box(c).Height(12)
-				ui.Text(c, "Confirm password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
-				second := ui.TextInput(c, &a.confirm).Password().Label("Confirm master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
-				submit = submit || second.Submitted()
+			switch {
+			case a.recoveryKey != "":
+				a.viewRecoveryKey(c)
+			case a.recoveryOpened != nil:
+				a.viewNewPassword(c)
+			case a.recoveryMode:
+				a.viewRecoveryEntry(c)
+			default:
+				a.viewPasswordForm(c)
 			}
-			if a.unlockError != "" {
-				ui.Box(c).Height(10)
-				ui.Row(c).Gap(7).AlignItems(ui.Start).Children(func() {
-					ui.Icon(c, iconAlert).FontSize(14).TextColor(t.Danger).Margin(1, 0, 0, 0)
-					ui.Text(c, a.unlockError).TextColor(t.Danger).FontSize(12).Wrap().Grow(1)
-				})
-			}
-			if vault.RememberSupported() {
-				ui.Box(c).Height(12)
-				ui.Checkbox(c, &a.remember, "Remember on this device")
-				ui.Text(c, "Stores the password in your system credential store so the app opens without asking. Anyone who can sign in as this user can then open the vault.").
-					FontSize(11).TextColor(t.TextMuted).Wrap()
-			}
-			ui.Box(c).Height(18)
-			if ui.PrimaryButton(c, action).WidthPercent(100).Padding(10, 14).Radius(8).Clicked() || submit {
-				a.submitUnlock()
-			}
-			ui.Box(c).Height(14)
-			ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
-				ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
-				ui.Text(c, "Protected with AES-256-GCM and an Argon2id key. There is no password recovery.").
-					FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
-			})
-			if !a.creating {
-				ui.Box(c).Height(8)
-				ui.Text(c, "Vault: "+a.vaultPath).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+			if a.resetOpen {
+				open := true
+				res := ui.AlertDialog(c, &open, "Reset vault?",
+					"A new vault will be created. The current encrypted vault is saved on this computer as a locked backup, but its profiles, credentials and settings cannot be recovered without the old master password.",
+					"Cancel", "Back up and reset")
+				if res == 1 {
+					a.resetVault()
+				} else if res != -1 {
+					a.resetOpen = false
+				}
 			}
 		})
 	})
+}
+
+func (a *App) viewPasswordForm(c *ui.Context) {
+	t := c.Theme()
+	action := "Unlock vault"
+	title := "Welcome back"
+	subtitle := "Enter your master password to unlock your saved profiles and settings."
+	if a.creating {
+		action = "Create vault"
+		title = "Create your vault"
+		subtitle = "Choose a master password. It encrypts every profile and credential on this computer."
+	}
+	ui.Text(c, title).FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
+	ui.Box(c).Height(4)
+	ui.Text(c, subtitle).FontSize(12.5).TextColor(t.TextMuted).Wrap()
+	ui.Box(c).Height(18)
+
+	ui.Text(c, "Password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
+	first := ui.TextInput(c, &a.password).Password().Label("Master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
+	submit := first.Submitted()
+	if a.creating {
+		ui.Box(c).Height(12)
+		ui.Text(c, "Confirm password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
+		second := ui.TextInput(c, &a.confirm).Password().Label("Confirm master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
+		submit = submit || second.Submitted()
+	}
+	a.unlockMessages(c)
+	a.rememberOption(c)
+	ui.Box(c).Height(18)
+	if ui.PrimaryButton(c, action).WidthPercent(100).Padding(10, 14).Radius(8).Clicked() || submit {
+		a.submitUnlock()
+	}
+	ui.Box(c).Height(14)
+	ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+		ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
+		ui.Text(c, "Protected with AES-256-GCM and an Argon2id key. Save the recovery key shown at creation to get back in if you forget the password.").
+			FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
+	})
+	if !a.creating {
+		ui.Box(c).Height(14)
+		ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+			if a.secondaryButton(c, iconKey, "Use recovery key instead").Clicked() {
+				a.startRecovery()
+			}
+			if ui.Button(c, "Reset vault").TextColor(t.Danger).Padding(7, 12).Radius(8).Clicked() {
+				a.resetOpen = true
+				a.unlockError = ""
+			}
+		})
+		ui.Box(c).Height(8)
+		ui.Text(c, "Vault: "+a.vaultPath).FontSize(10.5).TextColor(t.TextMuted).SingleLine()
+	}
+}
+
+func (a *App) viewRecoveryEntry(c *ui.Context) {
+	t := c.Theme()
+	ui.Text(c, "Unlock with recovery key").FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
+	ui.Box(c).Height(4)
+	ui.Text(c, "Enter the recovery key you saved when you created this vault. You will choose a new master password next.").
+		FontSize(12.5).TextColor(t.TextMuted).Wrap()
+	ui.Box(c).Height(18)
+	ui.Text(c, "Saved recovery key").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
+	input := ui.TextInput(c, &a.recoveryInput).Label("Recovery key").Placeholder("XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX").
+		WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
+	submit := input.Submitted()
+	a.unlockMessages(c)
+	ui.Box(c).Height(18)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		if ui.PrimaryButton(c, "Unlock with key").Padding(10, 14).Radius(8).Clicked() || submit {
+			a.submitRecoveryKey()
+		}
+		if a.secondaryButton(c, nil, "Back").Clicked() {
+			a.cancelRecovery()
+		}
+	})
+	ui.Box(c).Height(14)
+	ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+		ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
+		ui.Text(c, "Recovery keys are only available for vaults created after this feature was added. Older vaults can be backed up and reset instead.").
+			FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
+	})
+}
+
+func (a *App) viewNewPassword(c *ui.Context) {
+	t := c.Theme()
+	ui.Text(c, "Set a new master password").FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
+	ui.Box(c).Height(4)
+	ui.Text(c, "Your recovery key worked. Choose a new master password for this vault.").
+		FontSize(12.5).TextColor(t.TextMuted).Wrap()
+	ui.Box(c).Height(18)
+	ui.Text(c, "New password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
+	first := ui.TextInput(c, &a.password).Password().Label("New master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
+	submit := first.Submitted()
+	ui.Box(c).Height(12)
+	ui.Text(c, "Confirm password").FontSize(12).FontWeight(600).TextColor(t.Text).Padding(0, 1).SingleLine()
+	second := ui.TextInput(c, &a.confirm).Password().Label("Confirm new master password").WidthPercent(100).Padding(9, 11).Radius(8).Border(1, t.Border)
+	submit = submit || second.Submitted()
+	a.unlockMessages(c)
+	a.rememberOption(c)
+	ui.Box(c).Height(18)
+	if ui.PrimaryButton(c, "Set password and unlock").WidthPercent(100).Padding(10, 14).Radius(8).Clicked() || submit {
+		a.submitNewPassword()
+	}
+	ui.Box(c).Height(12)
+	ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+		ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
+		ui.Text(c, "Your recovery key stays valid after this change. Store it separately from your password.").
+			FontSize(11).TextColor(t.TextMuted).Wrap().Grow(1)
+	})
+	ui.Box(c).Height(10)
+	ui.Row(c).Children(func() {
+		if a.secondaryButton(c, nil, "Cancel").Clicked() {
+			a.cancelRecovery()
+		}
+	})
+}
+
+func (a *App) rememberOption(c *ui.Context) {
+	if !vault.RememberSupported() {
+		return
+	}
+	t := c.Theme()
+	ui.Box(c).Height(12)
+	ui.Checkbox(c, &a.remember, "Remember on this device")
+	ui.Text(c, "Stores the password in your system credential store so the app opens without asking. Anyone who can sign in as this user can then open the vault.").
+		FontSize(11).TextColor(t.TextMuted).Wrap()
+}
+
+func (a *App) viewRecoveryKey(c *ui.Context) {
+	t := c.Theme()
+	ui.Text(c, "Save your recovery key").FontSize(20).FontWeight(700).TextColor(t.Text).LineHeight(1.2).SingleLine()
+	ui.Box(c).Height(4)
+	ui.Text(c, "If you forget your master password, this key is the only way back into your vault.").
+		FontSize(12.5).TextColor(t.TextMuted).Wrap()
+	ui.Box(c).Height(14)
+	ui.Column(c).WidthPercent(100).Padding(10).Radius(8).Background(t.Warning.Alpha(0.08)).Border(1, t.Warning.Alpha(0.30)).Children(func() {
+		ui.Row(c).Gap(8).AlignItems(ui.Start).Children(func() {
+			ui.Icon(c, iconAlert).FontSize(15).TextColor(t.Warning).Margin(1, 0, 0, 0)
+			ui.Text(c, "Shown once. Store it in a password manager or write it down somewhere safe.").
+				FontSize(12).TextColor(t.Text).Wrap().Grow(1)
+		})
+	})
+	ui.Box(c).Height(12)
+	ui.Column(c).WidthPercent(100).Padding(12).Radius(8).Background(t.Background).Border(1, t.Border).Gap(4).Children(func() {
+		ui.Text(c, "Recovery key").FontSize(11).FontWeight(600).TextColor(t.TextMuted).SingleLine()
+		ui.Text(c, a.recoveryKey).Font(fontMono).FontSize(14).FontWeight(600).TextColor(t.Text).Wrap().Selectable()
+	})
+	a.unlockMessages(c)
+	ui.Box(c).Height(14)
+	ui.Row(c).Gap(8).AlignItems(ui.Center).Wrap().Children(func() {
+		if a.secondaryButton(c, iconCopy, "Copy key").Clicked() {
+			c.WriteClipboard(a.recoveryKey)
+			a.unlockNotice = "Recovery key copied to the clipboard."
+		}
+		if ui.PrimaryButton(c, "I saved it — continue").Padding(10, 14).Radius(8).Clicked() {
+			a.finishVaultSetup()
+		}
+	})
+	ui.Box(c).Height(12)
+	ui.Text(c, "You will not be able to view this key again after continuing. The vault password alone still unlocks the vault.").
+		FontSize(11).TextColor(t.TextMuted).Wrap()
+}
+
+func (a *App) unlockMessages(c *ui.Context) {
+	t := c.Theme()
+	if a.unlockError != "" {
+		ui.Box(c).Height(10)
+		ui.Row(c).Gap(7).AlignItems(ui.Start).Children(func() {
+			ui.Icon(c, iconAlert).FontSize(14).TextColor(t.Danger).Margin(1, 0, 0, 0)
+			ui.Text(c, a.unlockError).TextColor(t.Danger).FontSize(12).Wrap().Grow(1)
+		})
+	}
+	if a.unlockNotice != "" {
+		ui.Box(c).Height(10)
+		ui.Row(c).Gap(7).AlignItems(ui.Start).Children(func() {
+			ui.Icon(c, iconInfo).FontSize(14).TextColor(t.TextMuted).Margin(1, 0, 0, 0)
+			ui.Text(c, a.unlockNotice).TextColor(t.TextMuted).FontSize(11.5).Wrap().Grow(1)
+		})
+	}
 }
 
 // ---------------------------------------------------------------------------
