@@ -3,24 +3,22 @@ package com.smhasnan.openvpn.ui
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
-import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.List
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -35,16 +33,15 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smhasnan.openvpn.ui.components.DividerLine
 import com.smhasnan.openvpn.ui.components.EmptyState
 import com.smhasnan.openvpn.ui.components.FilterPillRow
-import com.smhasnan.openvpn.ui.components.ProfileAvatar
 import com.smhasnan.openvpn.ui.components.ScreenHeader
 import com.smhasnan.openvpn.ui.components.SectionCard
 import com.smhasnan.openvpn.ui.theme.Dimens
@@ -85,11 +82,10 @@ fun LogsScreen(
     Column(
         modifier = modifier
             .fillMaxSize()
-            .padding(start = Dimens.ScreenPadding, end = Dimens.ScreenPadding, top = 14.dp),
+            .padding(start = Dimens.ScreenPadding, end = Dimens.ScreenPadding, top = 16.dp),
     ) {
         ScreenHeader(
-            eyebrow = "Engine",
-            title = "Diagnostics",
+            title = "Logs",
             subtitle = "Sanitized engine and service events",
             action = {
                 if (entries.isNotEmpty()) {
@@ -103,7 +99,7 @@ fun LogsScreen(
                         IconButton(onClick = onClear) {
                             Icon(
                                 Icons.Filled.Delete,
-                                contentDescription = "Clear diagnostics",
+                                contentDescription = "Clear logs",
                             )
                         }
                     }
@@ -123,35 +119,47 @@ fun LogsScreen(
             },
             onSelect = { filter = it },
         )
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         if (entries.isEmpty()) {
             SectionCard(modifier = Modifier.fillMaxWidth()) {
                 EmptyState(
-                    icon = { ProfileAvatar(emoji = "📋", size = 52.dp) },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.List,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    },
                     title = "No events yet",
                     message = "Connection and engine events appear here. Passwords, keys, and profile contents are never logged.",
-                    iconBackground = false,
                 )
             }
         } else if (filtered.isEmpty()) {
             SectionCard(modifier = Modifier.fillMaxWidth()) {
                 EmptyState(
-                    icon = { ProfileAvatar(emoji = "✅", size = 52.dp) },
+                    icon = {
+                        Icon(
+                            imageVector = Icons.Filled.Check,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(26.dp),
+                        )
+                    },
                     title = "Nothing in this filter",
                     message = "There are no ${filter?.name?.lowercase() ?: ""} events yet.",
                     actionLabel = "Show all",
                     onAction = { filter = null },
-                    iconBackground = false,
                 )
             }
         } else {
             LazyColumn(
                 state = listState,
                 modifier = Modifier.fillMaxSize(),
-                verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 items(filtered) { entry ->
                     LogRow(entry, timeFormat)
+                    DividerLine()
                 }
                 item { Spacer(Modifier.height(24.dp)) }
             }
@@ -171,37 +179,27 @@ private fun LogRow(entry: LogEntry, timeFormat: SimpleDateFormat) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .height(IntrinsicSize.Min)
-            .clip(RoundedCornerShape(12.dp))
-            .background(scheme.surface)
-            .padding(horizontal = 10.dp, vertical = 10.dp),
+            .padding(vertical = 9.dp),
+        verticalAlignment = Alignment.Top,
     ) {
-        Box(
-            modifier = Modifier
-                .width(3.dp)
-                .fillMaxHeight()
-                .background(accent, RoundedCornerShape(2.dp)),
-        )
-        Spacer(Modifier.width(10.dp))
         Text(
             text = timeFormat.format(Date(entry.timestampMillis)),
             style = MaterialTheme.typography.bodySmall,
             fontFamily = FontFamily.Monospace,
             color = scheme.onSurfaceVariant,
+            modifier = Modifier.width(62.dp),
         )
-        Spacer(Modifier.width(8.dp))
         Text(
             text = entry.level.name.take(4),
             style = MaterialTheme.typography.bodySmall,
             fontWeight = FontWeight.Medium,
             fontFamily = FontFamily.Monospace,
             color = accent,
+            modifier = Modifier.width(44.dp),
         )
-        Spacer(Modifier.width(8.dp))
         Text(
             text = entry.message,
             style = MaterialTheme.typography.bodySmall,
-            fontWeight = FontWeight.Normal,
             fontFamily = FontFamily.Monospace,
             color = scheme.onSurface,
             modifier = Modifier.weight(1f),
