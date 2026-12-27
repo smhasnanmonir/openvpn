@@ -34,7 +34,7 @@ where OpenVPN runs as a privileged system process.
 | Split tunneling | **Per-app** include/exclude on Linux (cgroup v2 + nftables marks + policy routing), plus route-based include/exclude networks and optional LAN bypass. New processes are moved into the rule by a one-second monitor; explicit leak/DNS warnings are shown. |
 | Kill switch | **Linux only:** opt-in nftables output policy that allows only loopback, the tunnel, DHCP, IPv6 neighbour discovery and the VPN server. A recovery command removes a stale table. |
 | Captive portal | Explicit connectivity probe (204 = internet, redirect/200 = portal); **Pause VPN and sign in**, opens a validated http(s) sign-in page, then **I signed in — reconnect** checks the network and reconnects. The tunnel is never shown as protected while paused. |
-| Tray and startup | System tray with Show/Connect/Disconnect/Quit, optional minimize-to-tray, start-at-login on Linux (XDG), Windows (Run key) and macOS (LaunchAgent), and optional connect automatically when the app starts. |
+| Tray and startup | System tray with dynamic status and Show/Connect/Disconnect/Check Public IP/Quit; closing or minimizing hides the window to the tray and left-clicking the icon restores it; start-at-login on Linux (XDG), Windows (Run key) and macOS (LaunchAgent), and optional connect automatically when the app starts. |
 | Windows/macOS | Privileged helper **service**: Windows `OpenVPNDesktopHelper` (LocalSystem) and a macOS launchd daemon; token-authenticated loopback jobs, shared sanitization, OpenVPN management and log streaming. The helper is bundled with each installer and installed from the GUI with one administrator prompt. Windows DNS uses TAP + `--block-outside-dns`; macOS DNS uses `networksetup`. |
 | Privacy | No analytics, crash reporter, account or backend. The only network request besides the VPN is the optional public-IP check (`https://api.ipify.org` by default). |
 | Logs | In-memory 500-line ring buffer, credential/key lines redacted, copy/clear from the UI. Nothing is written to disk. |
@@ -258,14 +258,19 @@ DNS fail-closed and fallback resolvers; MTU; compression; cipher policy;
 nftables kill switch; automatic public-IP check and URL; theme; route-based split
 tunneling and LAN bypass; per-app include/exclude with a running-application
 picker and manual paths; captive-portal probe URL and auto-detect; start at
-login, auto-connect on launch, minimize-to-tray; helper status; data folder.
+login, auto-connect on launch; helper status; data folder. Closing or minimizing
+the window keeps the app running in the system tray.
 
 ### Menus and notifications
 
 - **File → Import Profile…** (`Ctrl+O`), **Quit** (`Ctrl+Q`).
 - **Connection → Connect** (`Ctrl+Shift+C`), **Disconnect**
   (`Ctrl+Shift+D`), **Check Public IP**.
-- Desktop notifications on connect, disconnect and failure.
+- Desktop notifications on connect, disconnect and failure (clicking one shows
+  the window).
+- System tray: clicking the icon reopens the window; right-click shows the
+  current status, Show Window, Connect or Disconnect, Check Public IP and Quit.
+  Closing or minimizing the main window hides it to the tray.
 
 ---
 

@@ -9,10 +9,9 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/autostart"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/model"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
-	"github.com/smhasnanmonir/openvpn/desktop/internal/settings"
 )
 
-func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
+func TestShouldHideOnCloseRequiresTray(t *testing.T) {
 	dir := t.TempDir()
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
 	if a.svc == nil {
@@ -21,24 +20,41 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 	t.Cleanup(a.svc.Close)
 
 	if a.ShouldHideOnClose() {
-		t.Fatal("no tray and default settings must close")
+		t.Fatal("no tray must close")
 	}
 	a.SetTrayAvailable(true)
-	if a.ShouldHideOnClose() {
-		t.Fatal("minimize-to-tray is off by default")
-	}
-	if err := a.svc.UpdateSettings(func(s *settings.Settings) error {
-		s.MinimizeToTray = true
-		return nil
-	}); err != nil {
-		t.Fatal(err)
-	}
 	if !a.ShouldHideOnClose() {
-		t.Fatal("tray + minimize-to-tray should hide")
+		t.Fatal("a tray must keep the app running on close or minimize")
 	}
 	a.ForceQuit()
 	if a.ShouldHideOnClose() {
 		t.Fatal("a real quit must not be prevented")
+	}
+}
+
+func TestTrayStatusReflectsSettingsAndProfiles(t *testing.T) {
+	dir := t.TempDir()
+	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
+	t.Cleanup(a.svc.Close)
+
+	st := a.TrayStatus()
+	if st.State != model.StateDisconnected || st.ProfileName != "" {
+		t.Fatalf("fresh tray status = %+v", st)
+	}
+	out := a.svc.ImportFiles([]string{writeProfile(t, dir)})
+	if len(out) != 1 || !out[0].OK() {
+		t.Fatalf("import = %+v", out)
+	}
+	st = a.TrayStatus()
+	if st.ProfileName != "UI Test" {
+		t.Fatalf("tray profile = %+v", st)
+	}
+	a.Shutdown()
+	if st := a.TrayStatus(); st.State != model.StateDisconnected || st.ProfileName != "" {
+		t.Fatalf("shutdown tray status = %+v", st)
 	}
 }
 

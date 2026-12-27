@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,6 +41,7 @@ type App struct {
 	resourcesDir string
 	helperError  string
 
+	svcMu        sync.RWMutex
 	svc          *app.Service
 	startupError string
 
@@ -77,7 +79,6 @@ type App struct {
 	autoIP             bool
 	killSwitch         bool
 	lanBypass          bool
-	minimizeTray       bool
 	autoConnect        bool
 	autoPortalDetect   bool
 	portalProbeURL     string
@@ -364,7 +365,6 @@ func (a *App) loadSettings() {
 	a.autoIP = s.AutoCheckIP
 	a.killSwitch = s.KillSwitch && runtime.GOOS == "linux"
 	a.lanBypass = s.LanBypass
-	a.minimizeTray = s.MinimizeToTray
 	a.autoConnect = s.AutoConnect
 	a.autoPortalDetect = s.AutoPortalDetect
 	a.portalProbeURL = s.PortalProbeURL
@@ -429,7 +429,6 @@ func (a *App) saveSettings() {
 		SplitTunnel:       settings.SplitOff,
 		SplitTunnelCIDRs:  strings.TrimSpace(a.splitCIDRs),
 		LanBypass:         a.lanBypass,
-		MinimizeToTray:    a.minimizeTray,
 		AutoConnect:       a.autoConnect,
 		AutoPortalDetect:  a.autoPortalDetect,
 		PortalProbeURL:    strings.TrimSpace(a.portalProbeURL),
@@ -650,21 +649,45 @@ func (a *App) removeAutostart() {
 // the window must quit rather than hide and strand the user.
 func (a *App) SetTrayAvailable(v bool) { a.trayAvailable = v }
 
-// ShouldHideOnClose decides whether closing the window keeps the app in the
-// tray. A real quit (menu/tray/OS session end) always closes.
-func (a *App) ShouldHideOnClose() bool {
-	if a.forceQuit.Load() || !a.trayAvailable || a.svc == nil {
-		return false
-	}
-	return a.svc.Settings().MinimizeToTray
+// TrayStatus is the small part of the app state the tray menu shows.
+type TrayStatus struct {
+	State           model.VPNState
+	ProfileName     string
+	PausedForPortal bool
 }
 
-// ShowWindow brings the hidden window back.
-func (a *App) ShowWindow() {
-	if a.win != nil {
-		a.win.Show()
-		a.win.Focus()
+// TrayStatus returns a thread-safe snapshot for the tray menu and tooltip.
+func (a *App) TrayStatus() TrayStatus {
+	a.svcMu.RLock()
+	svc := a.svc
+	a.svcMu.RUnlock()
+	if svc == nil {
+		return TrayStatus{State: model.StateDisconnected}
 	}
+	snap := svc.Snapshot()
+	return TrayStatus{
+		State:           snap.State,
+		ProfileName:     snap.ProfileName,
+		PausedForPortal: snap.PausedForPortal,
+	}
+}
+
+// ShouldHideOnClose decides whether closing or minimizing the window keeps the
+// app in the tray. A real quit (menu/tray/OS session end) always closes.
+func (a *App) ShouldHideOnClose() bool {
+	return !a.forceQuit.Load() && a.trayAvailable && a.svc != nil
+}
+
+// ShowWindow brings the hidden or minimized window back to the front.
+func (a *App) ShowWindow() {
+	if a.win == nil {
+		return
+	}
+	if a.win.IsMinimized() {
+		a.win.Restore()
+	}
+	a.win.Show()
+	a.win.Focus()
 }
 
 // HideWindow hides the window while the tray keeps the app alive.
@@ -680,9 +703,12 @@ func (a *App) ForceQuit() { a.forceQuit.Store(true) }
 // Shutdown closes the service, stops any active session and zeros the
 // in-memory data key.
 func (a *App) Shutdown() {
-	if a.svc != nil {
-		a.svc.Close()
-		a.svc = nil
+	a.svcMu.Lock()
+	svc := a.svc
+	a.svc = nil
+	a.svcMu.Unlock()
+	if svc != nil {
+		svc.Close()
 	}
 }
 

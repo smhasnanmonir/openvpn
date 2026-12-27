@@ -970,8 +970,8 @@ func (a *App) settings(c *ui.Context) {
 	})
 
 	a.settingsCard(c, "Startup and system tray", func() {
-		a.switchRow(c, &a.minimizeTray, "Keep running in the system tray when the window is closed",
-			"The tray icon offers Show Window, Connect, Disconnect and Quit.")
+		ui.Text(c, "Closing or minimizing the window keeps the app running in the system tray. Click the tray icon to reopen it; right-click for Connect, Disconnect, Check Public IP and Quit.").
+			FontSize(12).TextColor(t.TextMuted).Wrap()
 		a.switchRow(c, &a.autoConnect, "Connect automatically when the app starts",
 			"Useful with start at login: the tunnel starts as soon as the app opens.")
 		status := "not installed"

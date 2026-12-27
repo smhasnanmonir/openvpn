@@ -156,8 +156,12 @@ mutate view state from a background goroutine directly.
 - **Captive portal:** the probe treats a redirect or 200 as a portal; keep
   `--dns-updown disable` so OpenVPN cannot apply DNS behind the policy. Never
   open a portal URL without `captiveportal.ValidatePortalURL`.
-- **Tray:** if `NewTray` fails there is no StatusNotifier host; do not hide the
-  window on close in that case. A real quit must set `forceQuit`/call `Exit`.
+- **Tray:** closing or minimizing the window hides it to the tray whenever the
+  tray is available; if `NewTray` fails there is no StatusNotifier host, so do
+  not hide the window or the user would be stranded. Left-clicking the tray
+  icon shows the window; the right-click menu is status + Show Window +
+  Connect/Disconnect + Check Public IP + Quit. A real quit must set
+  `forceQuit`/call `Exit`.
 - **Autostart:** the XDG entry runs `--autoconnect`; the local store opens
   automatically at startup. Keep the executable path absolute and quote it for
   the `Exec` key.

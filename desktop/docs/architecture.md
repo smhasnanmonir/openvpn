@@ -218,12 +218,14 @@ disclosed in `SECURITY.md`.
 
 ## Tray and startup
 
-The window has an embedded 1024 px app icon scaled to 32 px for the tray. The
-tray menu is Show Window / Connect / Disconnect / Check Public IP / Quit.
-`MinimizeToTray` prevents the window-close event and hides the window; if tray
-creation failed (no StatusNotifier host), the app does not hide, so the user is
-never stranded. A real quit sets `forceQuit` (via `OnBeforeQuit`) and calls
-`Application.Exit`.
+The window has an embedded 1024 px app icon scaled to 32 px for the tray.
+Closing the window or minimizing it hides it to the tray whenever the tray is
+available, regardless of settings. Left-clicking the tray icon shows and
+restores the window; the right-click menu is refreshed from the service
+snapshot and shows the current status, Show Window, Connect or Disconnect,
+Check Public IP and Quit. If tray creation failed (no StatusNotifier host), the
+app does not hide, so the user is never stranded. A real quit sets `forceQuit`
+(via `OnBeforeQuit`) and calls `Application.Exit`.
 
 `internal/autostart` writes
 `$XDG_CONFIG_HOME/autostart/openvpn-desktop.desktop` with

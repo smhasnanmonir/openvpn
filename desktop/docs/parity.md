@@ -42,7 +42,7 @@ implemented.
 | Captive portal pause/sign-in | ✅ | HTTP probe; pause sets an honest `pausedForPortal` state; validated http(s) sign-in URL; reconnect only after a 204. Automatic detection can be disabled. |
 | Public IP check | ✅ | Off by default; `https://api.ipify.org`, 256-byte response, IP-literal validation. |
 | Notifications | ✅ | Desktop notifications on connect/disconnect/failure. |
-| Quick Settings tile | ✅ | System tray with Show/Connect/Disconnect/Quit plus optional minimize-to-tray; desktop menu and notifications. Tray availability depends on the OS host. |
+| Quick Settings tile | ✅ | System tray with dynamic status + Show/Connect/Disconnect/Quit; close and minimize hide to the tray; left-click reopens the window; desktop menu and notifications. Tray availability depends on the OS host. |
 | Theme system/light/dark | ✅ | MyGo native theme. |
 | Multiple profiles + selection | ✅ | Profile list, select/use, delete. |
 | Profile emoji | ✅ | Default emoji per import. |

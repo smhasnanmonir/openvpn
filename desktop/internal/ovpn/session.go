@@ -106,6 +106,7 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 	s := &Session{
 		spec:    spec,
 		events:  make(chan Event, 512),
+		done:    make(chan struct{}),
 		tempDir: tempDir,
 		stopped: make(chan struct{}),
 	}

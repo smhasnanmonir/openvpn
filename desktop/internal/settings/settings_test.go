@@ -7,7 +7,7 @@ func TestDefaultsAndNormalize(t *testing.T) {
 	if d.PortalProbeURL == "" || !d.AutoPortalDetect {
 		t.Fatalf("portal defaults = %+v", d)
 	}
-	if d.AutoConnect || d.MinimizeToTray {
+	if d.AutoConnect {
 		t.Fatal("startup defaults should be opt-in")
 	}
 	var zero Settings

@@ -143,7 +143,6 @@ type Settings struct {
 	SplitTunnel      SplitTunnelMode   `json:"splitTunnel"`
 	SplitTunnelCIDRs string            `json:"splitTunnelCidrs"`
 	LanBypass        bool              `json:"lanBypass"`
-	MinimizeToTray   bool              `json:"minimizeToTray"`
 	AutoConnect      bool              `json:"autoConnect"`
 	AutoConnectID    string            `json:"autoConnectProfile,omitempty"`
 	// PortalProbeURL is the plain-HTTP connectivity check used to detect a
@@ -171,7 +170,6 @@ func Default() Settings {
 		KillSwitch:       false,
 		SplitTunnel:      SplitOff,
 		LanBypass:        false,
-		MinimizeToTray:   false,
 		AutoConnect:      false,
 		PortalProbeURL:   "http://connectivitycheck.gstatic.com/generate_204",
 		AutoPortalDetect: true,
