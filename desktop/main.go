@@ -47,7 +47,10 @@ func main() {
 	a := appui.New(vaultPath, dataDir, helper, autoConnect)
 	a.SetPaths(executableDir(), resources)
 
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.ForceQuit() })
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		a.ForceQuit()
+		a.Shutdown()
+	})
 
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{

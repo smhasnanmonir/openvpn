@@ -83,10 +83,17 @@ func loadAutoSecret(vaultPath string) string {
 func saveAutoSecret(vaultPath, secret string) error {
 	if RememberSupported() {
 		if err := SaveRemembered(vaultPath, secret); err == nil {
+			_ = repairFileAccess(RememberPath(vaultPath))
 			return nil
 		}
 	}
-	return os.WriteFile(AutoKeyPath(vaultPath), []byte(secret+"\n"), 0o600)
+	keyPath := AutoKeyPath(vaultPath)
+	if err := os.WriteFile(keyPath, []byte(secret+"\n"), 0o600); err != nil {
+		return err
+	}
+	_ = os.Chmod(keyPath, 0o600)
+	_ = repairFileAccess(keyPath)
+	return nil
 }
 
 func clearAutoSecret(vaultPath string) {

@@ -677,8 +677,18 @@ func (a *App) HideWindow() {
 // ForceQuit allows the close handler to proceed during a real quit.
 func (a *App) ForceQuit() { a.forceQuit.Store(true) }
 
+// Shutdown closes the service, stops any active session and zeros the
+// in-memory data key.
+func (a *App) Shutdown() {
+	if a.svc != nil {
+		a.svc.Close()
+		a.svc = nil
+	}
+}
+
 // Quit exits immediately without trapping the user in the tray.
 func (a *App) Quit() {
+	a.Shutdown()
 	a.forceQuit.Store(true)
 	mygo.App.Exit(0)
 }
