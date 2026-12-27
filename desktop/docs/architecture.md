@@ -254,6 +254,16 @@ See [`../SECURITY.md`](../SECURITY.md). In code:
 `0600` write in a `0700` directory. The service reads profiles/credentials
 through the vault's mutex-protected API; the UI never touches the file.
 
+Format v1 derives the data key directly from the password. Format v2 generates
+a random 32-byte data key and stores two AES-GCM key wraps: one under the
+Argon2id password key and one under an Argon2id key derived from a 160-bit
+one-time recovery key. `OpenWithRecovery` undoes the recovery wrap so the user
+can call `SetPassword`; `ChangePassword` keeps the data key and recovery wrap.
+A forgotten password for a v1 vault cannot be recovered cryptographically —
+the unlock screen offers a reset that renames the locked vault to a dated
+`.locked-backup-*` file (and clears any remembered password) before creating a
+new vault.
+
 ## Importer
 
 `internal/app/importer.go` + `internal/profile`:

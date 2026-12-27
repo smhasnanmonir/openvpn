@@ -60,7 +60,11 @@ where OpenVPN runs as a privileged system process.
   explicit nftables kill switch instead; when it is off, the app does not claim
   system-wide protection.
 - **Vault unlock** uses a master password (no desktop hardware Keystore
-  equivalent is assumed); there is no biometric unlock.
+  equivalent is assumed); there is no biometric unlock. New vaults also receive
+  a one-time recovery key that can unlock the vault and set a new password if
+  the master password is forgotten. Older v1 vaults remain readable; if their
+  password is lost, the unlock screen can back up the locked vault and start
+  fresh.
 - **Captive portals** use an explicit HTTP connectivity probe rather than an
   OS connectivity API. The app can pause the tunnel, open the portal's
   validated http(s) URL, and reconnect after a successful check. There is no
@@ -173,9 +177,11 @@ Run the app:
 ./build/linux-amd64/openvpn-desktop
 ```
 
-On first launch, choose a master password. Then import a `.ovpn` profile (and
-its certificate/key files, if it references them) from **Profiles → Import
-.ovpn**, enter credentials if the profile needs them, and press **Connect**.
+On first launch, choose a master password and save the recovery key shown next.
+Then import a `.ovpn` profile (and its certificate/key files, if it references
+them) from **Profiles → Import .ovpn**, enter credentials if the profile needs
+them, and press **Connect**. If you forget the master password, use **Use
+recovery key instead**; **Reset vault** backs up the locked file and starts over.
 
 For unattended launch, use `--autoconnect` (or
 `OPENVPN_DESKTOP_AUTOCONNECT=1`) and **Install start at login** in Settings
