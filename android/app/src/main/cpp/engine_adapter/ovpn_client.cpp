@@ -296,10 +296,16 @@ int AndroidTunBuilder::tun_builder_establish()
 
 bool AndroidTunBuilder::tun_builder_persist()
 {
-    // Android TUN persistence across reconnect is intentionally disabled. A
-    // fresh VpnService.Builder session is used for every connection so stale
-    // file descriptors can never survive a service restart.
-    return false;
+    // Keep the Android VpnService TUN descriptor (and its routes/DNS/rules)
+    // across OpenVPN Core's internal reconnects and PAUSE/RESUME cycles so
+    // traffic is captured and blocked instead of leaking to the underlying
+    // network while reconnecting. Core only reuses the descriptor when the
+    // captured tun options are identical; when they change it calls
+    // tun_builder_new() + tun_builder_establish() again and Android atomically
+    // replaces the interface. The descriptor is closed on final disconnect and
+    // is never reused across service restarts (a fresh session builds a fresh
+    // TUN).
+    return true;
 }
 
 void AndroidTunBuilder::tun_builder_establish_lite()

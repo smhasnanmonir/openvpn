@@ -19,7 +19,12 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.evalConfig(content))
+            val json = JSONObject(
+                String(
+                    OpenVpnNative.evalConfig(content.toByteArray(Charsets.UTF_8)),
+                    Charsets.UTF_8,
+                ),
+            )
             NativeEvalResult(
                 error = json.optBoolean("error"),
                 message = json.optString("message"),
@@ -58,7 +63,12 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.mergeConfig(path))
+            val json = JSONObject(
+                String(
+                    OpenVpnNative.mergeConfig(path.toByteArray(Charsets.UTF_8)),
+                    Charsets.UTF_8,
+                ),
+            )
             val status = json.optString("status")
             val success = status == "MERGE_SUCCESS"
             MergeResult(
@@ -124,7 +134,7 @@ object NativeEngine {
             return mapOf("coreVersion" to "unavailable", "platform" to "unknown", "copyright" to "")
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.engineInfo())
+            val json = JSONObject(String(OpenVpnNative.engineInfo(), Charsets.UTF_8))
             mapOf(
                 "coreVersion" to json.optString("coreVersion"),
                 "platform" to json.optString("platform"),
@@ -139,7 +149,7 @@ object NativeEngine {
             return Result.failure(IllegalStateException("Native engine is unavailable."))
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.selfTest())
+            val json = JSONObject(String(OpenVpnNative.selfTest(), Charsets.UTF_8))
             val ok = json.optBoolean("ok")
             val message = LogSanitizer.sanitize(json.optString("message"))
             if (ok) "OpenVPN Core crypto self-test passed." else message.take(500).ifBlank { "Crypto self-test failed." }
