@@ -16,8 +16,12 @@
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OpenVPN Desktop"
   ; Run the installed Program Files helper copy (admin-only), never a
   ; user-writable copy in %TEMP% or $INSTDIR, so a local user cannot replace
-  ; the executable that the elevated uninstaller starts.
-  ExecShell "runas" "$PROGRAMFILES64\OpenVPN Desktop\openvpn-desktop-helper.exe" \
-    "uninstall-service --purge --user-config $\"$APPDATA\openvpn-desktop\service.json$\"" \
-    SW_SHOWNORMAL
+  ; the executable that the elevated uninstaller starts. If that copy is
+  ; missing, skip the UAC prompt; the service and config must then be removed
+  ; manually.
+  IfFileExists "$PROGRAMFILES64\OpenVPN Desktop\openvpn-desktop-helper.exe" 0 customUnInstall_skip
+    ExecShell "runas" "$PROGRAMFILES64\OpenVPN Desktop\openvpn-desktop-helper.exe" \
+      "uninstall-service --purge --user-config $\"$APPDATA\openvpn-desktop\service.json$\"" \
+      SW_SHOWNORMAL
+  customUnInstall_skip:
 !macroend

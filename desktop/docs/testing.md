@@ -11,9 +11,12 @@ go vet ./...
 go build ./...
 ```
 
-Current result: **all packages passing** on Linux and Windows (Windows CI runs
-the install-free tests plus a conditional `-race` run when cgo/gcc is present).
-The live-tunnel integration tests are separate and root-only.
+Current verification state (2026-12-28): on Windows, not elevated,
+`go test ./... -count=1` passes except `internal/serviceinstall`
+`TestWindowsTokenACLs`, which needs elevation. On Linux and darwin only
+`go vet ./...` and `go build ./...` were run (cross-compilation; the tests were
+not run on those targets from this host). The live-tunnel integration tests are
+separate and root-only.
 
 | Package | What is covered |
 |---|---|
@@ -33,7 +36,6 @@ The live-tunnel integration tests are separate and root-only.
 | `internal/settings` | Defaults/normalization, portal URL validation, CIDR parsing/validation. |
 | `internal/appui` | Unlock screen (remember password off by default), vault creation through the view, tabs, profile rendering, wrong password, warnings, **viewport layout** (Home/Settings/Logs content inside the window with non-zero size), async helper-install state, lock clearing credentials, captured service for import, tray presentation and quit confirmation policy. |
 | `root` | Data-directory override, hidden/auto-connect startup helper, testenv-gated environment flags ignored in release builds. |
-| root | Data-directory override. |
 
 `TestContentIsInsideTheViewport` is important: MyGo's flex layout treats
 `Fill()` on a nested row/card as “consume all remaining height”, which pushed

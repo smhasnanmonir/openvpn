@@ -122,7 +122,6 @@ type App struct {
 	trayAvailable      bool
 	forceQuit          atomic.Bool
 	tray               *mygo.Tray
-	trayMenu           *mygo.Menu
 	trayConnect        *mygo.MenuItem
 	trayDisconnect     *mygo.MenuItem
 	traySynced         bool
@@ -136,6 +135,8 @@ type App struct {
 	pendingConnectAfterInstall bool
 	runOnUI                    func(func())
 	quitConfirm                bool
+	// testSnapshot overrides the service snapshot in unit tests.
+	testSnapshot *model.Snapshot
 }
 
 // New builds the app state. The remembered-password option is off by default.
@@ -146,8 +147,16 @@ func New(vaultPath, dataDir string, helper ovpn.HelperInfo, autoConnect ...bool)
 	if len(autoConnect) > 0 {
 		a.autoConnectFlag = autoConnect[0]
 	}
-	a.remember = false
-	if !vault.Exists(vaultPath) {
+	exists := vault.Exists(vaultPath)
+	remembered := ""
+	if exists {
+		remembered = vault.LoadRemembered(vaultPath)
+	}
+	// Keep the opt-in checkbox ticked whenever a saved password exists, even
+	// if it no longer opens the vault, so a typed unlock does not silently
+	// forget it.
+	a.remember = remembered != ""
+	if !exists {
 		a.creating = true
 	} else if pass := envPassphrase(); pass != "" {
 		if v, err := vault.Open(vaultPath, pass); err == nil {
@@ -155,11 +164,11 @@ func New(vaultPath, dataDir string, helper ovpn.HelperInfo, autoConnect ...bool)
 		} else {
 			a.unlockError = err.Error()
 		}
-	} else if pass := vault.LoadRemembered(vaultPath); pass != "" {
+	} else if remembered != "" {
 		// A saved password that no longer opens the vault (restored backup,
 		// changed password) falls through to the unlock form instead of
 		// blocking the app on an error the user cannot act on.
-		if v, err := vault.Open(vaultPath, pass); err == nil {
+		if v, err := vault.Open(vaultPath, remembered); err == nil {
 			a.attach(v)
 		}
 	}
@@ -182,14 +191,14 @@ func (a *App) SetPaths(selfDir, resourcesDir string) {
 func (a *App) InstallHelper() { a.startInstallHelper(false) }
 
 func (a *App) startInstallHelper(connectAfter bool) {
+	if connectAfter {
+		a.pendingConnectAfterInstall = true
+	}
 	if a.helperInstalling {
 		return
 	}
 	a.helperError = ""
 	a.helperInstalling = true
-	if connectAfter {
-		a.pendingConnectAfterInstall = true
-	}
 	helper := a.helper
 	a.setToast("Installing the privileged helper…")
 	go func() {
@@ -346,6 +355,7 @@ func (a *App) ForgetRemembered() {
 
 func (a *App) lock() {
 	if a.svc != nil {
+		// integration: call a.svc.Lock() once Service.Lock exists (DS branch)
 		a.svc.Close()
 		a.svc = nil
 	}
@@ -818,7 +828,6 @@ func (a *App) SetTrayAvailable(v bool) { a.trayAvailable = v }
 // state follow the session snapshot. The menu items are identified by ID.
 func (a *App) AttachTray(t *mygo.Tray, menu *mygo.Menu) {
 	a.tray = t
-	a.trayMenu = menu
 	if menu != nil {
 		a.trayConnect = menu.ItemByID("tray-connect")
 		a.trayDisconnect = menu.ItemByID("tray-disconnect")
@@ -842,9 +851,9 @@ func trayPresentation(locked bool, snap model.Snapshot) (tip string, connectOn, 
 	return tip, connectOn, disconnectOn
 }
 
-// updateTray reflects the current snapshot in the tray tooltip and menu. It
-// runs on the UI thread from View.
-func (a *App) updateTray() {
+// UpdateTray reflects the current snapshot in the tray tooltip and menu. It
+// runs on the UI thread from View and from the background ticker in main.
+func (a *App) UpdateTray() {
 	if a.tray == nil {
 		return
 	}
@@ -854,30 +863,23 @@ func (a *App) updateTray() {
 		snap = a.svc.Snapshot()
 	}
 	tip, connectOn, disconnectOn := trayPresentation(locked, snap)
-	changed := !a.traySynced
 	if tip != a.trayTip {
 		a.tray.SetToolTip(tip)
 		a.trayTip = tip
-		changed = true
 	}
 	if !a.traySynced || connectOn != a.trayConnectOn {
 		if a.trayConnect != nil {
 			a.trayConnect.SetEnabled(connectOn)
 		}
 		a.trayConnectOn = connectOn
-		changed = true
 	}
 	if !a.traySynced || disconnectOn != a.trayDisconnectOn {
 		if a.trayDisconnect != nil {
 			a.trayDisconnect.SetEnabled(disconnectOn)
 		}
 		a.trayDisconnectOn = disconnectOn
-		changed = true
 	}
 	a.traySynced = true
-	if changed && a.trayMenu != nil {
-		a.tray.SetMenu(a.trayMenu)
-	}
 }
 
 // minimizeToTrayByDefault keeps the app in the tray when the window is closed
@@ -922,15 +924,21 @@ func shouldConfirmQuit(snap model.Snapshot) bool { return snap.State.IsActive() 
 
 // ShouldConfirmClose reports whether a window close needs confirmation.
 func (a *App) ShouldConfirmClose() bool {
-	if a.forceQuit.Load() || a.svc == nil {
+	if a.forceQuit.Load() {
+		return false
+	}
+	if a.testSnapshot != nil {
+		return shouldConfirmQuit(*a.testSnapshot)
+	}
+	if a.svc == nil {
 		return false
 	}
 	return shouldConfirmQuit(a.svc.Snapshot())
 }
 
-// OnBeforeQuit closes the service (bounded) and asks before quitting while a
-// VPN session is active. OS session end cannot be canceled, so it only closes
-// the service.
+// OnBeforeQuit asks before quitting while a VPN session is active. The service
+// is closed only in OnWillQuit, once the quit can no longer be canceled.
+// OS session end cannot be canceled, so that branch closes the service now.
 func (a *App) OnBeforeQuit(e *mygo.QuitEvent) {
 	if e.SessionEnding {
 		a.forceQuit.Store(true)
@@ -942,6 +950,12 @@ func (a *App) OnBeforeQuit(e *mygo.QuitEvent) {
 		a.RequestQuitConfirmation()
 		return
 	}
+	// Mark the quit approved so window-close handlers do not hide or confirm.
+	a.forceQuit.Store(true)
+}
+
+// OnWillQuit runs after the quit can no longer be canceled.
+func (a *App) OnWillQuit() {
 	a.forceQuit.Store(true)
 	a.closeService()
 }
@@ -967,11 +981,16 @@ func (a *App) closeService() {
 	}
 }
 
-// Quit exits through the normal quit path so OnBeforeQuit closes the service
-// and releases foreground resources without trapping the user in the tray.
+// RequestQuit starts the normal quit path, which confirms while connected and
+// closes the service in OnWillQuit.
+func (a *App) RequestQuit() {
+	mygo.App.Quit()
+}
+
+// Quit is the forced quit used after the in-app confirmation dialog. It still
+// goes through OnWillQuit for service shutdown.
 func (a *App) Quit() {
 	a.forceQuit.Store(true)
-	a.closeService()
 	mygo.App.Quit()
 }
 

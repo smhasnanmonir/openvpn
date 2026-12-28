@@ -20,6 +20,15 @@ var runValueName = "OpenVPN Desktop"
 // currentExecutable is replaceable in tests.
 var currentExecutable = os.Executable
 
+// SetRunValueNameForTest overrides the HKCU Run value name for a test and
+// returns a restore function. Tests must use it so they never touch the real
+// OpenVPN Desktop startup entry.
+func SetRunValueNameForTest(name string) (restore func()) {
+	old := runValueName
+	runValueName = name
+	return func() { runValueName = old }
+}
+
 // Supported reports whether the per-user Run key is available.
 func Supported() bool { return true }
 

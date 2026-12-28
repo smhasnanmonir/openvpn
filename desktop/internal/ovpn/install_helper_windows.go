@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"time"
 	"unsafe"
 
@@ -24,6 +26,7 @@ var procShellExecuteExW = windows.NewLazySystemDLL("shell32.dll").NewProc("Shell
 
 const (
 	seeMaskNoCloseProcess = 0x00000040
+	seeMaskNoAsync        = 0x00000100
 	swShowNormal          = 1
 	waitObject0           = 0x00000000
 )
@@ -47,7 +50,7 @@ type shellExecuteInfo struct {
 	hProcess       uintptr
 }
 
-const helperInstallTimeout = 2 * time.Minute
+const helperInstallTimeout = 5 * time.Minute
 
 // InstallHelper starts the bundled helper with a UAC prompt, waits for the
 // elevated process to exit and verifies its exit code, then waits for the
@@ -90,6 +93,14 @@ func InstallHelper(h HelperInfo) error {
 // to exit (bounded by timeout) and returns an error for a non-zero exit code or
 // a cancelled UAC prompt. ShellExecute alone does not wait for the installer.
 func shellExecuteRunAsWait(file, params string, timeout time.Duration) error {
+	// ShellExecuteExW is a COM-era shell API; initialize an STA on this
+	// goroutine's thread and pair it with CoUninitialize.
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	if coErr := windows.CoInitializeEx(0, windows.COINIT_APARTMENTTHREADED|windows.COINIT_DISABLE_OLE1DDE); coErr == nil || coErr == syscall.Errno(1) {
+		defer windows.CoUninitialize()
+	}
+
 	verb, err := windows.UTF16PtrFromString("runas")
 	if err != nil {
 		return err
@@ -103,7 +114,7 @@ func shellExecuteRunAsWait(file, params string, timeout time.Duration) error {
 		return err
 	}
 	info := shellExecuteInfo{
-		fMask:        seeMaskNoCloseProcess,
+		fMask:        seeMaskNoCloseProcess | seeMaskNoAsync,
 		lpVerb:       verb,
 		lpFile:       filePtr,
 		lpParameters: argPtr,

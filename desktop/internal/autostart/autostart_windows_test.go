@@ -14,12 +14,11 @@ import (
 // end, so tests never overwrite the real OpenVPN Desktop startup entry.
 func isolateRunValue(t *testing.T) {
 	t.Helper()
-	oldName := runValueName
 	oldExe := currentExecutable
-	runValueName = fmt.Sprintf("OpenVPN Desktop Test %d", os.Getpid())
+	restore := SetRunValueNameForTest(fmt.Sprintf("OpenVPN Desktop Test %d", os.Getpid()))
 	t.Cleanup(func() {
 		_ = Remove()
-		runValueName = oldName
+		restore()
 		currentExecutable = oldExe
 	})
 }

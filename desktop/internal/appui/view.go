@@ -27,7 +27,7 @@ func (a *App) View(c *ui.Context) {
 		dark = a.svc.Settings().Theme == settings.ThemeDark
 	}
 	c.SetTheme(appTheme(dark))
-	a.updateTray()
+	a.UpdateTray()
 
 	if a.svc == nil {
 		a.viewUnlock(c)

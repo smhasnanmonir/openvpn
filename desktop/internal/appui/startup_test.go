@@ -1,7 +1,10 @@
 package appui
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -52,6 +55,18 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 func TestInstallAutostartFromUI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	switch runtime.GOOS {
+	case "windows":
+		restore := autostart.SetRunValueNameForTest(fmt.Sprintf("OpenVPN Desktop Test %d", os.Getpid()))
+		t.Cleanup(func() {
+			_ = autostart.Remove()
+			restore()
+		})
+	case "darwin":
+		restore := autostart.SetLaunchAgentForTest("com.example.openvpn-desktop.test",
+			filepath.Join(dir, "test.plist"))
+		t.Cleanup(restore)
+	}
 	v, err := vault.Create(filepath.Join(dir, "vault.ovpnx"), "test-password-123")
 	if err != nil {
 		t.Fatal(err)

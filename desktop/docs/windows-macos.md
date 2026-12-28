@@ -116,7 +116,10 @@ The GUI reads the user token and connects without a restart.
 ### Uninstall
 
 Use **Settings → Apps → OpenVPN Desktop → Uninstall**. The NSIS uninstaller
-stops and removes the service. Terminal fallback:
+stops and removes the service by running the admin-only Program Files helper
+copy and deletes the per-user start-at-login value. If that Program Files
+helper copy is missing, the uninstaller skips the UAC prompt; remove the
+`OpenVPNDesktopHelper` service and the config manually. Terminal fallback:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File desktop\scripts\install-windows-service.ps1 -Uninstall

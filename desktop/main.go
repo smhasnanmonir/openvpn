@@ -10,6 +10,8 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
@@ -49,7 +51,16 @@ func main() {
 	a := appui.New(vaultPath, dataDir, helper, autoConnect)
 	a.SetPaths(executableDir(), resources)
 
+	trayStop := make(chan struct{})
+	var trayStopOnce sync.Once
+	stopTrayTicker := func() {
+		trayStopOnce.Do(func() { close(trayStop) })
+	}
 	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { a.OnBeforeQuit(e) })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		stopTrayTicker()
+		a.OnWillQuit()
+	})
 
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
@@ -65,7 +76,7 @@ func main() {
 				updater.MenuItem(),
 				mygo.Separator(),
 				{Label: "Quit", Accelerator: "CmdOrCtrl+Q", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.Quit()
+					a.RequestQuit()
 				}},
 			}},
 			{Label: "Connection", Submenu: []*mygo.MenuItem{
@@ -91,7 +102,7 @@ func main() {
 			mygo.Separator(),
 			{Label: "Check Public IP", Click: func(*mygo.MenuItem, *mygo.Window) { a.CheckPublicIPFromMenu() }},
 			mygo.Separator(),
-			{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.Quit() }},
+			{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.RequestQuit() }},
 		})
 		tray, trayErr := mygo.NewTray(mygo.TrayOptions{
 			ID:      "openvpn-desktop",
@@ -106,6 +117,21 @@ func main() {
 			trayAvailable = true
 			a.SetTrayAvailable(true)
 			a.AttachTray(tray, trayMenu)
+			a.UpdateTray()
+			// A hidden MyGo window draws no frames, so update the tray from a
+			// main-thread ticker even while the window is hidden.
+			go func() {
+				ticker := time.NewTicker(time.Second)
+				defer ticker.Stop()
+				for {
+					select {
+					case <-ticker.C:
+						mygo.RunOnMain(a.UpdateTray)
+					case <-trayStop:
+						return
+					}
+				}
+			}()
 		}
 
 		w := mygo.NewWindow(mygo.WindowOptions{

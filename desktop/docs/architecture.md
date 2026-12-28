@@ -230,8 +230,10 @@ closes the service in `OnBeforeQuit`. `MinimizeToTray` prevents the window-close
 event and hides the window on Linux; on Windows and macOS with a tray, closing
 the window hides to the tray by default. If tray creation failed (no
 StatusNotifier host), the app does not hide, so the user is never stranded. A
-real quit sets `forceQuit` (via `OnBeforeQuit`), closes the service and calls
-`Application.Quit`.
+real quit goes through `OnBeforeQuit` (confirming while connected), then sets
+`forceQuit` and closes the service in `OnWillQuit` before the app exits. A
+main-thread ticker keeps the tray tooltip/menu state current even while the
+window is hidden.
 
 `internal/autostart` writes
 `$XDG_CONFIG_HOME/autostart/openvpn-desktop.desktop` with
