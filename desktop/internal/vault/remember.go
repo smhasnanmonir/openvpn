@@ -6,7 +6,7 @@ import (
 )
 
 // ErrRememberUnsupported means this platform has no usable system credential
-// store, so the master password has to be typed on every launch.
+// store, so callers must fall back to the private 0600 key file.
 var ErrRememberUnsupported = errors.New("this system has no supported credential store")
 
 // RememberPath is the file the platform credential store uses for a vault. On

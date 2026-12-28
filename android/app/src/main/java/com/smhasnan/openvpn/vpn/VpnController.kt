@@ -58,12 +58,34 @@ object VpnController {
     private val publisherStarted = AtomicBoolean(false)
 
     fun prepare(profileId: String, name: String, emoji: String) {
-        _snapshot.value = VpnSnapshot(
-            state = VpnState.PREPARING,
-            profileId = profileId,
-            profileName = name,
-            profileEmoji = emoji,
-        )
+        _snapshot.update { current ->
+            VpnSnapshot(
+                state = VpnState.PREPARING,
+                profileId = profileId,
+                profileName = name,
+                profileEmoji = emoji,
+                // Keep the system Always-on/lockdown reading published by the
+                // running service across every new connection attempt.
+                alwaysOn = current.alwaysOn,
+                lockdown = current.lockdown,
+            )
+        }
+    }
+
+    /**
+     * Publishes the system Always-on / lockdown state read by the running
+     * VpnService via [android.net.VpnService.isAlwaysOn] and
+     * [android.net.VpnService.isLockdownEnabled] (API 29+). Null means unknown
+     * or not running.
+     */
+    fun updateSystemVpnStatus(alwaysOn: Boolean?, lockdown: Boolean?) {
+        _snapshot.update { current ->
+            if (current.alwaysOn == alwaysOn && current.lockdown == lockdown) {
+                current
+            } else {
+                current.copy(alwaysOn = alwaysOn, lockdown = lockdown)
+            }
+        }
     }
 
     /**
@@ -104,6 +126,11 @@ object VpnController {
         // CONNECTION_TIMEOUT carry no info text, so the mapped message is the
         // only usable explanation and must reach the diagnostics list.
         when {
+            // Core marks DYNAMIC_CHALLENGE as error+fatal, but the payload
+            // contains the CRV1 cookie (state ID and encoded username). The
+            // challenge prompt is shown in the UI via the snapshot; never log
+            // the event or its payload.
+            name == "DYNAMIC_CHALLENGE" -> Unit
             error || fatal -> {
                 val message = mapped.message ?: name
                 appendLog(LogLevel.ERROR, message)

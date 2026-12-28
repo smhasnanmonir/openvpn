@@ -6,13 +6,14 @@ import kotlin.random.Random
  * Bounded retry policy for a session that OpenVPN Core put in its `PAUSE` state
  * after a post-connect connection timeout.
  *
- * While Core is paused the tunnel is closed, so the device is no longer
- * protected by the VPN. Core emits `RESUME` and starts a fresh connection
- * attempt when it is asked to; if that attempt keeps timing out, retrying
- * forever would leave the UI claiming "Reconnecting" with unprotected traffic
- * for an unbounded period. Retries therefore use exponential backoff and are
- * capped: after [MAX_ATTEMPTS] the service surfaces an explicit error instead
- * of pretending the tunnel is coming back.
+ * With TUN persistence enabled the Android VpnService interface stays up while
+ * Core is paused, so routed traffic is captured by the dead tunnel and blocked
+ * rather than leaking to the underlying network. Core emits `RESUME` and
+ * starts a fresh connection attempt when it is asked to; if that attempt keeps
+ * timing out, retrying forever would leave the UI claiming "Reconnecting"
+ * indefinitely (and a final teardown would remove the interface), so retries
+ * use exponential backoff and are capped: after [MAX_ATTEMPTS] the service
+ * surfaces an explicit error instead of pretending the tunnel is coming back.
  *
  * The attempt counter is reset whenever the session reaches `CONNECTED`, so a
  * later outage gets its own retry budget.

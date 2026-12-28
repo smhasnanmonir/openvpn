@@ -247,6 +247,33 @@ class VpnControllerLogBufferTest {
         assertTrue(VpnController.logs.value.isEmpty())
     }
 
+    @Test
+    fun dynamicChallengePayloadIsNotWrittenToDiagnostics() = runBlocking {
+        VpnController.prepare("profile", "Provider profile", "shield")
+        VpnController.engineEvent("CONNECTING", "", false, false)
+        // Core marks DYNAMIC_CHALLENGE as error+fatal; the event info must
+        // never be logged even though it takes the error/fatal path normally.
+        VpnController.engineEvent(
+            "DYNAMIC_CHALLENGE",
+            "Enter token",
+            error = true,
+            fatal = true,
+        )
+
+        awaitLogs { logs -> logs.any { it.message == "CONNECTING" } }
+        delay(SETTLE_MS)
+        val logs = VpnController.logs.value
+        assertTrue(
+            "the DYNAMIC_CHALLENGE event and info must not reach the log buffer",
+            logs.none {
+                it.message.contains("DYNAMIC_CHALLENGE") ||
+                    it.message.contains("Enter token") ||
+                    it.message.contains("CRV1", ignoreCase = true)
+            },
+        )
+        assertEquals("Enter token", VpnController.snapshot.value.challenge)
+    }
+
     private suspend fun awaitLogs(
         timeoutMs: Long = AWAIT_TIMEOUT_MS,
         predicate: (List<LogEntry>) -> Boolean,

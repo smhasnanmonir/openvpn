@@ -73,6 +73,18 @@ data class VpnSnapshot(
      * the session as protected.
      */
     val pausedForPortal: Boolean = false,
+    /**
+     * System Always-on VPN state as reported by the running VpnService
+     * (`VpnService.isAlwaysOn()`, API 29+), or null when the service is not
+     * running, the API is too old, or the platform refused the query.
+     */
+    val alwaysOn: Boolean? = null,
+    /**
+     * System lockdown ("Block connections without VPN") state as reported by
+     * the running VpnService (`VpnService.isLockdownEnabled()`, API 29+), or
+     * null when unknown / not running.
+     */
+    val lockdown: Boolean? = null,
 ) {
     val isBusy: Boolean
         get() = state == VpnState.PREPARING || state == VpnState.CONNECTING ||

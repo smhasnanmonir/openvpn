@@ -11,7 +11,7 @@ never collide.
 | Linux | `openvpn-desktop` binary, `.tar.gz` with `install.sh`, `.deb`, `.rpm`, `PKGBUILD`, `update-linux-*.json`, `SHA256SUMS` |
 | Windows | `OpenVPN Desktop.exe`, `openvpn-desktop-helper.exe`, `openvpn-desktop-setup-<version>-amd64.exe`, `install.ps1`, `update-windows-amd64.json` |
 | macOS | `OpenVPN Desktop.app`, `<slug>-<version>-<arch>.dmg`, `install-macos.sh`, `update-darwin-*.json` |
-| All | CycloneDX SBOM, flat `SHA256SUMS` (asset names), signed update manifests and signature files |
+| All | CycloneDX SBOM, flat `SHA256SUMS` (asset names), update manifests whose archive/delta digest is Ed25519-signed, and signature files. The manifest metadata (version, URL, target) is **not** signed. |
 
 The helper is bundled in every package under the platform resource directory
 and writes `helper.version`. The GUI offers **Update privileged helper** when an
@@ -68,7 +68,7 @@ publishes unsigned. See [`signpath.md`](signpath.md).
 
 | Secret / variable | Purpose |
 |---|---|
-| `MYGO_UPDATER_PRIVATE_KEY` | Contents of `mygo-update.key`; signs update manifests and archives. Required for a tag. |
+| `MYGO_UPDATER_PRIVATE_KEY` | Contents of `mygo-update.key`; signs the SHA-256 digest of update archives/deltas (the manifest metadata itself is not signed). Exposed only to build steps on `desktop-v*` tags. Required for a tag. |
 | `SIGNPATH_API_TOKEN` | SignPath API token. Optional; without it and the local certificate the Windows build is unsigned. |
 | `SIGNPATH_ORGANIZATION_ID` | SignPath organization ID (Actions variable). |
 | `SIGNPATH_PROJECT_SLUG` | SignPath project slug (Actions variable). |
@@ -87,7 +87,8 @@ publishes unsigned. See [`signpath.md`](signpath.md).
 The public update key is committed in `mygo.json`; the **private** key is never
 committed. The maintainer's local copy is `desktop/.keys/mygo-update.key`
 (ignored by Git). Losing it strands installed apps; back it up before the first
-release.
+release. Note that MyGo signs the archive digest, not the manifest fields: keep
+the release workflow's tag/secret handling and repository permissions strict.
 
 ## Release flow
 
@@ -110,7 +111,9 @@ release.
    - `update-*.json` and signature files exist;
    - `SHA256SUMS` matches the assets.
 7. Publish the release with **“Set as the latest release” unchecked**. The
-   update feed finds it by the `desktop-v` tag prefix.
+   update feed finds it by the `desktop-v` tag prefix. The release job refuses
+   to modify an already published release and skips every macOS asset when the
+   build is unsigned.
 8. Install from the published assets on a clean machine per platform and run
    the verification checklists.
 
@@ -189,10 +192,17 @@ go tool mygo build -platform darwin/universal -sign "Developer ID Application: .
 - Windows/macOS real-device tunnel tests are mandatory manual gates; CI can
   only compile, unit-test and package them.
 - No independent security audit yet.
-- Kill switch and per-app split tunneling are Linux-only.
-- Windows DNS requires TAP-Windows6; Wintun may block DNS without applying
-  pushed resolvers.
+- Kill switch and per-app split tunneling are Linux-only. macOS has no
+  pf-based kill switch, and there is no Linux daemon or headless mode.
+- The update manifest's version/URL/target are not signed by MyGo 0.9.x: only
+  the archive or delta digest is signed, so a compromised/replayed update feed
+  could downgrade the app to an older signed archive. Protect the release feed
+  and tag permissions.
+- Windows **Require tunnel DNS** relies on `--block-outside-dns` with
+  `--disable-dco` (TAP-Windows6, installed by default by the bundled MSI); it
+  does not cover DoH/DoT, LLMNR or mDNS.
 - macOS DNS is applied per network service; split-domain DNS is approximate.
 - The macOS installer makes a root-owned copy of OpenVPN; rerun the helper
   install after upgrading OpenVPN so the daemon uses the new binary.
-- Start-at-login opens the app locked; the master password is never stored.
+- Start-at-login opens the app directly to Home; `--hidden`/`--autoconnect`
+  start minimized to the tray when one is available.

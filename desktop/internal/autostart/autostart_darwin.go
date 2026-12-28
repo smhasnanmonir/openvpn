@@ -11,13 +11,29 @@ import (
 	"strings"
 )
 
-const label = "com.smhasnanmonir.openvpndesktop"
+var label = "com.smhasnanmonir.openvpndesktop"
+
+// launchAgentTestPath overrides Path (and skips launchctl) in tests so they
+// never write to the real ~/Library/LaunchAgents directory.
+var launchAgentTestPath string
+
+// SetLaunchAgentForTest overrides the LaunchAgent label and plist path and
+// returns a restore function. Tests must use it to stay out of the real
+// LaunchAgents directory and launchd services.
+func SetLaunchAgentForTest(testLabel, path string) (restore func()) {
+	oldLabel, oldPath := label, launchAgentTestPath
+	label, launchAgentTestPath = testLabel, path
+	return func() { label, launchAgentTestPath = oldLabel, oldPath }
+}
 
 // Supported reports whether a per-user LaunchAgent is available.
 func Supported() bool { return true }
 
 // Path returns the LaunchAgent plist.
 func Path() (string, error) {
+	if launchAgentTestPath != "" {
+		return launchAgentTestPath, nil
+	}
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", err
@@ -35,8 +51,8 @@ func Installed() bool {
 	return err == nil && !st.IsDir()
 }
 
-// Install writes a LaunchAgent that opens the app locked at login. The app
-// connects only after the vault is unlocked.
+// Install writes a LaunchAgent that opens the app at login; the local data
+// store opens automatically and the selected profile auto-connects.
 func Install(execPath string) (string, error) {
 	if !filepath.IsAbs(execPath) {
 		return "", fmt.Errorf("autostart needs an absolute executable path, got %q", execPath)
@@ -72,10 +88,13 @@ func Install(execPath string) (string, error) {
 		return "", err
 	}
 	// Load it now as well as at the next login. The GUI runs in the Aqua
-	// session, so its uid owns the agent.
-	uid := strconv.Itoa(os.Getuid())
-	_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
-	_ = exec.Command("launchctl", "bootstrap", "gui/"+uid, path).Run()
+	// session, so its uid owns the agent. Tests override the path and must not
+	// touch the real launchd services.
+	if launchAgentTestPath == "" {
+		uid := strconv.Itoa(os.Getuid())
+		_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
+		_ = exec.Command("launchctl", "bootstrap", "gui/"+uid, path).Run()
+	}
 	return path, nil
 }
 
@@ -85,8 +104,10 @@ func Remove() error {
 	if err != nil {
 		return err
 	}
-	uid := strconv.Itoa(os.Getuid())
-	_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
+	if launchAgentTestPath == "" {
+		uid := strconv.Itoa(os.Getuid())
+		_ = exec.Command("launchctl", "bootout", "gui/"+uid+"/"+label).Run()
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

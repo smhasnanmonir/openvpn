@@ -3,8 +3,6 @@ package helper
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,8 +22,12 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/serviceproto"
 )
 
-// ServeContext runs the privileged helper service on the loopback endpoint in
-// the root-owned config file. It is used by the Windows service wrapper, the
+// maxServiceConnections caps concurrent (including unauthenticated)
+// connections to the privileged service.
+const maxServiceConnections = 8
+
+// ServeContext runs the privileged helper service on the endpoint in the
+// root-owned config file. It is used by the Windows service wrapper, the
 // macOS launchd daemon, and `openvpn-desktop-helper serve`.
 func ServeContext(ctx context.Context, configPath string) error {
 	cfg, err := serviceproto.Load(configPath)
@@ -36,14 +38,7 @@ func ServeContext(ctx context.Context, configPath string) error {
 	if err := ensureStateDir(); err == nil {
 		restoreStaleDNS()
 	}
-	host, _, err := net.SplitHostPort(cfg.Addr)
-	if err != nil {
-		return err
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return errors.New("the helper service must listen on loopback")
-	}
-	ln, err := net.Listen("tcp", cfg.Addr)
+	ln, err := serviceproto.Listen(cfg)
 	if err != nil {
 		return err
 	}
@@ -52,31 +47,67 @@ func ServeContext(ctx context.Context, configPath string) error {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	sem := make(chan struct{}, maxServiceConnections)
+	var wg sync.WaitGroup
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
+				if !waitGroupTimeout(&wg, 15*time.Second) {
+					return errors.New("timed out waiting for active helper jobs to stop")
+				}
 				return nil
 			default:
 				return err
 			}
 		}
-		go handleServiceConn(ctx, conn, cfg.Token)
+		if err := checkServicePeer(conn, cfg); err != nil {
+			_ = conn.Close()
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		default:
+			// More than maxServiceConnections are already connected or
+			// waiting to authenticate; drop the extra connection.
+			_ = conn.Close()
+			continue
+		}
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			handleServiceConn(ctx, c, cfg.Token)
+		}(conn)
+	}
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 
 func handleServiceConn(ctx context.Context, conn net.Conn, token string) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if err := serviceproto.ServerHandshake(conn, token); err != nil {
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	dec := json.NewDecoder(io.LimitReader(conn, serviceproto.MaxJobBytes))
 	var job serviceproto.Job
 	if err := dec.Decode(&job); err != nil {
 		_ = sendService(conn, serviceproto.Message{Type: "error", Error: "invalid service job"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(job.Token), []byte(token)) != 1 {
-		_ = sendService(conn, serviceproto.Message{Type: "error", Error: "unauthorized"})
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -112,6 +143,7 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	}
 	args := []string{
 		"run",
+		"--exit-on-stdin-eof",
 		"--config", configPath,
 		"--management", job.ManagementAddr,
 		"--management-password-file", mgmtPass,
@@ -122,7 +154,7 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	if len(job.FallbackDNS) > 0 {
 		args = append(args, "--fallback-dns", strings.Join(job.FallbackDNS, ","))
 	}
-	if job.Username != "" || job.Password != "" || job.Response != "" {
+	if !job.StaticChallenge && (job.Username != "" || job.Password != "" || job.Response != "") {
 		credsPath := filepath.Join(tempDir, "credentials")
 		if err := writeFile(credsPath, []byte(serviceCredentials(job)), 0o600); err != nil {
 			_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
@@ -152,6 +184,11 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	}
 	cmd := exec.Command(self, args...)
 	configureServiceChild(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
+		return
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
@@ -166,53 +203,80 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
 		return
 	}
+	if err := afterServiceChildStart(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
+		return
+	}
 
 	var sendMu sync.Mutex
+	var tailMu sync.Mutex
+	var tail []string
 	sendLog := func(line string) {
 		if line == "" {
 			return
 		}
+		clean := security.Sanitize(line)
+		tailMu.Lock()
+		tail = append(tail, clean)
+		if len(tail) > 5 {
+			tail = tail[len(tail)-5:]
+		}
+		tailMu.Unlock()
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		_ = sendService(conn, serviceproto.Message{Type: "log", Line: security.Sanitize(line)})
+		_ = sendService(conn, serviceproto.Message{Type: "log", Line: clean})
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go streamServiceOutput(stdout, sendLog, &wg)
 	go streamServiceOutput(stderr, sendLog, &wg)
 
-	stop := make(chan struct{})
+	childDone := make(chan struct{})
+	waitCh := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		close(childDone)
+		waitCh <- err
+	}()
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopChild := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			_ = terminateServiceChild(cmd, stdin.Close, childDone)
+		})
+	}
 	go func() {
 		for {
 			var m serviceproto.Message
 			if err := dec.Decode(&m); err != nil {
-				select {
-				case <-stop:
-				default:
-					close(stop)
-					_ = terminateServiceChild(cmd)
-				}
+				stopChild()
 				return
 			}
 			if m.Type == "stop" {
-				select {
-				case <-stop:
-				default:
-					close(stop)
-					_ = terminateServiceChild(cmd)
-				}
+				stopChild()
 				return
 			}
 		}
 	}()
+
+	var waitErr error
 	select {
+	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		_ = terminateServiceChild(cmd)
-	case <-stop:
+		stopChild()
+		waitErr = <-waitCh
+	case <-stopCh:
+		waitErr = <-waitCh
 	}
 
-	waitErr := cmd.Wait()
-	wg.Wait()
+	if !waitGroupTimeout(&wg, 5*time.Second) {
+		// The child exited but a descendant kept its stdout/stderr pipe open.
+		// Do not block the service; finish the job with what we have.
+	}
 	exitCode := 0
 	errText := ""
 	if waitErr != nil {
@@ -222,7 +286,13 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 			exitCode = exit.ExitCode()
 		}
 	}
-	_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: exitCode, Error: errText})
+	tailMu.Lock()
+	tailText := strings.Join(tail, "\n")
+	tailMu.Unlock()
+	if exitCode == exitDNSRefused && tailText != "" {
+		errText = tailText
+	}
+	_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: exitCode, Error: errText, Tail: tailText})
 }
 
 func streamServiceOutput(r io.Reader, send func(string), wg *sync.WaitGroup) {
@@ -246,12 +316,9 @@ func sendService(conn net.Conn, m serviceproto.Message) error {
 }
 
 func serviceCredentials(job serviceproto.Job) string {
-	pass := job.Password
-	if job.Response != "" {
-		pass = "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(job.Password)) +
-			":" + base64.StdEncoding.EncodeToString([]byte(job.Response))
-	}
-	return job.Username + "\n" + pass + "\n"
+	// Static-challenge credentials are answered over the management interface,
+	// not written to an auth file (the helper never wraps SCRV1 in a file).
+	return job.Username + "\n" + job.Password + "\n"
 }
 
 func serveCommand(args []string) int {

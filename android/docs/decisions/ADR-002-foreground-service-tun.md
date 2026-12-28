@@ -23,7 +23,13 @@ visible foreground notification and a TUN interface.
   never restored.)*
 - `VpnService.Builder` creates TUN; `ParcelFileDescriptor.detachFd()` transfers
   ownership to OpenVPN Core, which performs all packet I/O and closes the fd.
-- `tun_builder_persist()` returns false; a new TUN is created per session.
+- `tun_builder_persist()` returns **true** since the android-native branch
+  (A1): a new TUN is still created per session/process, but Core keeps and
+  reuses the fd across in-session reconnects (`PAUSE`/`RESUME`, `reconnect(0)`
+  after a network change, transport-error/ping-timeout/`RESTART` retries). The
+  fd is closed on final disconnect, captive-portal pause, fatal error,
+  dynamic-challenge restart, `onRevoke` and retry give-up. It is never restored
+  across process death or service restart. See the ADR-007 addendum.
 
 ## Consequences
 
@@ -31,5 +37,8 @@ visible foreground notification and a TUN interface.
   Play Console.
 - The notification is required and may be hidden from the drawer if the user
   denies `POST_NOTIFICATIONS`, but Android still tracks the FGS.
-- No seamless TUN handover across network changes; core reconnects and a new
-  TUN is established.
+- In-session reconnects reuse the persistent TUN (no interface teardown while
+  Core reconnects); if TunBuilder options change, Core establishes a new
+  interface before switching with no gap (ADR-007 addendum). Across process
+  death/service restart a new session and TUN are still created from the
+  persisted desired profile.

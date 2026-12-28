@@ -147,7 +147,7 @@ Status legend: ✅ verified, 🟡 partially verified/needs repeat, ⬜ not run,
 |---|---|---|---|---|
 | L-15 | Always-on + lockdown, tunnel killed | Enable system Always-on + "Block connections without VPN"; kill server; try to reach internet; capture | All traffic blocked by Android lockdown; UI shows reconnecting/error, **never** a false "protected without lockdown" claim. | ⬜ |
 | L-16 | Always-on without lockdown | Same without lockdown; kill server | Android restores underlying network when TUN closes; UI honest about not being protected; no "guaranteed kill switch" claim. | ⬜ |
-| L-17 | Reconnecting/paused window | Force post-connect timeout (network black hole) until pause; capture | Traffic may use underlying network only while UI shows Reconnecting; bounded retries end with explicit error. This is the documented exposure (ADR-007). Fail only if UI claims Protected. | ⬜ |
+| L-17 | Reconnecting/paused window | Force post-connect timeout (network black hole) until pause; capture | With TUN persistence the TUN stays up and ordinary traffic is dropped/blocked while UI shows Reconnecting; split-tunnel excluded apps still use the underlying network (UI states this); after the bounded retry give-up the TUN closes and traffic is no longer protected (ADR-007 addendum). Fail if UI claims Protected or ordinary traffic leaks outside the tunnel while reconnecting. | ⬜ |
 | L-18 | Settings readiness card | Install, open Settings | Card reports best-effort Always-on/lockdown state (UNKNOWN when unreadable), links to system VPN settings, explains that the app cannot guarantee a kill switch without lockdown. | ⬜ |
 
 ### 5.5 Network transitions and lifecycle
@@ -209,6 +209,16 @@ Status legend: ✅ verified, 🟡 partially verified/needs repeat, ⬜ not run,
 | L-46 | Public-IP check honesty | Toggle VPN; run check | Result labels egress path; it is one signal, not a leak test; no false "no leak" claim. | ⬜ |
 | L-47 | No analytics/tracking traffic | Capture while app idle/connected | No requests to analytics/crash/backend endpoints; only VPN transport + optional `api.ipify.org` check. | ⬜ |
 
+### 5.11 TUN persistence (in-session reconnect)
+
+| ID | Scenario | Method | Expected result | Status |
+|---|---|---|---|---|
+| L-48 | Pause/resume keeps the TUN | Connected session; force a post-connect timeout (`PAUSE` via network black hole) then restore the network and let `resume()` succeed; capture traffic throughout | The same TUN/fd stays up through `PAUSE` → `RESUME`; Home shows "Reconnecting…" / "Internet traffic is blocked until the VPN is back." (plus the split-tunnel caveat when active); ordinary traffic is dropped/blocked, not leaked; after `CONNECTED` it flows through the tunnel again. After the bounded retry give-up the TUN is closed and the error says traffic is no longer protected. | ⬜ |
+| L-49 | Reconnect after Wi-Fi ↔ cellular handover | Connected; switch Wi-Fi off (cellular) and back on during a large transfer; capture both interfaces | `reconnect(0)` after the network change reuses the persistent TUN fd; no plaintext leak while UI shows Reconnecting; traffic resumes through the tunnel; no stale fd or duplicate interface; transport socket protected. | ⬜ |
+| L-50 | Option-change rebuild | Cause TunBuilder options to change across a reconnect (e.g. server `RESTART` pushes changed routes/DNS, or change a fixed MTU/connect option and reconnect); capture | Core establishes a new interface and switches with no gap; during the rebuild traffic stays blocked or goes through the VPN (no direct leak); UI returns to Connected and the new options are visible. | ⬜ |
+| L-51 | Hostname `remote` resuming after `PAUSE` (⚠ known risk) | Profile with a DNS hostname (not an IP literal) as `remote`; establish connection; force `PAUSE` (black hole past `connTimeout`); restore network; capture DNS + traffic | **Known risk:** `resume()` clears Core's cached server address, so DNS may be resolved while the persistent TUN is blocking the network; the resume may fail/time out instead of reconnecting. Record whether DNS queries are sent inside the blocked TUN, whether `RESUME`/`CONNECTED` eventually occurs, and whether the UI stays honest. Device testing required before claiming this path works. | ⬜ |
+| L-52 | First-connect retry (`RECONNECTING` before first `CONNECTED`) | Start a connection through a black-holed/unreachable network so Core emits `RECONNECTING` before any tunnel has been established; then restore the network; capture | No TUN exists yet; Home must show "Still trying to reach the server. Traffic is not protected until the VPN connects." and must **not** claim "Internet traffic is blocked until the VPN is back." Once `CONNECTED` happens, `connectedAtMillis` is set and a later in-session reconnect shows the blocked-traffic text instead. | 🤖 text unit-tested; device ⬜ |
+
 ## 6. Automated subset in this repository
 
 | Check | Where | Covers |
@@ -229,8 +239,9 @@ section 3.
 
 ## 7. Open gaps / not verified
 
-- None of the physical-device leak rows (L-01–L-47 device cases) were executed
-  for this branch at the time of writing.
+- None of the physical-device leak rows (L-01–L-52 device cases) were executed
+  for this branch at the time of writing. L-51 (hostname `remote` resuming
+  after `PAUSE`) is a known risk flagged for device testing.
 - No automated packet-capture harness in CI (no device farm with controllable
   network egress in this repository).
 - Cellular-side capture needs a controlled APN or a rooted/monitored device;

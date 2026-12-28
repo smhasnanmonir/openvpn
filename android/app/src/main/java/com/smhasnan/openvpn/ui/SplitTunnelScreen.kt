@@ -1,6 +1,5 @@
 package com.smhasnan.openvpn.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -14,6 +13,9 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -38,6 +40,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -208,21 +211,23 @@ fun SplitTunnelScreen(
             item {
                 SectionLabel("Mode")
                 SectionCard {
-                    SplitTunnelMode.entries.forEach { candidate ->
-                        ModeOption(
-                            title = splitTunnelModeLabel(candidate),
-                            subtitle = when (candidate) {
-                                SplitTunnelMode.OFF -> "Every app uses the VPN tunnel."
-                                SplitTunnelMode.INCLUDE_SELECTED ->
-                                    "Only the selected apps use the tunnel; every other app bypasses it."
-                                SplitTunnelMode.EXCLUDE_SELECTED ->
-                                    "The selected apps bypass the tunnel; every other app uses it."
-                            },
-                            selected = mode == candidate,
-                            onClick = { onModeChange(candidate) },
-                        )
-                        if (candidate != SplitTunnelMode.entries.last()) {
-                            DividerLine()
+                    Column(modifier = Modifier.selectableGroup()) {
+                        SplitTunnelMode.entries.forEach { candidate ->
+                            ModeOption(
+                                title = splitTunnelModeLabel(candidate),
+                                subtitle = when (candidate) {
+                                    SplitTunnelMode.OFF -> "Every app uses the VPN tunnel."
+                                    SplitTunnelMode.INCLUDE_SELECTED ->
+                                        "Only the selected apps use the tunnel; every other app bypasses it."
+                                    SplitTunnelMode.EXCLUDE_SELECTED ->
+                                        "The selected apps bypass the tunnel; every other app uses it."
+                                },
+                                selected = mode == candidate,
+                                onClick = { onModeChange(candidate) },
+                            )
+                            if (candidate != SplitTunnelMode.entries.last()) {
+                                DividerLine()
+                            }
                         }
                     }
                 }
@@ -410,11 +415,12 @@ private fun ModeOption(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onClick)
+            .selectable(selected = selected, role = Role.RadioButton, onClick = onClick)
             .padding(vertical = 6.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        RadioButton(selected = selected, onClick = onClick)
+        // Single focus/semantics target: the row is selectable, not the button.
+        RadioButton(selected = selected, onClick = null)
         Spacer(Modifier.width(4.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -442,11 +448,17 @@ private fun AppSelectionRow(
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(12.dp))
-            .clickable(onClick = onToggle)
+            .toggleable(
+                value = checked,
+                role = Role.Checkbox,
+                onValueChange = { onToggle() },
+            )
             .padding(vertical = 5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = checked, onCheckedChange = { onToggle() })
+        // Single focus/semantics target: the row toggles, the checkbox is not
+        // separately focusable.
+        Checkbox(checked = checked, onCheckedChange = null)
         Spacer(Modifier.width(6.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(

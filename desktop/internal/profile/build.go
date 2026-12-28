@@ -24,12 +24,31 @@ func BuildRuntimeConfig(stored string, opts BuildOptions) (string, error) {
 	if !trust.Allowed {
 		return "", errors.New(trust.Message)
 	}
+	if err := ValidateNoDisabledCrypto(stored); err != nil {
+		return "", err
+	}
+	if err := ValidateVerifyX509Name(stored); err != nil {
+		return "", err
+	}
+	if err := ValidateNoExternalFiles(stored); err != nil {
+		return "", err
+	}
+	if hasDirective(stored, "server", "tls-server") {
+		return "", errors.New("this is an OpenVPN server profile, not a client profile")
+	}
+	if m, _, ok, err := modeDirective(stored); err == nil && ok && strings.EqualFold(m, "server") {
+		return "", errors.New("this is an OpenVPN server profile, not a client profile")
+	}
+	if err := validateTunOnly(stored); err != nil {
+		return "", err
+	}
 
 	clean, _ := SanitizeConfig(stored)
 	if err := ValidateNoExternalFiles(clean); err != nil {
 		return "", err
 	}
 	clean = WithServerCertificateUsage(clean)
+	clean = WithTLSVersionFloor(clean, "1.2")
 	// A client profile must be a TLS client on a TUN device. Fill in the two
 	// directives providers sometimes leave implicit instead of failing later
 	// with an unhelpful OpenVPN error.
@@ -68,19 +87,14 @@ func BuildRuntimeConfig(stored string, opts BuildOptions) (string, error) {
 		return "", err
 	}
 
-	// DNS policy is consumed by the privileged helper's route-up script.
-	// OpenVPN exports these setenv values to scripts.
-	clean = appendLines(clean,
-		"setenv OPENVPN_DESKTOP_REQUIRE_DNS "+boolFlag(opts.Settings.RequireTunnelDNS),
-		"setenv OPENVPN_DESKTOP_FULL_DNS "+boolFlag(opts.Settings.SplitTunnel == settings.SplitOff),
-	)
-	if len(opts.FallbackDNS) > 0 {
-		clean = appendLines(clean, "setenv OPENVPN_DESKTOP_FALLBACK_DNS "+strings.Join(opts.FallbackDNS, ","))
-	}
-
 	// Security and reliability defaults. The helper re-applies the ones that
-	// affect process behaviour so a tampered config cannot remove them.
+	// affect process behaviour so a tampered config cannot remove them. DNS
+	// policy is delivered by the helper's own protected channel, not through
+	// server- or profile-controlled environment; ignore any server-pushed
+	// setenv-safe option (leading whitespace is stripped before pull-filter
+	// matches, and a case-sensitive byte prefix is used).
 	clean = appendLines(clean,
+		`pull-filter ignore "setenv-safe"`,
 		"auth-nocache",
 		"persist-key",
 		"nobind",
@@ -153,6 +167,50 @@ func applySplitTunnel(config string, s settings.Settings) (string, error) {
 	return config, nil
 }
 
+func validateTunOnly(config string) error {
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		if e.kind != entryLine || len(e.args) < 2 {
+			continue
+		}
+		name := e.args[0]
+		value := strings.ToLower(e.args[1])
+		switch name {
+		case "dev":
+			if strings.HasPrefix(value, "tap") {
+				return errors.New("this profile uses a TAP device, but the desktop client only supports TUN profiles")
+			}
+			if value == "null" {
+				return errors.New("this profile uses dev null, not a real tunnel")
+			}
+		case "dev-type":
+			if strings.HasPrefix(value, "tap") {
+				return errors.New("this profile uses dev-type tap, but the desktop client only supports TUN profiles")
+			}
+		}
+	}
+	return nil
+}
+
+func modeDirective(config string) (value string, found bool, ok bool, err error) {
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return "", false, false, err
+	}
+	for _, e := range entries {
+		if e.kind == entryInvalid {
+			return "", false, false, e.err
+		}
+		if e.kind == entryLine && len(e.args) >= 2 && e.args[0] == "mode" {
+			return e.args[1], true, true, nil
+		}
+	}
+	return "", false, true, nil
+}
+
 func isIPv6CIDR(c string) bool { return strings.Contains(c, ":") }
 
 func boolFlag(v bool) string {
@@ -160,6 +218,53 @@ func boolFlag(v bool) string {
 		return "1"
 	}
 	return "0"
+}
+
+// WithTLSVersionFloor enforces a minimum TLS version. A profile directive at
+// or above the floor is kept; lower ones are removed. If no directive reaches
+// the floor, tls-version-min <floor> is appended. It is idempotent.
+func WithTLSVersionFloor(config, floor string) string {
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
+	out := make([]string, 0, len(entries))
+	floorNum := tlsVersionNumber(floor)
+	haveFloor := false
+	changed := false
+	for _, entry := range entries {
+		if entry.kind == entryLine && len(entry.args) >= 2 && entry.args[0] == "tls-version-min" {
+			n := tlsVersionNumber(entry.args[1])
+			if n >= floorNum && n > 0 {
+				haveFloor = true
+				out = append(out, entry.raw...)
+			} else {
+				changed = true
+			}
+			continue
+		}
+		out = append(out, entry.raw...)
+	}
+	if haveFloor {
+		if !changed {
+			return config
+		}
+		return joinConfig(out, trailing)
+	}
+	return appendLines(joinConfig(out, trailing), "tls-version-min "+floor)
+}
+
+func tlsVersionNumber(v string) int {
+	parts := strings.SplitN(strings.TrimSpace(v), ".", 3)
+	if len(parts) < 2 {
+		return -1
+	}
+	major, err1 := strconv.Atoi(parts[0])
+	minor, err2 := strconv.Atoi(parts[1])
+	if err1 != nil || err2 != nil {
+		return -1
+	}
+	return major*100 + minor
 }
 
 // RuntimeWarnings returns the leak warnings the UI must show for the current

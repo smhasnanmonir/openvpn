@@ -23,10 +23,15 @@ var markers = []string{
 	"auth-user-pass",
 	"proxy-user-pass",
 	"proxy-password",
+	"proxy-authorization",
 	"tls-crypt",
 	"tls-auth",
 	"static challenge",
 	"challenge response",
+	"crv1:",
+	"web_auth",
+	"open_url",
+	"begin openvpn static key",
 }
 
 // Sanitize redacts lines that look like they contain credentials or key

@@ -31,6 +31,24 @@ type perAppEntry struct {
 
 func (e perAppEntry) Name() string { return filepath.Base(e.Path) }
 
+// installHelper runs the platform elevation flow. Tests replace it to drive
+// the asynchronous install state without opening a UAC/polkit prompt.
+var installHelper = ovpn.InstallHelper
+
+// openImportFiles shows the native file picker. Tests replace it.
+var openImportFiles = func(parent *mygo.Window) ([]string, error) {
+	return mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:  parent,
+		Title:   "Import an OpenVPN profile",
+		Message: "Select the .ovpn profile and, if it references them, its certificate/key files.",
+		Filters: []mygo.FileFilter{
+			{Name: "OpenVPN profiles and keys", Extensions: []string{"ovpn", "crt", "pem", "key", "txt"}},
+			{Name: "All files", Extensions: []string{"*"}},
+		},
+		Multiple: true,
+	})
+}
+
 // App is the state of the single window.
 type App struct {
 	win          *mygo.Window
@@ -98,6 +116,15 @@ type App struct {
 	pendingAutoConnect bool
 	trayAvailable      bool
 	forceQuit          atomic.Bool
+
+	// Helper install is asynchronous so the window stays responsive while the
+	// administrator prompt and installer run.
+	helperInstalling           bool
+	pendingConnectAfterInstall bool
+	runOnUI                    func(func())
+	quitConfirm                bool
+	// testSnapshot overrides the service snapshot in unit tests.
+	testSnapshot *model.Snapshot
 }
 
 // New builds the app state. Profiles, credentials and settings are opened
@@ -127,11 +154,40 @@ func (a *App) SetPaths(selfDir, resourcesDir string) {
 	a.resourcesDir = resourcesDir
 }
 
-// InstallHelper runs the one-time elevation flow and refreshes discovery.
-func (a *App) InstallHelper() {
+// InstallHelper starts the one-time elevation flow in the background and
+// refreshes discovery when it finishes. The UI shows an "Installing helper…"
+// state while the prompt and installer run.
+func (a *App) InstallHelper() { a.startInstallHelper(false) }
+
+func (a *App) startInstallHelper(connectAfter bool) {
+	if connectAfter {
+		a.pendingConnectAfterInstall = true
+	}
+	if a.helperInstalling {
+		return
+	}
 	a.helperError = ""
-	if err := ovpn.InstallHelper(a.helper); err != nil {
+	a.helperInstalling = true
+	helper := a.helper
+	a.setToast("Installing the privileged helper…")
+	go func() {
+		err := installHelper(helper)
+		a.onUI(func() { a.finishInstallHelper(err) })
+	}()
+}
+
+// finishInstallHelper applies the installer result on the UI thread.
+func (a *App) finishInstallHelper(err error) {
+	a.helperInstalling = false
+	connectAfter := a.pendingConnectAfterInstall
+	a.pendingConnectAfterInstall = false
+	if err != nil {
 		a.helperError = err.Error()
+		if connectAfter {
+			a.setToast("Connecting needs administrator approval once. " + err.Error())
+		} else {
+			a.setToast("Could not install the privileged helper.")
+		}
 		return
 	}
 	a.recheckHelper()
@@ -140,6 +196,23 @@ func (a *App) InstallHelper() {
 		return
 	}
 	a.setToast("Privileged helper installed.")
+	if connectAfter {
+		a.connect()
+	}
+}
+
+// onUI runs fn on the UI thread: through a test hook when set, through the
+// window when attached, or directly before a window exists.
+func (a *App) onUI(fn func()) {
+	if a.runOnUI != nil {
+		a.runOnUI(fn)
+		return
+	}
+	if a.win != nil {
+		a.win.Update(fn)
+		return
+	}
+	fn()
 }
 
 func (a *App) recheckHelper() {
@@ -206,12 +279,8 @@ func (a *App) connect() {
 	// One administrator prompt, on the first connect, instead of asking the
 	// user to find a Settings button first.
 	if !a.helper.Available && a.helper.InstallAvailable {
-		a.InstallHelper()
-		if !a.helper.Available {
-			a.tab = 0
-			a.setToast("Connecting needs administrator approval once. " + a.helper.Detail)
-			return
-		}
+		a.startInstallHelper(true)
+		return
 	}
 	snap := a.svc.Snapshot()
 	profiles := a.svc.Profiles()
@@ -272,27 +341,18 @@ func (a *App) disconnect() {
 }
 
 func (a *App) openImportDialog() {
-	if a.svc == nil {
+	svc := a.svc
+	if svc == nil {
 		return
 	}
+	win := a.win
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:  a.win,
-			Title:   "Import an OpenVPN profile",
-			Message: "Select the .ovpn profile and, if it references them, its certificate/key files.",
-			Filters: []mygo.FileFilter{
-				{Name: "OpenVPN profiles and keys", Extensions: []string{"ovpn", "crt", "pem", "key", "txt"}},
-				{Name: "All files", Extensions: []string{"*"}},
-			},
-			Multiple: true,
-		})
+		paths, err := openImportFiles(win)
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		outcomes := a.svc.ImportFiles(paths)
-		if a.win != nil {
-			a.win.Update(func() { a.applyImport(outcomes) })
-		}
+		outcomes := svc.ImportFiles(paths)
+		a.onUI(func() { a.applyImport(outcomes) })
 	}()
 }
 
@@ -712,11 +772,80 @@ func (a *App) Shutdown() {
 	}
 }
 
-// Quit exits immediately without trapping the user in the tray.
-func (a *App) Quit() {
-	a.Shutdown()
+// shouldConfirmQuit reports whether closing/quit should ask first because a
+// session is starting, active or reconnecting.
+func shouldConfirmQuit(snap model.Snapshot) bool { return snap.State.IsActive() }
+
+// ShouldConfirmClose reports whether a window close needs confirmation.
+func (a *App) ShouldConfirmClose() bool {
+	if a.forceQuit.Load() {
+		return false
+	}
+	if a.testSnapshot != nil {
+		return shouldConfirmQuit(*a.testSnapshot)
+	}
+	if a.svc == nil {
+		return false
+	}
+	return shouldConfirmQuit(a.svc.Snapshot())
+}
+
+// OnBeforeQuit asks before quitting while a VPN session is active. The service
+// is closed only in OnWillQuit, once the quit can no longer be canceled.
+// OS session end cannot be canceled, so that branch closes the service now.
+func (a *App) OnBeforeQuit(e *mygo.QuitEvent) {
+	if e.SessionEnding {
+		a.forceQuit.Store(true)
+		a.Shutdown()
+		return
+	}
+	if !a.forceQuit.Load() && a.ShouldConfirmClose() {
+		e.PreventDefault()
+		a.RequestQuitConfirmation()
+		return
+	}
+	// Mark the quit approved so window-close handlers do not hide or confirm.
 	a.forceQuit.Store(true)
-	mygo.App.Exit(0)
+}
+
+// OnWillQuit runs after the quit can no longer be canceled.
+func (a *App) OnWillQuit() {
+	a.forceQuit.Store(true)
+	a.Shutdown()
+}
+
+// RequestQuitConfirmation shows the in-app quit confirmation, surfacing the
+// window if it was hidden in the tray.
+func (a *App) RequestQuitConfirmation() {
+	if a.forceQuit.Load() {
+		return
+	}
+	a.quitConfirm = true
+	a.ShowWindow()
+	if a.win != nil {
+		a.win.Update(func() {})
+	}
+}
+
+// RequestQuit starts the normal quit path, which confirms while connected and
+// closes the service in OnWillQuit.
+func (a *App) RequestQuit() {
+	mygo.App.Quit()
+}
+
+// Quit is the forced quit used after the in-app confirmation dialog. It still
+// goes through OnWillQuit for service shutdown.
+func (a *App) Quit() {
+	a.forceQuit.Store(true)
+	mygo.App.Quit()
+}
+
+// StartPendingAutoConnect starts a pending auto-connect from the startup path,
+// including when the window starts hidden in the tray.
+func (a *App) StartPendingAutoConnect() {
+	if a.takePendingAutoConnect() {
+		a.connect()
+	}
 }
 
 func (a *App) takePendingAutoConnect() bool {

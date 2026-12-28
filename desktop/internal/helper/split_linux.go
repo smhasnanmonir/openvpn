@@ -38,10 +38,14 @@ type linuxSplit struct {
 	appID        uint64
 	vpnID        uint64
 	openvpnPID   int
+	uid          int
 	rulePriority int
 
 	mu     sync.Mutex
 	routes []physicalRoute
+
+	originMu sync.Mutex
+	origins  map[int]string
 
 	resolverMu      sync.Mutex
 	resolverOrigins map[int]string
@@ -98,6 +102,10 @@ func startSplit(spec splitSpec) (splitController, error) {
 	for _, exe := range spec.Executables {
 		canonical = append(canonical, perapp.Canonical(exe))
 	}
+	// UID == 0 means the session was started directly as root; do not filter
+	// matching processes by uid in that case. A non-zero value restricts the
+	// move to processes owned by the invoking user.
+	uid := spec.UID
 	s := &linuxSplit{
 		mode:         mode,
 		execs:        canonical,
@@ -107,10 +115,13 @@ func startSplit(spec splitSpec) (splitController, error) {
 		appID:        appID,
 		vpnID:        vpnID,
 		openvpnPID:   spec.OpenVPNPID,
+		uid:          uid,
 		rulePriority: 20000 + os.Getpid()%10000,
+		origins:      map[int]string{},
 		stop:         make(chan struct{}),
 	}
 	if spec.OpenVPNPID > 0 {
+		s.recordOrigin(spec.OpenVPNPID)
 		if err := moveAndVerify(vpnDir, spec.OpenVPNPID); err != nil {
 			s.cleanupDirs()
 			return nil, fmt.Errorf("move the VPN process into its cgroup: %w", err)
@@ -166,6 +177,7 @@ func (s *linuxSplit) SetVPNProcess(pid int) error {
 	if s.mode != "include" || pid <= 0 {
 		return nil
 	}
+	s.recordOrigin(pid)
 	return moveAndVerify(s.vpnDir, pid)
 }
 
@@ -180,6 +192,14 @@ func (s *linuxSplit) scan() {
 	for _, app := range apps {
 		if perapp.Match(s.execs, app.Exe) {
 			for _, pid := range app.PIDs {
+				// With an invoking user (UID != 0) only move that user's
+				// processes; never touch another logged-in user's processes.
+				if s.uid > 0 {
+					if uid, ok := procRealUID(pid); !ok || uid != s.uid {
+						continue
+					}
+				}
+				s.recordOrigin(pid)
 				_ = movePID(s.appDir, pid)
 			}
 			continue
@@ -215,6 +235,48 @@ func (s *linuxSplit) moveResolverToVPN(pids []int) {
 			}
 		}
 		_ = movePID(s.vpnDir, pid)
+	}
+}
+
+// procRealUID reads the real uid of pid from /proc/<pid>/status.
+func procRealUID(pid int) (int, bool) {
+	if pid <= 0 {
+		return 0, false
+	}
+	data, err := os.ReadFile(fmt.Sprintf("/proc/%d/status", pid))
+	if err != nil {
+		return 0, false
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if strings.HasPrefix(line, "Uid:") {
+			fields := strings.Fields(strings.TrimPrefix(line, "Uid:"))
+			if len(fields) == 0 {
+				return 0, false
+			}
+			n, err := strconv.Atoi(fields[0])
+			if err != nil {
+				return 0, false
+			}
+			return n, true
+		}
+	}
+	return 0, false
+}
+
+func (s *linuxSplit) recordOrigin(pid int) {
+	if pid <= 0 {
+		return
+	}
+	s.originMu.Lock()
+	defer s.originMu.Unlock()
+	if s.origins == nil {
+		s.origins = map[int]string{}
+	}
+	if _, ok := s.origins[pid]; ok {
+		return
+	}
+	if path := procCgroup(pid); path != "" {
+		s.origins[pid] = path
 	}
 }
 
@@ -270,8 +332,34 @@ func (s *linuxSplit) Stop() {
 	_ = removeSplitNFT()
 	removePolicyRouting(s.rulePriority)
 	s.restoreResolvers()
+	s.restoreOrigins()
 	s.evacuate()
 	s.cleanupDirs()
+}
+
+// restoreOrigins puts every moved process back into the cgroup it was in
+// before the session, rather than flushing it into the root cgroup.
+func (s *linuxSplit) restoreOrigins() {
+	s.originMu.Lock()
+	origins := s.origins
+	s.origins = nil
+	s.originMu.Unlock()
+	base := cgroupRoot()
+	for pid, path := range origins {
+		target := base
+		if strings.HasPrefix(path, "/") {
+			candidate := filepath.Join(base, strings.TrimPrefix(path, "/"))
+			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+				target = candidate
+			}
+		} else if path != "" && path != "/" {
+			candidate := filepath.Join(base, path)
+			if st, err := os.Stat(candidate); err == nil && st.IsDir() {
+				target = candidate
+			}
+		}
+		_ = movePID(target, pid)
+	}
 }
 
 func (s *linuxSplit) evacuate() {
@@ -418,6 +506,10 @@ func nftSplitScript(mode string, appID, vpnID uint64, v4, v6 bool) string {
 	b.WriteString("  chain output {\n")
 	b.WriteString("    type route hook output priority mangle; policy accept;\n")
 	if mode == "include" {
+		// Known limitation: a newly started selected application is not yet
+		// in the app cgroup until the one-second scan moves it, so traffic
+		// from that process can reach the physical path during that window.
+		// A uid-based drop cannot distinguish it from other user processes.
 		b.WriteString("    oif \"lo\" accept\n")
 		fmt.Fprintf(&b, "    meta cgroup %d accept\n", vpnID)
 		fmt.Fprintf(&b, "    meta cgroup %d accept\n", appID)

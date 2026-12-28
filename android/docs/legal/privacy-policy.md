@@ -3,11 +3,11 @@
 **App:** OpenVPN Client for Android, package `com.smhasnan.openvpn`
 (debug variant `com.smhasnan.openvpn.debug`)
 **Policy version:** 1.0
-**Last updated:** 2026-11-11
+**Last updated:** 2026-12-28
 **Source of truth:** this document (`docs/legal/privacy-policy.md`) in the
 project repository.
 **Canonical public URL:**
-<https://github.com/smhasnanmonir/openvpn/blob/main/docs/legal/privacy-policy.md>
+<https://github.com/smhasnanmonir/openvpn/blob/main/android/docs/legal/privacy-policy.md>
 — the app links here from Settings → About, and this is the URL to enter in
 Google Play Console and the store listing. Publication steps and the Console
 checklist are in [`README.md`](README.md).
@@ -99,8 +99,8 @@ Google account or to a new device by Android backup.
    inspect, log, or forward the contents of your traffic. The VPN server
    operator processes your traffic and connection metadata under its own
    policy; the app cannot control that.
-2. **Optional public-IP check.** If "Automatic IP check" is enabled (it can be
-   disabled in Settings), the app makes an HTTPS request to
+2. **Optional public-IP check.** The check is **off by default**. If you enable
+   "Check public IP after connecting" in Settings, the app makes an HTTPS request to
    `https://api.ipify.org` through the currently active network (through the
    tunnel when the VPN is connected) to display your current public IP address.
    The service necessarily sees your device's public IP address and standard

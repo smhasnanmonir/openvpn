@@ -1,6 +1,9 @@
 package vault
 
 import (
+	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
 	"errors"
 	"os"
 	"path/filepath"
@@ -184,5 +187,97 @@ func TestOpenOrCreateBacksUpPasswordVault(t *testing.T) {
 	// The fresh store opens automatically on the next launch.
 	if _, err := OpenOrCreate(path); err != nil {
 		t.Fatalf("reopen fresh store: %v", err)
+	}
+}
+
+func TestVaultOpenDefaultsMissingBoolSettings(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	const password = "a-good-password"
+	salt := make([]byte, saltLen)
+	key := deriveKey(password, salt)
+	plain := []byte(`{"version":1,"profiles":{},"credentials":{},"settings":{"fallbackDns":"1.1.1.1"}}`)
+	// Encrypt the legacy settings JSON directly with the vault format.
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gcm, err := cipher.NewGCM(block)
+	if err != nil {
+		t.Fatal(err)
+	}
+	nonce := make([]byte, gcm.NonceSize())
+	ciphertext := gcm.Seal(nil, nonce, plain, aad())
+	var buf bytes.Buffer
+	buf.WriteString(magic)
+	buf.WriteByte(formatByte)
+	buf.Write(salt)
+	buf.Write(nonce)
+	buf.Write(ciphertext)
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opened, err := Open(path, password)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !opened.Settings().RequireTunnelDNS {
+		t.Fatalf("missing requireTunnelDns decoded to false: %+v", opened.Settings())
+	}
+}
+
+func TestChangePasswordZeroesOldKeyAndKeepsVaultUsable(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	v, err := Create(path, "first-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.AddProfile(testProfile("p1")); err != nil {
+		t.Fatal(err)
+	}
+	oldKey := v.key
+	if err := v.ChangePassword("first-password", "second-password"); err != nil {
+		t.Fatal(err)
+	}
+	for _, b := range oldKey {
+		if b != 0 {
+			t.Fatal("old vault key was not zeroed after ChangePassword")
+		}
+	}
+	if profiles, err := v.Profiles(); err != nil || len(profiles) != 1 {
+		t.Fatalf("vault unusable after ChangePassword: profiles=%+v err=%v", profiles, err)
+	}
+	opened, err := Open(path, "second-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := opened.Profile("p1"); !ok {
+		t.Fatal("profile missing after password change")
+	}
+}
+
+func TestSaveWithFailureDoesNotMutateKey(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	v, err := Create(path, "a-good-password")
+	if err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(dir, "not-a-dir")
+	if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	originalKey := append([]byte(nil), v.key...)
+	if err := v.saveWith(v.key, v.salt); err != nil {
+		t.Fatal(err)
+	}
+	v.path = filepath.Join(blocker, "vault.ovpnx")
+	newKey := deriveKey("new-password", make([]byte, saltLen))
+	if err := v.saveWith(newKey, make([]byte, saltLen)); err == nil {
+		t.Fatal("expected save to fail under a file path")
+	}
+	if !bytes.Equal(v.key, originalKey) {
+		t.Fatal("failed save mutated the in-memory key")
 	}
 }

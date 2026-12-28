@@ -1,7 +1,10 @@
 package appui
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -61,6 +64,18 @@ func TestTrayStatusReflectsSettingsAndProfiles(t *testing.T) {
 func TestInstallAutostartFromUI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	switch runtime.GOOS {
+	case "windows":
+		restore := autostart.SetRunValueNameForTest(fmt.Sprintf("OpenVPN Desktop Test %d", os.Getpid()))
+		t.Cleanup(func() {
+			_ = autostart.Remove()
+			restore()
+		})
+	case "darwin":
+		restore := autostart.SetLaunchAgentForTest("com.example.openvpn-desktop.test",
+			filepath.Join(dir, "test.plist"))
+		t.Cleanup(restore)
+	}
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
 	if a.svc == nil {
 		t.Fatalf("app did not open: %q", a.startupError)

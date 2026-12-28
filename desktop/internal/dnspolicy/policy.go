@@ -90,19 +90,41 @@ func ParseFallback(raw string) []string {
 	return out
 }
 
+// RouteInfo reports whether the tunnel actually installs a route for each
+// address family. A family can have a tunnel address (ifconfig_local /
+// ifconfig_ipv6_local) without a route, for example when redirect-gateway is
+// absent or a split tunnel excludes the default route; such a family must not
+// count as routed for DNS purposes.
+type RouteInfo struct {
+	IPv4 bool
+	IPv6 bool
+}
+
 // Decide selects the pushed resolvers, then the user's fallback, and refuses
 // when requireTunnelDNS is on and neither yields a resolver for a family the
 // tunnel routes.
-func Decide(pushed []string, requireTunnelDNS bool, fallback []string, tunnelIPv4, tunnelIPv6 bool) Decision {
+//
+// tunnelIPv4/tunnelIPv6 report whether the tunnel has an address for the
+// family. An optional RouteInfo reports whether each family has a route; when
+// it is omitted (legacy callers) the address flags are treated as routed for
+// backward compatibility. New callers should always pass RouteInfo.
+func Decide(pushed []string, requireTunnelDNS bool, fallback []string, tunnelIPv4, tunnelIPv6 bool, routes ...RouteInfo) Decision {
+	routedIPv4, routedIPv6 := tunnelIPv4, tunnelIPv6
+	if len(routes) > 0 {
+		r := routes[0]
+		routedIPv4 = tunnelIPv4 && r.IPv4
+		routedIPv6 = tunnelIPv6 && r.IPv6
+	}
+
 	pushedAll := normalizeAll(pushed)
-	pushedRouted := filterFamily(pushedAll, tunnelIPv4, tunnelIPv6)
+	pushedRouted := filterFamily(pushedAll, routedIPv4, routedIPv6)
 	pushedFiltered := difference(pushedAll, pushedRouted)
 	if len(pushedRouted) > 0 {
 		return Decision{Servers: pushedRouted, Filtered: pushedFiltered}
 	}
 
 	fallbackAll := normalizeAll(fallback)
-	fallbackRouted := filterFamily(fallbackAll, tunnelIPv4, tunnelIPv6)
+	fallbackRouted := filterFamily(fallbackAll, routedIPv4, routedIPv6)
 	if len(fallbackRouted) > 0 {
 		return Decision{
 			Servers:      fallbackRouted,

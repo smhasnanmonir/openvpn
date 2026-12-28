@@ -1,10 +1,12 @@
 // Package serviceproto is the local protocol between the GUI and the
-// privileged helper service on Windows and macOS. The service listens on
-// loopback and requires a random token installed per user; jobs carry profile
-// text and credentials over the authenticated loopback connection.
+// privileged helper service on Windows and macOS. The service listens on a
+// named pipe (Windows) or a root-owned Unix socket (macOS), authenticates both
+// ends with a token-based challenge-response, and only then accepts a job
+// carrying the profile and credentials.
 package serviceproto
 
 import (
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -13,21 +15,21 @@ import (
 	"net"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 )
 
 const (
-	// ListenAddr is the default loopback endpoint. The token, not the port,
-	// is the authentication boundary.
+	// ListenAddr is the default loopback address used on Linux (and for
+	// backwards-compatible configs). Windows uses a named pipe and macOS a
+	// Unix socket; the address is ignored there.
 	ListenAddr = "127.0.0.1:51940"
 	// MaxJobBytes bounds a job/config sent to the service.
 	MaxJobBytes = 8 << 20
 )
 
-// Job starts one OpenVPN session.
+// Job starts one OpenVPN session. The token is no longer part of the job:
+// the connection is authenticated by the mutual handshake in handshake.go.
 type Job struct {
-	Token              string   `json:"token"`
 	Config             string   `json:"config"`
 	Username           string   `json:"username,omitempty"`
 	Password           string   `json:"password,omitempty"`
@@ -41,6 +43,7 @@ type Job struct {
 	PerAppMode         string   `json:"perAppMode,omitempty"`
 	PerAppExecutables  []string `json:"perAppExecutables,omitempty"`
 	Verb               int      `json:"verb,omitempty"`
+	StaticChallenge    bool     `json:"staticChallenge,omitempty"`
 }
 
 // Message is a service-to-GUI event.
@@ -48,14 +51,23 @@ type Message struct {
 	Type     string `json:"type"` // "log", "exit", "error"
 	Line     string `json:"line,omitempty"`
 	Error    string `json:"error,omitempty"`
+	Tail     string `json:"tail,omitempty"`
 	ExitCode int    `json:"exitCode,omitempty"`
 }
 
 // Config is the endpoint/token file. The root-owned copy is used by the
-// service; the per-user copy is used by the GUI.
+// service; the per-user copy is used by the GUI. UserSID is the installing
+// user's SID on Windows and is used for the named pipe DACL; UserUID is the
+// installing user's uid on macOS and is used for the peer-credential check.
 type Config struct {
-	Addr  string `json:"addr"`
-	Token string `json:"token"`
+	Addr    string `json:"addr"`
+	Token   string `json:"token"`
+	UserSID string `json:"userSid,omitempty"`
+	UserUID int    `json:"userUid,omitempty"`
+	// Endpoint overrides the platform endpoint for tests only. It is never
+	// read from JSON (production always uses the named pipe / root Unix
+	// socket / loopback TCP address).
+	Endpoint string `json:"-"`
 }
 
 // NewToken returns a 256-bit random token.
@@ -82,6 +94,19 @@ func (c Config) Validate() error {
 	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 		return errors.New("service must bind to loopback")
 	}
+	if c.UserSID != "" {
+		if len(c.UserSID) > 184 || !strings.HasPrefix(c.UserSID, "S-") {
+			return errors.New("invalid user SID")
+		}
+		for _, r := range c.UserSID {
+			if (r < '0' || r > '9') && r != '-' && r != 'S' {
+				return errors.New("invalid user SID")
+			}
+		}
+	}
+	if c.UserUID < 0 {
+		return errors.New("invalid user uid")
+	}
 	return nil
 }
 
@@ -104,38 +129,33 @@ func SystemPath() (string, error) {
 	if p := os.Getenv("OPENVPN_DESKTOP_SYSTEM_CONFIG"); p != "" {
 		return p, nil
 	}
-	switch runtime.GOOS {
-	case "windows":
-		base := os.Getenv("ProgramData")
-		if base == "" {
-			base = `C:\ProgramData`
-		}
-		return filepath.Join(base, "OpenVPN Desktop", "service.json"), nil
-	case "darwin":
-		return "/Library/Application Support/OpenVPN Desktop/service.json", nil
-	default:
-		return "/etc/openvpn-desktop/service.json", nil
-	}
+	return defaultSystemPath()
 }
 
-// Load reads a config file and rejects insecure permissions on Unix.
+// Dial connects to the helper service, runs the mutual challenge-response
+// handshake, and returns an authenticated connection. It is the single client
+// entry point for the service protocol.
+func Dial(ctx context.Context, cfg Config) (net.Conn, error) {
+	token := strings.TrimSpace(cfg.Token)
+	if token == "" {
+		return nil, errors.New("service token is empty")
+	}
+	conn, err := dialTransport(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	if err := ClientHandshake(conn, token); err != nil {
+		conn.Close()
+		return nil, err
+	}
+	return conn, nil
+}
+
+// Load reads a config file and rejects insecure permissions.
 func Load(path string) (Config, error) {
-	st, err := os.Stat(path)
+	data, err := readConfigFile(path)
 	if err != nil {
 		return Config{}, err
-	}
-	if st.IsDir() {
-		return Config{}, fmt.Errorf("%s is a directory", path)
-	}
-	if runtime.GOOS != "windows" && st.Mode().Perm()&0o077 != 0 {
-		return Config{}, fmt.Errorf("%s is readable by other users (mode %o)", path, st.Mode().Perm())
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return Config{}, err
-	}
-	if len(data) > 64<<10 {
-		return Config{}, errors.New("service config is too large")
 	}
 	var c Config
 	if err := json.Unmarshal(data, &c); err != nil {
@@ -147,12 +167,15 @@ func Load(path string) (Config, error) {
 	return c, nil
 }
 
-// Save writes a config atomically with mode 0600.
+// Save writes a config atomically with mode 0600. Every parent component is
+// checked for symlinks/reparse points so a user-controlled directory cannot
+// redirect a privileged write.
 func Save(path string, c Config) error {
 	if err := c.Validate(); err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := mkdirSecure(dir); err != nil {
 		return err
 	}
 	data, err := json.MarshalIndent(c, "", "  ")
@@ -160,11 +183,10 @@ func Save(path string, c Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(filepath.Dir(path), ".service-*")
+	tmp, name, err := createTempSecure(dir, ".service-")
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
 	defer os.Remove(name)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()
@@ -174,8 +196,15 @@ func Save(path string, c Config) error {
 		tmp.Close()
 		return err
 	}
+	if err := tmp.Sync(); err != nil {
+		tmp.Close()
+		return err
+	}
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(name, path)
+	if err := checkTargetPath(path); err != nil {
+		return err
+	}
+	return renameSecure(name, path)
 }

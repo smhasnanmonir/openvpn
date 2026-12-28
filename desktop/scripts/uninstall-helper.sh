@@ -14,7 +14,7 @@ POLKIT_FILE="/usr/share/polkit-1/actions/${ACTION_ID}.policy"
 SUDOERS_FILE="/etc/sudoers.d/openvpn-desktop"
 
 if [[ -x "$HELPER" ]]; then
-  "$HELPER" cleanup 2>/dev/null || true
+  "$HELPER" run --cleanup 2>/dev/null || true
 fi
 rm -f "$HELPER" \
       "${PREFIX}/libexec/openvpn-desktop/privilege-mode" \

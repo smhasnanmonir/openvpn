@@ -9,22 +9,34 @@
 > what the product is, what has already been built, what is in flight, what is
 > left, and how to verify work. Keep it up to date when you change the project.
 >
-> **Status snapshot: 2026-11-11 (post-v1.5.0 CI fix, branch
-> `fix/ci-release-gate-and-backlog`).**
-> Tag **`v1.5.0`** points at `main` (`091c2e9`; AGP 9.5.1 / Gradle 9.9.1 /
-> Kotlin 2.4.21 / compileSdk 37 / Compose BOM 2026.09.00), but **the v1.5.0 tag
-> job failed** in "Build signed release and gate the release APK": build-tools
-> 37 `apksigner` prints `V3.0 Signer: certificate SHA-256 digest:` while the
-> gate only matched `Signer #1 certificate SHA-256 digest:`, so the GitHub
-> Release was not published. The fix plus the #15/#16/#20/#21 documentation
-> deliverables are on `fix/ci-release-gate-and-backlog`; after merge, re-run
-> the tag job (recreate `v1.5.0`, or cut `v1.5.1`). v1.4.0 remains the previous
-> published release.
-> The v1.4.0 live-tunnel verification below was not re-run for v1.5.0 (no
-> app-code change then); this branch adds only the Settings privacy link.
+> **Status snapshot: 2026-12-28 (code-review fix branch, base `699b6a3`).**
+> `fix/ci-release-gate-and-backlog` (v1.5.1) fixed the build-tools 37
+> `apksigner` digest match and is the last release commit (`CHANGELOG` 1.5.1,
+> 2026-11-12); `main` history should still be verified with `git log` before
+> acting. On top of `699b6a3` (`feat/desktop-production` / PR #37), branch
+> `fix/android-app` fixes the 2026-12-28 Android review findings: `targetSdk`
+> 36 (Android 16 review), App Bundle (`:app:bundleRelease`) in the tag job,
+> SHA-pinned workflows with `paths` filters, always-enforced
+> `remote-cert-tls server`, rejection of `tls-remote`, inline credential
+> stripping to the credential store, Keystore associated-data binding,
+> bounded/referenced-only companion imports, device-credential app lock,
+> buffered one-shot UI events, and the corrected privacy-policy URL.
+> **The fix branch could not be compiled or unit-tested on its authoring host
+> (no Android SDK was installed); the 314 tests / 34 suites count below is
+> static, not an executed result.** Run the §3 gates in CI before releasing.
+> The android-native branch (A1) has also landed: TUN persistence, TLS 1.2
+> floor (`tls_1_2`), UTF-8 JNI text, A13 quiet background-restart stop,
+> NOT_VPN underlying-network selection, and published `VpnSnapshot.alwaysOn`/
+> `lockdown`. This branch updates the reconnect text and docs for those
+> (ADR-007 addendum, matrix L-48–L-51).
+> A review round-1 pass added intent-import confirmation/no-auto-select,
+> `content://`-only intent URIs, safer orphan-credential sweeping (stored file
+> ids), CA + legacy `tls-remote` allowance, stored-profile credential migration,
+> blocked-directive checks, bundletool-verified AAB APK alignment and legacy
+> blob re-encryption (see `CHANGELOG.md` Unreleased).
 > Remaining work is device/store/pen-test (see §8). Do not trust this snapshot
-> blindly: re-run the verification commands and check GitHub before acting
-> (see §12). Keep it current at merge/release time.
+> blindly: re-run the verification commands and check GitHub before acting.
+> Keep it current at merge/release time.
 
 ---
 
@@ -33,12 +45,12 @@
 | Item | Value |
 |---|---|
 | Platform | Android OpenVPN client (Kotlin + Jetpack Compose + `VpnService` + OpenVPN 3 Core 3.9 via JNI) |
-| Toolchain | AGP 9.5.1, Gradle wrapper 9.9.1, Kotlin 2.4.21 (AGP built-in Kotlin), compileSdk 37 / targetSdk 35 / minSdk 26, JDK 17, NDK 27.2.12479018, CMake 3.22.1 |
+| Toolchain | AGP 9.5.1, Gradle wrapper 9.9.1, Kotlin 2.4.21 (AGP built-in Kotlin), compileSdk 37 / targetSdk 36 / minSdk 26, JDK 17, NDK 27.2.12479018, CMake 3.22.1 |
 | `main` | release commit of tag **`v1.5.0`** (resolve with `git rev-parse v1.5.0^{commit}`); previous release **`v1.4.0`** (versionCode 57). v1.5.0 is the toolchain/dependency/CI upgrade; its versionCode comes from the CI run number (> 57) |
-| Active PR | `feat/audit-fixes-ui-refresh` (issue #35) — closes the four code findings from the 2026-11-12 audit (`docs/security/code-audit-2026-11-12.md`): FLAG_SECURE window guard, `auth-user-pass`/proxy log redaction, in-process challenge-response handoff, encrypted split-tunnel/DNS settings; plus an app-wide visual refresh (palette, shapes, pill controls). The remaining work is the device/store/pen-test list in section 8 |
+| Active branch | `fix/android-app` (off `699b6a3`): 2026-12-28 code-review fixes for the Android app/CI (`CHANGELOG.md` Unreleased). Depends on the android-native branch adding nullable `VpnSnapshot.alwaysOn`/`lockdown` (A17); not compiled locally (no Android SDK) |
 | PR #5 | **merged** (`eb532ce`); closed #4, #6, #7 |
-| Unit tests | **243 tests / 25 suites / 0 failures** on `feat/audit-fixes-ui-refresh` (238 baseline + 5 new: 2 `LogSanitizer` credential-marker tests, 3 `EncryptedSettingCodec` tests; `:app:testDebugUnitTest`). Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
-| Lint | **0 errors, 22 warnings**, re-verified on this branch for `:app:lintDebug` and `:app:lintRelease` (the new Settings privacy link adds no warning); `abortOnError=true`. |
+| Unit tests | **314 tests / 34 suites** statically counted on `fix/android-app` after merging `fix/integration` (243 baseline + 71 new: Android fixes plus AN's NetworkPolicy/VpnController tests; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
+| Lint | **0 errors, 22 warnings** last verified for v1.5.0 (`:app:lintDebug`/`:app:lintRelease`); the `fix/android-app` changes have not been linted locally. `abortOnError=true`. |
 | Native | Local `x86_64` build verified: three generated-core-header patches compiled in, LOAD `p_align 0x4000`, RELRO + BIND_NOW, stack canary/FORTIFY symbols. `arm64-v8a` is built and gated in CI only (host has no arm64 deps tree). |
 | 16 KB pages | Debug **and signed release** APKs pass `scripts/check-16kb-alignment.sh` (every packaged `.so` LOAD `p_align 0x4000`, `zipalign -c -P 16 4` OK) in CI for both ABIs (including the new Compose 1.12 `libandroidx.graphics.path.so`). A `google_apis_ps16k` API 36 image was installed and boots with `getconf PAGE_SIZE` = 16384, but SurfaceFlinger (`RegionSampling` SIGABRT) crash-loops on this host, so the app could not be launched on 16 KB here. 16 KB **app launch** is still unverified; a real 16 KB device or different emulator host is needed. |
 | Live tunnel | Verified against a local OpenVPN 2.4 net30 server on emulator API 36.1 with **both the debug APK and the signed/minified v1.4.0 release APK** (import + connect + `ping` 3/3): full tunnel, AEAD-only (AES-256-GCM), strict compression refusal, compatibility LZO-ASYM, DNS fail-closed. Details in `docs/testing.md` ("Live tunnel verification"). |
@@ -67,7 +79,7 @@ Engineering goals, in priority order:
 2. **Reliable sessions** (rekey, device sleep/unlock, network transitions,
    process death) with honest UI state.
 3. **Android platform correctness** (Always-on/lockdown, foreground service,
-   16 KB pages, targetSdk 35).
+   16 KB pages, targetSdk 36).
 4. **Provider compatibility** only when explicitly justified and documented
    (see ADR-005: LZO-ASYM + TLS 1.3 cipher normalisation).
 5. **Readiness evidence**: tests, lint, native builds, docs, issue tracking.
@@ -119,7 +131,7 @@ scripts/                       # build/fetch native deps, check-16kb-alignment.s
 
 Key facts:
 
-- `minSdk=26`, `compileSdk=37`, `targetSdk=35`, version from `APP_VERSION` env
+- `minSdk=26`, `compileSdk=37`, `targetSdk=36`, version from `APP_VERSION` env
   (default 1.0.0 locally).
 - ABIs default `arm64-v8a,x86_64`; override with `-Pabis=...`.
 - NDK `27.2.12479018`, CMake `3.22.1`, Gradle wrapper `9.9.1`, AGP `9.5.1`,
@@ -149,9 +161,13 @@ Key facts:
 
 PowerShell example:
 
+> **Always `cd android` first.** The Gradle project root moved to `android/`;
+> running `gradlew.bat` from the repository root fails (no wrapper there) and
+> all script paths below are relative to `android/`.
+
 ```powershell
 $env:JAVA_HOME="C:\Program Files\Eclipse Adoptium\jdk-17.0.20.8-hotspot"
-cd "E:\Code Backup\openvpn"
+cd "E:\Code Backup\openvpn\android"
 .\gradlew.bat --no-daemon :app:testDebugUnitTest
 .\gradlew.bat --no-daemon :app:lintDebug :app:assembleDebug -Pabis=x86_64
 .\gradlew.bat --no-daemon :app:externalNativeBuildDebug -Pabis=x86_64
@@ -161,6 +177,8 @@ Full local CI equivalent (both ABIs; requires both `deps/` trees):
 
 ```powershell
 .\gradlew.bat --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+# Release artifacts (also built by the CI tag job):
+.\gradlew.bat --no-daemon :app:assembleRelease :app:bundleRelease :app:lintRelease
 ```
 
 ### 3.2 Verifying the generated native patches
@@ -295,10 +313,11 @@ Base: `main` @ `6f3f59f`. 18 commits. Merge closes **#4, #6, #7 only**.
 - **Always-on VPN / lockdown start**: `MyVpnService` handles
   `VpnService.SERVICE_INTERFACE` and connects the persisted selected profile
   with stored credentials.
-- **Server-certificate usage**: CA-based profiles without an explicit
-  `remote-cert-*`/`tls-remote`/`peer-fingerprint` policy get
-  `remote-cert-tls server` at import **and** connect time (legacy profiles).
-  This is a deliberate verification tightening — see §10.4.
+- **Server-certificate usage**: CA-based profiles get the canonical
+  `remote-cert-tls server` at import **and** connect time (legacy profiles);
+  since the 2026-12-28 fix pass any profile `remote-cert-tls`/`ku`/`eku` is
+  replaced and `tls-remote` is rejected. This is a deliberate verification
+  tightening — see §10.4 and the Unreleased changelog.
 - **Metered networks**: `VpnService.Builder.setMetered()` on Android 10+.
 - **16 KB pages**: `-Wl,-z,max-page-size=16384` on `libnativevpn.so`.
 - **MTU diagnostics**: one warning per connection on
@@ -340,12 +359,21 @@ Commits: `778cd5a` (code), `6bba94c` (docs), `4d58b1c` (verification findings).
 ### 4.4 Decisions that are settled (do not silently reverse)
 
 1. **Pause policy = cap + backoff + explicit error.** Do not restore the
-   unbounded 5 s retry loop. `tunPersist=false` remains (a persistent-TUN design
-   needs its own ADR; see ADR-007 §4). While paused the TUN is closed and
-   Android restores the underlying network, so the UI must not imply protection.
+   unbounded 5 s retry loop. Since the android-native branch (A1), **TUN
+   persistence is on** (`cfg.tunPersist = true`, `tun_builder_persist()`
+   returns true; see the ADR-007 addendum). During in-session reconnects the
+   persistent TUN keeps ordinary traffic blocked/dropped until the tunnel is
+   back; the UI must say that (with the split-tunnel caveat) and never imply
+   protection. The TUN is closed on final disconnect, captive-portal pause,
+   fatal error, dynamic-challenge restart, `onRevoke` and retry give-up — after
+   give-up traffic is no longer protected.
 2. **`remote-cert-tls server` stays enforced** for CA-based profiles, both at
-   import and connect. The resulting compatibility break (server certs without
-   `serverAuth` EKU) is documented and must stay in the changelog.
+   import and connect. Since the 2026-12-28 fix pass any profile-supplied
+   `remote-cert-tls`/`remote-cert-ku`/`remote-cert-eku` is replaced by the
+   canonical `remote-cert-tls server`, `tls-remote` is rejected (not an anchor),
+   and an empty `verify-x509-name` is rejected. The resulting compatibility
+   break (server certs without `serverAuth` EKU) is documented and must stay in
+   the changelog.
 3. **Core stays pinned and unmodified**; all core changes are generated-header
    patches with loud failure if upstream text moves. If upstream fixes the same
    bug, remove the corresponding patch and update ADR-006.
@@ -373,7 +401,8 @@ PR-description notes are retained for history only.
   when merging (suggested corrected wording is in §8.2).
 - **Known non-blocking residuals**:
   - counters can briefly go backwards when TUN counters first appear (cosmetic);
-  - `remote-cert-ku`-only profiles are exempted from the EKU hardening;
+  - `remote-cert-ku`-only profile exemptions were removed in the 2026-12-28 fix
+    pass (all CA profiles get the canonical `remote-cert-tls server`);
   - the pre-existing unlocked native-handle reads for
     `connect()/statsJson()/disconnect()` are now covered by the shared
     `NativeSession` handle lock (short calls + close); `connect()` still creates
@@ -393,7 +422,7 @@ runtime/device verification.
 | #8 DNS fail-closed | `DnsLeakPolicy`; "Require tunnel DNS" default ON + validated IPv4/IPv6 fallback DNS; refusal before TUN creation; logs fallback usage; Settings UI. | ADR-008, `docs/security.md` |
 | #9 Always-on/lockdown | Settings readiness card via `AlwaysOnVpnPolicy`/`AlwaysOnVpnStatus` (hidden `Settings.Secure` keys, UNKNOWN when unreadable), explanations, link; never claims a kill switch. | `docs/security.md` |
 | #10 MTU | `MtuPolicy`; Auto/1500/1400/1280 setting; fixed value appends `pull-filter ignore tun-mtu` + `tun-mtu N`; MTU in connection details; no auto-reconnect loop. | `docs/openvpn-core-integration.md` |
-| #11 strict trust | `ProfileTrustPolicy`; import + connect-time requirement for CA or legacy `tls-remote`; `peer-fingerprint` is reported but NOT accepted as an anchor (the pinned mbedTLS backend ignores pins), fingerprint-only profiles are rejected; CA-change warning; revocation documented server-side; no CRL/OCSP. | ADR-009, `docs/profile-import.md` |
+| #11 strict trust | `ProfileTrustPolicy`; import + connect-time requirement for a CA (`tls-remote` alone is rejected; CA + leftover `tls-remote` imports with a warning; `remote-cert-tls server` always enforced); `peer-fingerprint` is reported but NOT accepted as an anchor (the pinned mbedTLS backend ignores pins), fingerprint-only profiles are rejected; CA-change warning; revocation documented server-side; no CRL/OCSP. | ADR-009, `docs/profile-import.md` |
 | #12 16 KB + hardening | `scripts/check-16kb-alignment.sh` (packaged `.so` LOAD `p_align >= 0x4000`, `zipalign -c -P 16 4`) wired into CI; hardening flags kept/documented. | `docs/testing.md`, `docs/release.md` |
 | #13 supply chain | `scripts/generate-sbom.sh` (CycloneDX, native + Gradle runtime), SBOM artifact + release asset, `.github/workflows/security.yml` (osv-scanner + gitleaks, scheduled/main, read-only), `.github/dependabot.yml`, `SECURITY.md` SLA/emergency process, `docs/compliance/release-checklist.md`. | `docs/release.md` |
 | #14 lifecycle | `desiredConnectedProfileId` persisted separately from native session; `START_STICKY` restore with fresh native session; bounded backoff + bounded jitter; no boot receiver; force-stop/reboot/other-VPN documented. | ADR-013 |
@@ -795,10 +824,30 @@ Keep the `Fixes #4, #6, #7` line, but correct the rest:
   use the read/edit tools for files with non-ASCII content.
 
 ### 10.2 OpenVPN Core / native
-- `tunPersist=false`: TUN is recreated per connection/resume. Do not enable
-  persistence without a design (ADR-007).
-- Core `OpenVPNClient::resume()` is `void` and silently no-ops when not paused;
-  never treat “JNI call returned” as “resumed”.
+- **TUN persistence is on (A1, ADR-007 addendum).** `cfg.tunPersist = true` and
+  `tun_builder_persist()` returns true. Core keeps and reuses the TUN fd across
+  in-session reconnects: `PAUSE`/`RESUME`, `reconnect(0)` after a network
+  change, and restarts after transport errors, ping timeouts or a server
+  `RESTART`. If TunBuilder options change, Core builds a new interface with no
+  gap. The fd is closed only on final disconnect, captive-portal pause, fatal
+  error, dynamic-challenge restart, `onRevoke`, and the bounded retry give-up.
+  Never restore an fd across process death/`START_STICKY` — a restarted service
+  still creates a fresh session and fresh TUN.
+- Core `OpenVPNClient::resume()` is `void`, silently no-ops when not paused, and
+  **clears Core's cached server address**. A hostname `remote` profile resumed
+  after `PAUSE` may therefore re-resolve DNS inside the blocked persistent TUN
+  and fail to resume; this is a known risk flagged for device testing (matrix
+  L-51). Never treat “JNI call returned” as “resumed”.
+- **Unwiped Core memory copies (AN review, A12 follow-up):** the config and
+  credentials copies inside Core (`ovpncli.cpp`) and `JniSession::config_` in
+  `native_bridge.cpp` are not wiped; `JniSession::config_` is deliberately kept
+  so a dynamic challenge can restart the session. They live in process memory
+  only (never logged/on disk) and disappear with the process. Do not claim all
+  credential copies are zeroized.
+- **TLS 1.2 floor:** the connect config sets Core's
+  `tlsVersionMinOverride = "tls_1_2"` (Core keyword `tls_1_2`), so TLS < 1.2 is
+  refused regardless of profile options; TLS 1.3 is still negotiated when
+  offered.
 - Core reports `KEY_EXPANSION_ERROR` as `client_connect_unhandled_exception`;
   the specific rekey message depends on the engine log hint.
 - The CMake patch strings are exact; if the pinned core changes, the build
@@ -815,9 +864,26 @@ Keep the `Fixes #4, #6, #7` line, but correct the rest:
   Prefer a native registry/refcount for any further lifetime work.
 
 ### 10.3 Service / platform
-- While Core is paused, the TUN is closed and Android restores the underlying
-  network: traffic is **not** protected. The UI must not imply otherwise, and
-  retries must stay bounded (ADR-007). Always-on lockdown keeps its own block.
+- **In-session reconnect (TUN persisted):** while Core is in `PAUSE`/resuming
+  after a network change or before a restart, the TUN stays up and Android keeps
+  routing internet traffic into it; Core drops it until the tunnel is back.
+  Home says "Reconnecting…" + "Internet traffic is blocked until the VPN is
+  back." and, when split tunneling is active, "Apps excluded from the VPN still
+  use your normal connection." Do not say traffic is protected here. A
+  captive-portal pause, fatal error, dynamic-challenge restart, revoke or retry
+  give-up **does** close the TUN: then traffic is no longer protected (and the
+  give-up message must keep saying so). Retries stay bounded (ADR-007).
+  Always-on lockdown keeps its own system block.
+- **Android 12+ background sticky restart without Always-on (A13):** a
+  background `START_STICKY` restart can hit
+  `ForegroundServiceStartNotAllowedException`. When this app is not the
+  Always-on VPN the service stops quietly (no scary ERROR state), clears the
+  persisted desired-connected choice, and does not loop; only an Always-on
+  start gets the sticky-restart path.
+- **Underlying-network selection (AN A2/A7):** the service picks the underlying
+  network from a `NOT_VPN` + validated/internet callback (not the default
+  callback, which follows the VPN itself) and does not force
+  `setMetered(false)`; `setUnderlyingNetworks` follows that network.
 - `VpnService.SERVICE_INTERFACE` is the Always-on start action; the manifest
   already has the filter and `BIND_VPN_SERVICE`. `isAlwaysOn()` needs API 29+.
 - `connect()` uses `startForegroundService`; a connect intent during teardown
@@ -832,12 +898,16 @@ Keep the `Fixes #4, #6, #7` line, but correct the rest:
   `serverAuth` EKU. This is documented as a compatibility break — do not
   “fix” it by silently skipping verification; if support wants an escape hatch,
   make it explicit and documented (see ADR-009).
-- Strict trust (ADR-009): a profile needs a CA or legacy `tls-remote`; otherwise
-  it is rejected at import **and** refused at connect. A `peer-fingerprint` is
-  recorded and warned about but is **not** an anchor — the pinned mbedTLS core
-  does not enforce pins, so fingerprint-only profiles are rejected with an
-  explicit message. Do not add an "accept untrusted" setting. Revocation is
-  server/PKI-side; the app has no CRL/OCSP.
+- Strict trust (ADR-009, tightened by the 2026-12-28 review pass): a profile
+  needs a CA; otherwise it is rejected at import **and** refused at connect.
+  Legacy `tls-remote` is not an anchor (rejected alone, warned about if a CA is
+  also present). A `peer-fingerprint` is recorded and warned about but is
+  **not** an anchor — the pinned mbedTLS core does not enforce pins, so
+  fingerprint-only profiles are rejected with an explicit message. Do not add
+  an "accept untrusted" setting. Revocation is server/PKI-side; the app has no
+  CRL/OCSP.
+- **TLS 1.2 floor:** Core is configured with `tlsVersionMinOverride = "tls_1_2"`
+  (Core keyword `tls_1_2`) on every connection; do not remove it.
 
 ### 10.5 Provider compatibility (ADR-005/ADR-010)
 - `compressionMode="asym"` (Compatibility, default) and dropping legacy-only

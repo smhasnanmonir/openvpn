@@ -3,6 +3,7 @@
 package settings
 
 import (
+	"encoding/json"
 	"fmt"
 	"net"
 	"net/url"
@@ -175,6 +176,19 @@ func Default() Settings {
 		AutoPortalDetect: true,
 		PerAppMode:       PerAppOff,
 	}
+}
+
+// UnmarshalJSON decodes into the safe defaults first so fields missing from an
+// older vault keep their defaults (in particular the boolean
+// RequireTunnelDNS must not become false, which would fail open) (D54).
+func (s *Settings) UnmarshalJSON(data []byte) error {
+	type alias Settings
+	merged := alias(Default())
+	if err := json.Unmarshal(data, &merged); err != nil {
+		return err
+	}
+	*s = Settings(merged).Normalize()
+	return nil
 }
 
 // Normalize fills in defaults for zero values read from an older vault.

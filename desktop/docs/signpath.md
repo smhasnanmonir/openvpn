@@ -29,14 +29,16 @@ embeds them:
    `Uninstall.exe` to SignPath in one ZIP; sign and download them.
 4. Build the release installer with MyGo, using `windows.signCommand` only as
    an **injection hook** that puts the signed app, helper and uninstaller in
-   place. MyGo still generates the signed update archive and manifest.
+   place. MyGo still generates the update archive and a manifest carrying its
+   Ed25519 digest signature (the manifest metadata itself is not signed).
 5. Upload the completed installer to SignPath; sign and download it.
 6. Verify every signature, then publish the signed installer with the normal
    release job.
 
 This keeps MyGo's GitHub release and auto-update flow: the update archive is
-built after the signed app/helper are injected, so its hashes and Ed25519
-manifest are correct.
+built after the signed app/helper are injected, so its content hash and the
+Ed25519 signature of that archive digest in the manifest are correct. The
+manifest version/URL fields are not signed by MyGo 0.9.x.
 
 ## One-time application and setup
 

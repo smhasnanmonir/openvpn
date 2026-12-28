@@ -5,12 +5,15 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -43,6 +46,7 @@ fun LockScreen(
         modifier = modifier
             .fillMaxSize()
             .background(colors.background)
+            .windowInsetsPadding(WindowInsets.safeDrawing)
             .padding(horizontal = Dimens.ScreenPadding, vertical = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
@@ -88,7 +92,7 @@ fun LockScreen(
             if (unavailable) {
                 Spacer(Modifier.height(18.dp))
                 MessageBanner(
-                    message = "Device authentication is not available. Set a screen lock and enroll a fingerprint, or open security settings.",
+                    message = "Device authentication is not available. Set a screen lock (PIN, pattern, or password) in system settings.",
                     isError = true,
                 )
                 Spacer(Modifier.height(16.dp))
@@ -118,7 +122,7 @@ fun LockScreen(
                     )
                     Spacer(Modifier.size(8.dp))
                     Text(
-                        text = if (authenticating) "Waiting for authentication…" else "Unlock with fingerprint",
+                        text = if (authenticating) "Waiting for authentication…" else "Unlock",
                         style = MaterialTheme.typography.labelLarge,
                     )
                 }

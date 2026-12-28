@@ -18,6 +18,11 @@ const bundledOpenVPNMSI = "openvpn-installer.msi"
 
 // bundledOpenVPNVersion is the OpenVPN release inside that installer. It is
 // shown in errors and warnings so the user knows what was attempted.
+//
+// The official MSI installs Drivers.TAPWindows6 by default (feature Level 1,
+// below INSTALLLEVEL 2); Drivers.OvpnDco is Level 0 and only raised to Level 1
+// on Windows 10 2004+. The helper passes --disable-dco so OpenVPN 2.7 uses
+// TAP-Windows6, which is always installed.
 const bundledOpenVPNVersion = "2.7.1-I001"
 
 // bundledOpenVPNSHA256 returns the expected digest of the bundled installer.

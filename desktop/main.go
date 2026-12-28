@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"sync"
 	"time"
 
 	"github.com/egoist/mygo"
@@ -35,8 +36,10 @@ func main() {
 	flags := flag.NewFlagSet("openvpn-desktop", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
 	autoConnectFlag := flags.Bool("autoconnect", false, "connect the selected profile when the app starts")
+	hiddenFlag := flags.Bool("hidden", false, "start minimized to the system tray when one is available")
 	_ = flags.Parse(os.Args[1:])
-	autoConnect := *autoConnectFlag || os.Getenv("OPENVPN_DESKTOP_AUTOCONNECT") == "1"
+	autoConnect := *autoConnectFlag || envAutoConnect()
+	startHidden := shouldStartHidden(autoConnect, *hiddenFlag)
 
 	dataDir := resolveDataDir()
 	if err := app.EnsureDataDir(dataDir); err != nil {
@@ -49,9 +52,15 @@ func main() {
 	a := appui.New(vaultPath, dataDir, helper, autoConnect)
 	a.SetPaths(executableDir(), resources)
 
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
-		a.ForceQuit()
-		a.Shutdown()
+	trayStop := make(chan struct{})
+	var trayStopOnce sync.Once
+	stopTrayTicker := func() {
+		trayStopOnce.Do(func() { close(trayStop) })
+	}
+	mygo.App.OnBeforeQuit(func(e *mygo.QuitEvent) { a.OnBeforeQuit(e) })
+	mygo.App.OnWillQuit(func(*mygo.QuitEvent) {
+		stopTrayTicker()
+		a.OnWillQuit()
 	})
 	mygo.App.OnNotificationClick(func(string) { a.ShowWindow() })
 
@@ -66,7 +75,7 @@ func main() {
 				updater.MenuItem(),
 				mygo.Separator(),
 				{Label: "Quit", Accelerator: "CmdOrCtrl+Q", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.Quit()
+					a.RequestQuit()
 				}},
 			}},
 			{Label: "Connection", Submenu: []*mygo.MenuItem{
@@ -85,37 +94,17 @@ func main() {
 			{Role: mygo.RoleWindowMenu},
 		}))
 
-		w := mygo.NewWindow(mygo.WindowOptions{
-			Title:     "OpenVPN Desktop",
-			Width:     1120,
-			Height:    800,
-			MinWidth:  940,
-			MinHeight: 640,
-			StateKey:  "main",
-			Content:   ui.View(a.View),
-		})
-		a.SetWindow(w)
-		w.OnClose(func(e *mygo.CloseEvent) {
-			if a.ShouldHideOnClose() {
-				e.PreventDefault()
-				a.HideWindow()
-			}
-		})
-		w.OnMinimize(func() {
-			if a.ShouldHideOnClose() {
-				a.HideWindow()
-			}
-		})
-
 		tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "openvpn-desktop",
 			Icon:    trayIcon(appIconPNG),
 			ToolTip: trayToolTip(a.TrayStatus()),
 			Menu:    trayMenu(a),
 		})
+		trayAvailable := false
 		if err != nil {
 			log.Println("tray icon unavailable:", err)
 		} else {
+			trayAvailable = true
 			a.SetTrayAvailable(true)
 			tray.OnClick(func() { a.ShowWindow() })
 			tray.SetMenu(trayMenu(a))
@@ -123,20 +112,60 @@ func main() {
 				ticker := time.NewTicker(500 * time.Millisecond)
 				defer ticker.Stop()
 				last := trayKey(a.TrayStatus())
-				for range ticker.C {
-					st := a.TrayStatus()
-					if key := trayKey(st); key != last {
-						last = key
-						tray.SetToolTip(trayToolTip(st))
-						tray.SetMenu(trayMenu(a))
+				for {
+					select {
+					case <-ticker.C:
+						st := a.TrayStatus()
+						if key := trayKey(st); key != last {
+							last = key
+							tray.SetToolTip(trayToolTip(st))
+							tray.SetMenu(trayMenu(a))
+						}
+					case <-trayStop:
+						return
 					}
 				}
 			}()
 		}
+
+		w := mygo.NewWindow(mygo.WindowOptions{
+			Title:     "OpenVPN Desktop",
+			Width:     1120,
+			Height:    800,
+			MinWidth:  940,
+			MinHeight: 640,
+			StateKey:  "main",
+			Hidden:    startHidden && trayAvailable,
+			Content:   ui.View(a.View),
+		})
+		a.SetWindow(w)
+		w.OnClose(func(e *mygo.CloseEvent) {
+			if a.ShouldHideOnClose() {
+				e.PreventDefault()
+				a.HideWindow()
+				return
+			}
+			if a.ShouldConfirmClose() {
+				e.PreventDefault()
+				a.RequestQuitConfirmation()
+			}
+		})
+		w.OnMinimize(func() {
+			if a.ShouldHideOnClose() {
+				a.HideWindow()
+			}
+		})
+		a.StartPendingAutoConnect()
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+// shouldStartHidden keeps unattended launches out of the user's way when the
+// tray is available; main falls back to showing the window without a tray.
+func shouldStartHidden(autoConnect, hidden bool) bool {
+	return autoConnect || hidden
 }
 
 func trayKey(st appui.TrayStatus) string {
@@ -193,7 +222,7 @@ func trayMenu(a *appui.App) *mygo.Menu {
 		mygo.Separator(),
 		{Label: "Check Public IP", Click: func(*mygo.MenuItem, *mygo.Window) { a.CheckPublicIPFromMenu() }},
 		mygo.Separator(),
-		{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.Quit() }},
+		{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.RequestQuit() }},
 	})
 }
 

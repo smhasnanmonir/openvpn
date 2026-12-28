@@ -259,13 +259,31 @@ class ProfileServerCertificatePolicyTest {
     }
 
     @Test
-    fun keepsExplicitRemoteCertEkuPolicyUntouched() {
+    fun replacesExplicitRemoteCertEkuPolicyWithServerTls() {
         val config = "client\n<ca>\nMIIB\n</ca>\nremote-cert-eku \"TLS Web Server Authentication\"\n"
-        assertEquals(config, ProfileImportPolicy.withServerCertificateUsage(config))
+        val result = ProfileImportPolicy.withServerCertificateUsage(config)
+        assertFalse(result.contains("remote-cert-eku", ignoreCase = true))
+        assertEquals(1, result.lines().count { it.trim() == "remote-cert-tls server" })
     }
 
     @Test
-    fun keepsPeerFingerprintProfilesUntouched() {
+    fun replacesRemoteCertKuAndClientTlsVariants() {
+        val config = """
+            client
+            <ca>
+            MIIB
+            </ca>
+            remote-cert-ku a0
+            remote-cert-tls client
+        """.trimIndent() + "\n"
+        val result = ProfileImportPolicy.withServerCertificateUsage(config)
+        assertFalse(result.contains("remote-cert-ku", ignoreCase = true))
+        assertFalse(result.contains("remote-cert-tls client", ignoreCase = true))
+        assertEquals(1, result.lines().count { it.trim() == "remote-cert-tls server" })
+    }
+
+    @Test
+    fun keepsPeerFingerprintOnlyProfilesUntouched() {
         val config = "client\npeer-fingerprint AA:BB:CC\nremote example.com 1194\n"
         assertEquals(config, ProfileImportPolicy.withServerCertificateUsage(config))
     }
@@ -281,12 +299,31 @@ class ProfileServerCertificatePolicyTest {
         val config = "client\n<ca>\nMIIB\n</ca>\n# remote-cert-tls server\n"
         val result = ProfileImportPolicy.withServerCertificateUsage(config)
         assertTrue(result.lines().any { it.trim() == "remote-cert-tls server" })
+        assertTrue(result.contains("# remote-cert-tls server"))
     }
 
     @Test
-    fun keepsInlinePeerFingerprintBlocksUntouched() {
+    fun enforcesServerTlsEvenWithInlinePeerFingerprintBlock() {
         val config = "client\n<ca>\nMIIB\n</ca>\n<peer-fingerprint>\n" +
             "AA:BB:CC\nDD:EE:FF\n</peer-fingerprint>\n"
-        assertEquals(config, ProfileImportPolicy.withServerCertificateUsage(config))
+        val result = ProfileImportPolicy.withServerCertificateUsage(config)
+        assertEquals(1, result.lines().count { it.trim() == "remote-cert-tls server" })
+    }
+
+    @Test
+    fun rejectsEmptyVerifyX509Name() {
+        assertTrue(ProfileImportPolicy.validateServerIdentity("client\nverify-x509-name \"\"\n") != null)
+        assertTrue(ProfileImportPolicy.validateServerIdentity("client\nverify-x509-name\n") != null)
+        assertTrue(ProfileImportPolicy.validateServerIdentity("client\nverify-x509-name \"\" name-prefix\n") != null)
+    }
+
+    @Test
+    fun acceptsNonEmptyVerifyX509NameAndIgnoresComments() {
+        assertEquals(
+            null,
+            ProfileImportPolicy.validateServerIdentity(
+                "client\nverify-x509-name vpn.example.com name\n# verify-x509-name \"\"\n",
+            ),
+        )
     }
 }
