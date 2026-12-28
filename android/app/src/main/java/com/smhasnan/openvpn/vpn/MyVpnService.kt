@@ -18,7 +18,6 @@ import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
 import com.smhasnan.openvpn.MainActivity
 import com.smhasnan.openvpn.appContainer
-import com.smhasnan.openvpn.config.ImportDecision
 import com.smhasnan.openvpn.config.ProfileCredentials
 import com.smhasnan.openvpn.config.ProfileImportPolicy
 import com.smhasnan.openvpn.config.ProfileSecurityPolicy
@@ -553,16 +552,16 @@ class MyVpnService : VpnService() {
                 }
 
                 // Issue #11: never connect a profile that carries no trust anchor.
-                // Without a CA or legacy tls-remote directive the server cannot
-                // be authenticated, so connecting would be unsafe. Reuse the
-                // import policy's message so the advice matches what the engine
-                // can actually enforce (peer-fingerprint is rejected).
-                when (val trust = ProfileTrustPolicy.validateForImport(connectConfig)) {
-                    is ImportDecision.Rejected -> {
-                        fail(trust.message)
-                        return@launch
-                    }
-                    ImportDecision.Allowed -> Unit
+                // Without a CA the server cannot be authenticated, so connecting
+                // would be unsafe. tls-remote is not accepted as an anchor.
+                if (!ProfileTrustPolicy.trustMaterial(connectConfig).hasServerTrust) {
+                    fail(
+                        "This profile has no CA certificate, so the app cannot verify that it is " +
+                            "really connecting to the intended VPN server (tls-remote is no longer " +
+                            "accepted). Re-import a profile that includes a <ca> certificate, " +
+                            "then reconnect.",
+                    )
+                    return@launch
                 }
 
                 // Issue #19: report legacy (non-AEAD) cipher findings once per
@@ -886,6 +885,9 @@ class MyVpnService : VpnService() {
     }
 
     private fun stopSelfSafely() {
+        // The service is ending: the system Always-on/lockdown reading is no
+        // longer current once this process stops publishing it.
+        VpnController.updateSystemVpnStatus(alwaysOn = null, lockdown = null)
         mainHandler.post {
             runCatching {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)

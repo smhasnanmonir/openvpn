@@ -137,11 +137,9 @@ object VpnController {
             }
             // The dynamic-challenge payload contains the CRV1 cookie (state ID
             // and encoded username). The challenge prompt is shown in the UI via
-            // the snapshot; never log the event payload.
-            name != "SESSION_FINISHED" -> {
-                val detail = if (name == "DYNAMIC_CHALLENGE") "" else info
-                appendLog(LogLevel.INFO, "$name${if (detail.isBlank()) "" else ": $detail"}")
-            }
+            // the snapshot; never log the event or its payload.
+            name != "SESSION_FINISHED" && name != "DYNAMIC_CHALLENGE" ->
+                appendLog(LogLevel.INFO, "$name${if (info.isBlank()) "" else ": $info"}")
         }
 
         _snapshot.update { current ->

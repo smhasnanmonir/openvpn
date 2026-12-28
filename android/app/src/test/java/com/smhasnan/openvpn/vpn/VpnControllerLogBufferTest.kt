@@ -260,11 +260,16 @@ class VpnControllerLogBufferTest {
             fatal = false,
         )
 
-        val snapshot = awaitLogs { logs -> logs.any { it.message == "DYNAMIC_CHALLENGE" } }
-        assertTrue(snapshot.any { it.message == "DYNAMIC_CHALLENGE" })
+        awaitLogs { logs -> logs.any { it.message == "CONNECTING" } }
+        delay(SETTLE_MS)
+        val logs = VpnController.logs.value
         assertTrue(
-            "the DYNAMIC_CHALLENGE info must not reach the log buffer",
-            snapshot.none { it.message.contains("Enter token") || it.message.contains("CRV1", ignoreCase = true) },
+            "the DYNAMIC_CHALLENGE event and info must not reach the log buffer",
+            logs.none {
+                it.message.contains("DYNAMIC_CHALLENGE") ||
+                    it.message.contains("Enter token") ||
+                    it.message.contains("CRV1", ignoreCase = true)
+            },
         )
         assertEquals("Enter token", VpnController.snapshot.value.challenge)
     }
