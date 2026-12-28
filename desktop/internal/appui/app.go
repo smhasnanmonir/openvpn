@@ -355,9 +355,11 @@ func (a *App) ForgetRemembered() {
 
 func (a *App) lock() {
 	if a.svc != nil {
-		// integration: call a.svc.Lock() once Service.Lock exists (DS branch)
-		a.svc.Close()
+		// An explicit lock also forgets a remembered password; quitting
+		// (closeService) keeps it.
+		a.svc.Lock()
 		a.svc = nil
+		a.remember = false
 	}
 	a.unlocked = false
 	a.creating = false
