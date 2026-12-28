@@ -6,13 +6,26 @@ private, and avoid overstating what Android and the server guarantee.
 
 ## What the app protects
 
-- **Profiles at rest.** Unified profile content (including inline certificates,
-  keys, and any profile-embedded secrets) is encrypted with AES-256-GCM using a
-  non-exportable Android Keystore key, stored in
-  `noBackupFilesDir/profiles`.
+- **Profiles at rest.** Unified profile content (including inline certificates
+  and keys) is encrypted with AES-256-GCM using a non-exportable Android Keystore
+  key, stored in `noBackupFilesDir/profiles`. Each blob is bound to its store and
+  id with GCM associated data (`profile:<id>`), so blobs cannot be swapped
+  between records. Credentials inlined by Core during merge
+  (`<auth-user-pass>` blocks) are stripped from the stored profile and moved to
+  the credential store; inline `<http-proxy-user-pass>` blocks are rejected.
 - **Stored credentials.** Optional username/password/private-key password are
   encrypted with a separate Keystore key in
-  `noBackupFilesDir/credentials`. Files are private to the app UID.
+  `noBackupFilesDir/credentials`, bound with associated data
+  (`credential:<id>`). Files are private to the app UID. Deleting a profile also
+  deletes its credential blob, and a refresh sweeps orphaned credential files.
+- **Keystore key choices.** The keys are ordinary AndroidKeyStore AES keys: not
+  StrongBox-backed and not user-authentication-bound. Always-on VPN must be able
+  to decrypt profiles/credentials after a reboot and while the screen is locked,
+  so an unlocked-device-only or StrongBox-only key would break system Always-on
+  reconnects. See ADR-003.
+- **Settings at rest.** The split-tunnel package list and fallback DNS text are
+  encrypted with the settings Keystore key, bound to their preference key via
+  associated data.
 - **Backups.** `android:allowBackup="false"` plus a `data_extraction_rules.xml`
   that excludes every domain from cloud backup and device transfer.
 - **Logs.** Kotlin logs are sanitized and kept in memory only. Native log lines
@@ -20,10 +33,12 @@ private, and avoid overstating what Android and the server guarantee.
   profiles, auth payloads, and session tokens are never intentionally logged.
 - **Transport sockets.** OpenVPN transport fds are passed to
   `VpnService.protect()` so they do not route into the VPN's own TUN.
-- **Server certificate usage.** For CA-based profiles that do not already
-  specify a server-certificate policy, the app appends `remote-cert-tls server`
-  at import and connect. This prevents a client certificate signed by the same
-  CA from being accepted as the server (see `ProfileImportPolicy`). A
+- **Server certificate usage.** For every CA-based profile the app removes any
+  profile-supplied `remote-cert-tls`, `remote-cert-ku` or `remote-cert-eku`
+  directive and enforces the canonical `remote-cert-tls server` at import (and
+  connect). This prevents a client certificate signed by the same CA from being
+  accepted as the server (see `ProfileImportPolicy`). A `verify-x509-name`
+  directive must name a non-empty server name; an empty one is rejected. A
   consequence is a deliberate compatibility break: a server certificate without
   the `serverAuth` extended key usage (or with incompatible key usage) now fails
   `CERT_VERIFY_FAIL` instead of being accepted on CA trust alone.
@@ -49,13 +64,16 @@ private, and avoid overstating what Android and the server guarantee.
   routed through the tunnel are dropped too (an IPv6 resolver on an IPv4-only
   tunnel cannot be used without restoring the underlying IPv6 route), so
   "usable" means reachable through the tunnel.
-- **Strict server-trust policy.** Profiles must carry a CA or the legacy
-  `tls-remote` directive; profiles with no trust material are rejected at
-  import and refused at connect. A `peer-fingerprint` is recorded and reported,
-  but it is **not** an accepted anchor: the pinned mbedTLS backend does not
-  enforce pins, so a fingerprint-only profile is rejected with an explicit
-  "cannot be enforced" message (CA + pin is allowed with a warning). A same-name
-  re-import with different CA material produces an explicit warning (ADR-009).
+- **Strict server-trust policy.** Profiles must carry a CA (a `<ca>` block or a
+  `ca` file reference); profiles with no trust material are rejected at import
+  and refused at connect. The legacy `tls-remote` option (removed in OpenVPN
+  2.4) is **not** accepted as an anchor and profiles relying on it are rejected
+  with a clear message. A `peer-fingerprint` is recorded and reported, but it is
+  **not** an accepted anchor: the pinned mbedTLS backend does not enforce pins,
+  so a fingerprint-only profile is rejected with an explicit "cannot be
+  enforced" message (CA + pin is allowed with a warning). Inline tags match
+  OpenVPN's case-sensitive rules. A same-name re-import with different CA
+  material produces an explicit warning (ADR-009).
 - **Explicit compression/cipher modes.** Compatibility compression
   (LZO-ASYM, ADR-005) and profile-driven ciphers remain the defaults; users can
   opt into Strict compression (profile compression directives are stripped and
@@ -75,8 +93,9 @@ private, and avoid overstating what Android and the server guarantee.
   connect, never a native pointer; `START_STICKY` restores a fresh session for
   Always-on starts, retries use bounded exponential backoff with bounded jitter,
   and force-stop/reboot/other-VPN behaviour is documented (ADR-013).
-- **UI lock.** Optional fingerprint/strong-biometric gate implemented with
-  `BiometricPrompt`. The gate protects the UI; it does not stop an active VPN.
+- **UI lock.** Optional app-lock gate implemented with `BiometricPrompt`:
+  strong biometrics or, on Android 11+, the device credential (PIN, pattern,
+  password). The gate protects the UI; it does not stop an active VPN.
 
 The full item-by-item audit against the product-readiness review, including
 known gaps and tracking issues, is in
@@ -113,17 +132,19 @@ The app:
 - does not copy the CA out of the profile into logs or UI state;
 - rejects profiles that explicitly request an external PKI certificate/key
   provider instead of silently bypassing them;
-- appends `remote-cert-tls server` for CA-based profiles that do not already
-  specify an explicit server-certificate policy (`remote-cert-*` or
-  `tls-remote`), both at import and connect time; a server certificate without
-  the serverAuth extended key usage now fails verification by design and is
-  documented as a breaking compatibility change;
+- replaces any profile-supplied `remote-cert-tls`/`remote-cert-ku`/
+  `remote-cert-eku` with the canonical `remote-cert-tls server` for CA-based
+  profiles at import and connect time; a server certificate without the
+  serverAuth extended key usage now fails verification by design and is
+  documented as a breaking compatibility change; an empty `verify-x509-name`
+  is rejected;
 - enforces a strict trust policy: a profile is accepted only when it carries a
-  CA or the legacy `tls-remote` directive. Profiles with no trust material are
-  rejected at import with an actionable message and refused at connect time
-  even if an older app version stored them; profiles whose only anchor is a
-  `peer-fingerprint` are rejected with an explicit "pin cannot be enforced by
-  this client" message (ADR-009);
+  CA. Profiles with no trust material are rejected at import with an actionable
+  message and refused at connect time even if an older app version stored them;
+  profiles relying on the removed `tls-remote` option are rejected with an
+  explicit message; profiles whose only anchor is a `peer-fingerprint` are
+  rejected with an explicit "pin cannot be enforced by this client" message
+  (ADR-009);
 - warns when a same-name profile is re-imported with different CA material, so
   a silent trust-anchor replacement is visible;
 - for certificate-less username/password profiles only, adds Core's
@@ -170,19 +191,37 @@ explicit policy choices (ADR-010):
 - Native JNI receives secret strings as JVM strings and copies them into the
   OpenVPN `Config`/`ProvideCreds` structures. They are not written to disk by
   native code.
+- Credentials that Core inlines into a merged profile from an
+  `auth-user-pass <file>` companion are extracted during import, the inline
+  `<auth-user-pass>` block is replaced by a bare `auth-user-pass` directive, and
+  the username/password are stored only in the encrypted credential store.
+  Inline `<http-proxy-user-pass>` blocks are rejected with a clear message.
+  Companion files are capped (32 files, 16 MiB total) and only files actually
+  referenced by the profile are copied into the private import directory.
 - Static/dynamic challenge responses are never persisted.
+- Credential saving is opt-in and only offered when the profile does not set
+  `auth-nocache` (`allowPasswordSave`); the ViewModel enforces the same rule.
+- Dynamic challenge (`CRV1`) payloads, OpenVPN static keys, tls-crypt/tls-auth
+  blocks and any `-----BEGIN` PEM header are redaction markers in both the
+  Kotlin and native log sanitizers.
 - Profile content is decrypted only when needed by the service/importer and is
   not part of UI state; the UI receives `ProfileSummary` metadata only.
 - Clipboard is used only when the user taps "Copy" on sanitized logs.
 - No analytics, crash reporter, backend, or Firebase is present.
 
-## Biometric app lock
+## App lock (biometrics or device credential)
 
-The lock is implemented with `androidx.biometric` and
-`BiometricManager.Authenticators.BIOMETRIC_STRONG`. It is a UI gate:
+The lock is implemented with `androidx.biometric`. On Android 11+ it allows
+`BIOMETRIC_STRONG | DEVICE_CREDENTIAL` (fingerprint/face or the device PIN,
+pattern, or password, with no negative-button requirement); on older releases
+it uses `BIOMETRIC_STRONG` with a Cancel button. It is a UI gate:
 
 - On process start, the app shows the lock screen if the setting is enabled.
-- After 20 seconds in the background, the UI re-locks.
+  `FLAG_SECURE` is applied in `onCreate` before `setContent` so the first frame
+  is already protected against screenshots/Recents thumbnails.
+- After 20 seconds in the background, the UI re-locks. Configuration changes
+  (rotation, resize, theme) do not re-lock; the last-stop timestamp lives in the
+  process-wide `AppLockState` so a recreated Activity sees the real elapsed time.
 - `AppLockState` survives Activity recreation but not process death.
 - Cancelling or failing authentication does not unlock the app.
 - If biometrics become unavailable, the lock screen explains the problem and
@@ -317,16 +356,44 @@ the VPN. The app validates the response shape and displays the address. It is
 one signal, not a complete leak test, and the app labels it that way.
 
 The service is third-party and sees the request/IP. No credentials or profile
-data are sent. Users can disable automatic checks in Settings.
+data are sent. Automatic checks after connecting are **off by default** (opt-in
+in Settings); the manual "Check IP address" button remains available. In
+Include split-tunnel mode the service always adds the app's own package to the
+allowed list, so an IP check made while connected travels through the tunnel
+instead of bypassing it.
 
 ## Log redaction
 
 `LogSanitizer.kt` and `native_bridge.cpp` redact lines containing markers such
-as password, passphrase, private key, certificate begin markers, auth tokens,
-and session tokens. The native bridge also truncates oversized errors and never
-passes the profile content into a log callback. This is defense in depth, not a
-guarantee that arbitrary third-party log text is safe; logs are kept in memory
-and can be cleared.
+as password, passphrase, private key, `-----begin`, `static key`,
+`tls-crypt-v2`, `<tls-auth>`, `<tls-crypt>`, `<key>`, `crv1` (dynamic
+challenge), auth-user-pass/proxy credentials, auth tokens, and session tokens.
+The native bridge also truncates oversized errors and never passes the profile
+content into a log callback. This is defense in depth, not a guarantee that
+arbitrary third-party log text is safe; logs are kept in memory and can be
+cleared.
+
+## Platform target (Android 16 / API 36)
+
+`targetSdk` is 36 (`compileSdk` 37). The Android 16 behavior changes reviewed
+for this app:
+
+- **Edge-to-edge enforced.** Already enabled with `enableEdgeToEdge()`; tab
+  content uses Scaffold insets and the lock screen applies
+  `WindowInsets.safeDrawing`.
+- **Predictive back enabled by default.** The only back handling is Compose
+  `BackHandler` (split-tunnel screen), which is wired through
+  `OnBackPressedDispatcher`/`OnBackInvokedCallback`; there are no
+  `onBackPressed()` overrides.
+- **Large-screen orientation/resizability changes.** The app does not restrict
+  orientation or request non-resizable windows.
+- **Foreground service `specialUse`.** The manifest already declares
+  `FOREGROUND_SERVICE_SPECIAL_USE` with the `vpn` subtype. Android 16's new FGS
+  timeout classes (dataSync/mediaProcessing) do not apply to `specialUse`; the
+  existing background-start handling and Always-on exception remain the
+  controlling rules (see MyVpnService).
+- **`QUERY_ALL_PACKAGES`.** Unchanged by the OS; still a Play policy
+  declaration (see `docs/legal/play-store-vpn-disclosure.md`).
 
 ## Reporting
 

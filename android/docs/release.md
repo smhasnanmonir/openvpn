@@ -5,8 +5,12 @@
 | Build | Command | Output |
 |---|---|---|
 | Debug | `./gradlew :app:assembleDebug` | `app/build/outputs/apk/debug/app-debug.apk` |
-| Release | `./gradlew :app:assembleRelease` | `app/build/outputs/apk/release/app-release.apk` |
+| Release APK | `./gradlew :app:assembleRelease` | `app/build/outputs/apk/release/app-release.apk` |
+| Release App Bundle (Play upload) | `./gradlew :app:bundleRelease` | `app/build/outputs/bundle/release/app-release.aab` |
 | Instrumentation | `./gradlew :app:assembleDebugAndroidTest` | `app/build/outputs/apk/androidTest/debug/` |
+
+`targetSdk` is 36 (`compileSdk` 37, `minSdk` 26). See `docs/security.md`
+("Platform target") for the Android 16 behavior-change review.
 
 Release builds enable R8 code/resource shrinking and keep the JNI callback
 surface (see `app/proguard-rules.pro`). Both `arm64-v8a` and `x86_64` are built
@@ -71,9 +75,35 @@ The same step also asserts the published artifact's identity with
 be debuggable, and `build/sbom/sbom.cdx.json` must exist. Rotate the pinned
 digest only when the release key itself is rotated.
 
+## Play App Signing and the Android App Bundle
+
+Google Play requires an Android App Bundle (`.aab`) for new uploads. The release
+build produces `app/build/outputs/bundle/release/app-release.aab`, which Play
+uses to generate per-device APKs. With **Play App Signing**, the key in
+`keystore.properties`/`RELEASE_*` is the **upload key**: Google holds the app
+signing key and re-signs the generated APKs. The APK built in CI is still signed
+by the upload key and its certificate SHA-256 is pinned (`RELEASE_CERT_SHA256`);
+the upload key's certificate must match what is registered in Play Console
+(unless it is rotated through Play Console). If Play App Signing has not been
+enrolled for this package, the upload key is also the app signing key.
+
+The tag job builds `:app:bundleRelease`, checks that
+`base/lib/arm64-v8a/libnativevpn.so` and `base/lib/x86_64/libnativevpn.so` are
+present in the bundle, runs the same ELF `LOAD`-segment 16 KB alignment check on
+every `.so` inside the bundle (the AAB is a zip; APK-style `zipalign` does not
+apply to the bundle), and publishes `app-release.aab` alongside the APK and
+SBOM on the GitHub Release. The version/signature identity gates use the APK
+built from the same build; verify the version code/name shown in Play Console
+after upload.
+
 ## GitHub Actions
 
-`.github/workflows/android.yml` runs on every push/PR:
+`.github/workflows/android.yml` runs on push/PR changes under `android/` or the
+workflow file (path filter; tag pushes are not path-filtered) and on manual
+dispatch. All actions are pinned to full commit SHAs with a version comment,
+`permissions: contents: read` is the default, and only the `release` job gets
+`contents: write`. On `v*` tags the native-dependency cache is skipped so the
+release builds the pinned native sources from scratch.
 
 1. checkout with the pinned OpenVPN Core submodule;
 2. install JDK 17, Android SDK platform 37 (`platforms;android-37.0`, Build
@@ -100,20 +130,24 @@ digest only when the release key itself is rotated.
 On a `v*` tag it additionally:
 
 1. decodes the release keystore from secrets;
-2. builds a minified signed release APK (`:app:assembleRelease`,
-   `:app:lintRelease`) under AGP 9, where only the debug unit-test
-   component is enabled by default;
+2. builds a minified signed release APK and App Bundle
+   (`:app:assembleRelease :app:bundleRelease :app:lintRelease`) under AGP 9,
+   where only the debug unit-test component is enabled by default;
 3. runs the same 16 KB alignment gate and default-ABI assertion on the
    **release** APK (`app/build/outputs/apk/release/app-release.apk`) — the
    released artifact is not allowed to rely on debug-only checks;
-4. verifies the APK signature and asserts artifact identity: the signer
+4. extracts `base/lib/*/*.so` from the **release App Bundle**
+   (`app/build/outputs/bundle/release/app-release.aab`), asserts both default
+   ABIs contain `libnativevpn.so`, and runs the ELF 16 KB `LOAD`-alignment check
+   on every extracted library;
+5. verifies the APK signature and asserts artifact identity: the signer
    certificate SHA-256 must be the v1.3.0 release key
    (`834d2a58261a6c4113a3170953c1eea4a30d65ebc5ba4386408f09039dd00c9c`),
    `aapt2 dump badging` must report `versionName` equal to the tag without its
    leading `v` and `versionCode` greater than 45 (v1.3.0), the APK must not be
    debuggable, and `build/sbom/sbom.cdx.json` must exist;
-5. creates a GitHub Release and uploads the signed APK **and the SBOM**
-   (`sbom.cdx.json`).
+6. creates a GitHub Release and uploads the signed APK, the signed App Bundle
+   (`app-release.aab`), **and the SBOM** (`sbom.cdx.json`).
 
 `.github/workflows/security.yml` is **not** a required PR check. It runs on
 pushes to `main`, on a weekly schedule, and by manual dispatch, with
@@ -172,8 +206,8 @@ Pinned inputs:
 - OpenVPN Core submodule commit `10c6a56cb17fd015a2d24953c3c42145bbcdea58`;
 - native dependencies by archive SHA-256 in `scripts/fetch-native-deps.sh`;
 - asio OpenVPN patches from the core submodule;
-- Gradle wrapper 9.9.1, AGP 9.5.1, Kotlin 2.4.21, compileSdk 37, Compose BOM
-  2026.09.00;
+- Gradle wrapper 9.9.1, AGP 9.5.1, Kotlin 2.4.21, compileSdk 37 / targetSdk 36,
+  Compose BOM 2026.09.00;
 - `minSdk/targetSdk/compileSdk`, NDK, and CMake versions documented in
   `README.md`.
 
@@ -207,14 +241,20 @@ build-specific minimum is:
 - [ ] `bash scripts/generate-sbom.sh` produces valid CycloneDX JSON and fails if
       the `third_party/openvpn3` submodule is missing or not at the pinned
       commit.
-- [ ] `./gradlew :app:assembleRelease :app:lintRelease` passes.
+- [ ] `./gradlew :app:assembleRelease :app:bundleRelease :app:lintRelease` passes.
 - [ ] Release APK gates pass: `bash scripts/check-16kb-alignment.sh
       app/build/outputs/apk/release/app-release.apk`; both default ABIs packaged
       (`unzip -l`); `apksigner verify --print-certs` reports certificate SHA-256
       `834d2a58261a6c4113a3170953c1eea4a30d65ebc5ba4386408f09039dd00c9c`;
       `aapt2 dump badging` reports the expected `versionName`, `versionCode > 45`,
       and no `application-debuggable`.
-- [ ] SBOM exists (`build/sbom/sbom.cdx.json`) and is uploaded with the release.
+- [ ] Release App Bundle gates pass: `app-release.aab` exists, contains
+      `base/lib/arm64-v8a/libnativevpn.so` and
+      `base/lib/x86_64/libnativevpn.so`, and every extracted `.so` passes
+      `scripts/check-16kb-alignment.sh --elf <path>`. Upload key enrolled in Play
+      App Signing (see "Play App Signing and the Android App Bundle").
+- [ ] SBOM exists (`build/sbom/sbom.cdx.json`) and is uploaded with the release
+      together with the APK and AAB.
 - [ ] JNI callback names still present in R8 output (`dexdump`).
 - [ ] Device test matrix in `docs/testing.md` completed, with results recorded.
 - [ ] License/notices reviewed for the pinned core revision (AGPL-3.0-only at 3.9).

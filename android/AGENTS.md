@@ -9,22 +9,24 @@
 > what the product is, what has already been built, what is in flight, what is
 > left, and how to verify work. Keep it up to date when you change the project.
 >
-> **Status snapshot: 2026-11-11 (post-v1.5.0 CI fix, branch
-> `fix/ci-release-gate-and-backlog`).**
-> Tag **`v1.5.0`** points at `main` (`091c2e9`; AGP 9.5.1 / Gradle 9.9.1 /
-> Kotlin 2.4.21 / compileSdk 37 / Compose BOM 2026.09.00), but **the v1.5.0 tag
-> job failed** in "Build signed release and gate the release APK": build-tools
-> 37 `apksigner` prints `V3.0 Signer: certificate SHA-256 digest:` while the
-> gate only matched `Signer #1 certificate SHA-256 digest:`, so the GitHub
-> Release was not published. The fix plus the #15/#16/#20/#21 documentation
-> deliverables are on `fix/ci-release-gate-and-backlog`; after merge, re-run
-> the tag job (recreate `v1.5.0`, or cut `v1.5.1`). v1.4.0 remains the previous
-> published release.
-> The v1.4.0 live-tunnel verification below was not re-run for v1.5.0 (no
-> app-code change then); this branch adds only the Settings privacy link.
+> **Status snapshot: 2026-12-28 (code-review fix branch, base `699b6a3`).**
+> `fix/ci-release-gate-and-backlog` (v1.5.1) fixed the build-tools 37
+> `apksigner` digest match and is the last release commit (`CHANGELOG` 1.5.1,
+> 2026-11-12); `main` history should still be verified with `git log` before
+> acting. On top of `699b6a3` (`feat/desktop-production` / PR #37), branch
+> `fix/android-app` fixes the 2026-12-28 Android review findings: `targetSdk`
+> 36 (Android 16 review), App Bundle (`:app:bundleRelease`) in the tag job,
+> SHA-pinned workflows with `paths` filters, always-enforced
+> `remote-cert-tls server`, rejection of `tls-remote`, inline credential
+> stripping to the credential store, Keystore associated-data binding,
+> bounded/referenced-only companion imports, device-credential app lock,
+> buffered one-shot UI events, and the corrected privacy-policy URL.
+> **The fix branch could not be compiled or unit-tested on its authoring host
+> (no Android SDK was installed); the 278 tests / 29 suites count below is
+> static, not an executed result.** Run the §3 gates in CI before releasing.
 > Remaining work is device/store/pen-test (see §8). Do not trust this snapshot
-> blindly: re-run the verification commands and check GitHub before acting
-> (see §12). Keep it current at merge/release time.
+> blindly: re-run the verification commands and check GitHub before acting.
+> Keep it current at merge/release time.
 
 ---
 
@@ -33,12 +35,12 @@
 | Item | Value |
 |---|---|
 | Platform | Android OpenVPN client (Kotlin + Jetpack Compose + `VpnService` + OpenVPN 3 Core 3.9 via JNI) |
-| Toolchain | AGP 9.5.1, Gradle wrapper 9.9.1, Kotlin 2.4.21 (AGP built-in Kotlin), compileSdk 37 / targetSdk 35 / minSdk 26, JDK 17, NDK 27.2.12479018, CMake 3.22.1 |
+| Toolchain | AGP 9.5.1, Gradle wrapper 9.9.1, Kotlin 2.4.21 (AGP built-in Kotlin), compileSdk 37 / targetSdk 36 / minSdk 26, JDK 17, NDK 27.2.12479018, CMake 3.22.1 |
 | `main` | release commit of tag **`v1.5.0`** (resolve with `git rev-parse v1.5.0^{commit}`); previous release **`v1.4.0`** (versionCode 57). v1.5.0 is the toolchain/dependency/CI upgrade; its versionCode comes from the CI run number (> 57) |
-| Active PR | `feat/audit-fixes-ui-refresh` (issue #35) — closes the four code findings from the 2026-11-12 audit (`docs/security/code-audit-2026-11-12.md`): FLAG_SECURE window guard, `auth-user-pass`/proxy log redaction, in-process challenge-response handoff, encrypted split-tunnel/DNS settings; plus an app-wide visual refresh (palette, shapes, pill controls). The remaining work is the device/store/pen-test list in section 8 |
+| Active branch | `fix/android-app` (off `699b6a3`): 2026-12-28 code-review fixes for the Android app/CI (`CHANGELOG.md` Unreleased). Depends on the android-native branch adding nullable `VpnSnapshot.alwaysOn`/`lockdown` (A17); not compiled locally (no Android SDK) |
 | PR #5 | **merged** (`eb532ce`); closed #4, #6, #7 |
-| Unit tests | **243 tests / 25 suites / 0 failures** on `feat/audit-fixes-ui-refresh` (238 baseline + 5 new: 2 `LogSanitizer` credential-marker tests, 3 `EncryptedSettingCodec` tests; `:app:testDebugUnitTest`). Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
-| Lint | **0 errors, 22 warnings**, re-verified on this branch for `:app:lintDebug` and `:app:lintRelease` (the new Settings privacy link adds no warning); `abortOnError=true`. |
+| Unit tests | **278 tests / 29 suites** statically counted on `fix/android-app` (243 baseline + 35 new: import hardening, trust/import policy updates, settings diff, Always-on status parsing/merge, store AAD, log markers; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
+| Lint | **0 errors, 22 warnings** last verified for v1.5.0 (`:app:lintDebug`/`:app:lintRelease`); the `fix/android-app` changes have not been linted locally. `abortOnError=true`. |
 | Native | Local `x86_64` build verified: three generated-core-header patches compiled in, LOAD `p_align 0x4000`, RELRO + BIND_NOW, stack canary/FORTIFY symbols. `arm64-v8a` is built and gated in CI only (host has no arm64 deps tree). |
 | 16 KB pages | Debug **and signed release** APKs pass `scripts/check-16kb-alignment.sh` (every packaged `.so` LOAD `p_align 0x4000`, `zipalign -c -P 16 4` OK) in CI for both ABIs (including the new Compose 1.12 `libandroidx.graphics.path.so`). A `google_apis_ps16k` API 36 image was installed and boots with `getconf PAGE_SIZE` = 16384, but SurfaceFlinger (`RegionSampling` SIGABRT) crash-loops on this host, so the app could not be launched on 16 KB here. 16 KB **app launch** is still unverified; a real 16 KB device or different emulator host is needed. |
 | Live tunnel | Verified against a local OpenVPN 2.4 net30 server on emulator API 36.1 with **both the debug APK and the signed/minified v1.4.0 release APK** (import + connect + `ping` 3/3): full tunnel, AEAD-only (AES-256-GCM), strict compression refusal, compatibility LZO-ASYM, DNS fail-closed. Details in `docs/testing.md` ("Live tunnel verification"). |
@@ -67,7 +69,7 @@ Engineering goals, in priority order:
 2. **Reliable sessions** (rekey, device sleep/unlock, network transitions,
    process death) with honest UI state.
 3. **Android platform correctness** (Always-on/lockdown, foreground service,
-   16 KB pages, targetSdk 35).
+   16 KB pages, targetSdk 36).
 4. **Provider compatibility** only when explicitly justified and documented
    (see ADR-005: LZO-ASYM + TLS 1.3 cipher normalisation).
 5. **Readiness evidence**: tests, lint, native builds, docs, issue tracking.
@@ -119,7 +121,7 @@ scripts/                       # build/fetch native deps, check-16kb-alignment.s
 
 Key facts:
 
-- `minSdk=26`, `compileSdk=37`, `targetSdk=35`, version from `APP_VERSION` env
+- `minSdk=26`, `compileSdk=37`, `targetSdk=36`, version from `APP_VERSION` env
   (default 1.0.0 locally).
 - ABIs default `arm64-v8a,x86_64`; override with `-Pabis=...`.
 - NDK `27.2.12479018`, CMake `3.22.1`, Gradle wrapper `9.9.1`, AGP `9.5.1`,
@@ -149,9 +151,13 @@ Key facts:
 
 PowerShell example:
 
+> **Always `cd android` first.** The Gradle project root moved to `android/`;
+> running `gradlew.bat` from the repository root fails (no wrapper there) and
+> all script paths below are relative to `android/`.
+
 ```powershell
 $env:JAVA_HOME="C:\Program Files\Eclipse Adoptium\jdk-17.0.20.8-hotspot"
-cd "E:\Code Backup\openvpn"
+cd "E:\Code Backup\openvpn\android"
 .\gradlew.bat --no-daemon :app:testDebugUnitTest
 .\gradlew.bat --no-daemon :app:lintDebug :app:assembleDebug -Pabis=x86_64
 .\gradlew.bat --no-daemon :app:externalNativeBuildDebug -Pabis=x86_64
@@ -161,6 +167,8 @@ Full local CI equivalent (both ABIs; requires both `deps/` trees):
 
 ```powershell
 .\gradlew.bat --no-daemon :app:testDebugUnitTest :app:lintDebug :app:assembleDebug :app:assembleDebugAndroidTest
+# Release artifacts (also built by the CI tag job):
+.\gradlew.bat --no-daemon :app:assembleRelease :app:bundleRelease :app:lintRelease
 ```
 
 ### 3.2 Verifying the generated native patches
@@ -295,10 +303,11 @@ Base: `main` @ `6f3f59f`. 18 commits. Merge closes **#4, #6, #7 only**.
 - **Always-on VPN / lockdown start**: `MyVpnService` handles
   `VpnService.SERVICE_INTERFACE` and connects the persisted selected profile
   with stored credentials.
-- **Server-certificate usage**: CA-based profiles without an explicit
-  `remote-cert-*`/`tls-remote`/`peer-fingerprint` policy get
-  `remote-cert-tls server` at import **and** connect time (legacy profiles).
-  This is a deliberate verification tightening — see §10.4.
+- **Server-certificate usage**: CA-based profiles get the canonical
+  `remote-cert-tls server` at import **and** connect time (legacy profiles);
+  since the 2026-12-28 fix pass any profile `remote-cert-tls`/`ku`/`eku` is
+  replaced and `tls-remote` is rejected. This is a deliberate verification
+  tightening — see §10.4 and the Unreleased changelog.
 - **Metered networks**: `VpnService.Builder.setMetered()` on Android 10+.
 - **16 KB pages**: `-Wl,-z,max-page-size=16384` on `libnativevpn.so`.
 - **MTU diagnostics**: one warning per connection on
@@ -344,8 +353,12 @@ Commits: `778cd5a` (code), `6bba94c` (docs), `4d58b1c` (verification findings).
    needs its own ADR; see ADR-007 §4). While paused the TUN is closed and
    Android restores the underlying network, so the UI must not imply protection.
 2. **`remote-cert-tls server` stays enforced** for CA-based profiles, both at
-   import and connect. The resulting compatibility break (server certs without
-   `serverAuth` EKU) is documented and must stay in the changelog.
+   import and connect. Since the 2026-12-28 fix pass any profile-supplied
+   `remote-cert-tls`/`remote-cert-ku`/`remote-cert-eku` is replaced by the
+   canonical `remote-cert-tls server`, `tls-remote` is rejected (not an anchor),
+   and an empty `verify-x509-name` is rejected. The resulting compatibility
+   break (server certs without `serverAuth` EKU) is documented and must stay in
+   the changelog.
 3. **Core stays pinned and unmodified**; all core changes are generated-header
    patches with loud failure if upstream text moves. If upstream fixes the same
    bug, remove the corresponding patch and update ADR-006.
@@ -373,7 +386,8 @@ PR-description notes are retained for history only.
   when merging (suggested corrected wording is in §8.2).
 - **Known non-blocking residuals**:
   - counters can briefly go backwards when TUN counters first appear (cosmetic);
-  - `remote-cert-ku`-only profiles are exempted from the EKU hardening;
+  - `remote-cert-ku`-only profile exemptions were removed in the 2026-12-28 fix
+    pass (all CA profiles get the canonical `remote-cert-tls server`);
   - the pre-existing unlocked native-handle reads for
     `connect()/statsJson()/disconnect()` are now covered by the shared
     `NativeSession` handle lock (short calls + close); `connect()` still creates
