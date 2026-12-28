@@ -58,12 +58,34 @@ object VpnController {
     private val publisherStarted = AtomicBoolean(false)
 
     fun prepare(profileId: String, name: String, emoji: String) {
-        _snapshot.value = VpnSnapshot(
-            state = VpnState.PREPARING,
-            profileId = profileId,
-            profileName = name,
-            profileEmoji = emoji,
-        )
+        _snapshot.update { current ->
+            VpnSnapshot(
+                state = VpnState.PREPARING,
+                profileId = profileId,
+                profileName = name,
+                profileEmoji = emoji,
+                // Keep the system Always-on/lockdown reading published by the
+                // running service across every new connection attempt.
+                alwaysOn = current.alwaysOn,
+                lockdown = current.lockdown,
+            )
+        }
+    }
+
+    /**
+     * Publishes the system Always-on / lockdown state read by the running
+     * VpnService via [android.net.VpnService.isAlwaysOn] and
+     * [android.net.VpnService.isLockdownEnabled] (API 29+). Null means unknown
+     * or not running.
+     */
+    fun updateSystemVpnStatus(alwaysOn: Boolean?, lockdown: Boolean?) {
+        _snapshot.update { current ->
+            if (current.alwaysOn == alwaysOn && current.lockdown == lockdown) {
+                current
+            } else {
+                current.copy(alwaysOn = alwaysOn, lockdown = lockdown)
+            }
+        }
     }
 
     /**
@@ -113,8 +135,13 @@ object VpnController {
                     appendLog(LogLevel.INFO, "Engine detail: $info")
                 }
             }
-            name != "SESSION_FINISHED" ->
-                appendLog(LogLevel.INFO, "$name${if (info.isBlank()) "" else ": $info"}")
+            // The dynamic-challenge payload contains the CRV1 cookie (state ID
+            // and encoded username). The challenge prompt is shown in the UI via
+            // the snapshot; never log the event payload.
+            name != "SESSION_FINISHED" -> {
+                val detail = if (name == "DYNAMIC_CHALLENGE") "" else info
+                appendLog(LogLevel.INFO, "$name${if (detail.isBlank()) "" else ": $detail"}")
+            }
         }
 
         _snapshot.update { current ->

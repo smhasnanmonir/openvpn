@@ -247,6 +247,30 @@ class VpnControllerLogBufferTest {
         assertTrue(VpnController.logs.value.isEmpty())
     }
 
+    @Test
+    fun dynamicChallengePayloadIsNotWrittenToDiagnostics() = runBlocking {
+        VpnController.prepare("profile", "Provider profile", "shield")
+        VpnController.engineEvent("CONNECTING", "", false, false)
+        VpnController.engineEvent(
+            "DYNAMIC_CHALLENGE",
+            "CRV1:R:secret-state-id:secret-user:Enter token",
+            error = false,
+            fatal = false,
+        )
+
+        val snapshot = awaitLogs { logs -> logs.any { it.message == "DYNAMIC_CHALLENGE" } }
+        assertTrue(snapshot.any { it.message == "DYNAMIC_CHALLENGE" })
+        assertTrue(
+            "the CRV1 payload/state ID must never reach the log buffer",
+            snapshot.none {
+                it.message.contains("CRV1", ignoreCase = true) ||
+                    it.message.contains("secret-state-id") ||
+                    it.message.contains("secret-user")
+            },
+        )
+        assertEquals("Enter token", VpnController.snapshot.value.challenge)
+    }
+
     private suspend fun awaitLogs(
         timeoutMs: Long = AWAIT_TIMEOUT_MS,
         predicate: (List<LogEntry>) -> Boolean,
