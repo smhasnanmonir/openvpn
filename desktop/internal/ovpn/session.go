@@ -567,12 +567,15 @@ func (s *Session) Stop() {
 		}
 		s.sendServiceStop()
 		// Keep reading until the service confirms the child exited (D18).
+		// Snapshot the timeout before spawning the goroutine so it never reads
+		// the package-level timing variable concurrently with tests changing it.
+		wait := serviceStopWait
 		s.stopWatch.Do(func() {
 			go func() {
 				select {
 				case <-s.done:
 					return
-				case <-time.After(serviceStopWait):
+				case <-time.After(wait):
 				}
 				s.mu.Lock()
 				if s.exited {
@@ -595,17 +598,22 @@ func (s *Session) Stop() {
 	if exited || cmd == nil || cmd.Process == nil {
 		return
 	}
+	// Snapshot the timings and kill hook before spawning the goroutine so it
+	// never reads the package-level variables concurrently with tests
+	// changing them.
+	grace, killWait := stopGracePeriod, killWaitPeriod
+	killFn := killProcessFn
 	s.stopWatch.Do(func() {
-		go s.stopLocal(cmd)
+		go s.stopLocal(cmd, grace, killWait, killFn)
 	})
 }
 
-func (s *Session) stopLocal(cmd *exec.Cmd) {
-	if s.waitExited(stopGracePeriod) {
+func (s *Session) stopLocal(cmd *exec.Cmd, grace, killWait time.Duration, killFn func(*exec.Cmd)) {
+	if s.waitExited(grace) {
 		return
 	}
-	killProcessFn(cmd)
-	if s.waitExited(killWaitPeriod) {
+	killFn(cmd)
+	if s.waitExited(killWait) {
 		return
 	}
 	// The child is still alive (for example a root OpenVPN whose parent was
