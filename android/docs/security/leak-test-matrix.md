@@ -217,6 +217,7 @@ Status legend: ✅ verified, 🟡 partially verified/needs repeat, ⬜ not run,
 | L-49 | Reconnect after Wi-Fi ↔ cellular handover | Connected; switch Wi-Fi off (cellular) and back on during a large transfer; capture both interfaces | `reconnect(0)` after the network change reuses the persistent TUN fd; no plaintext leak while UI shows Reconnecting; traffic resumes through the tunnel; no stale fd or duplicate interface; transport socket protected. | ⬜ |
 | L-50 | Option-change rebuild | Cause TunBuilder options to change across a reconnect (e.g. server `RESTART` pushes changed routes/DNS, or change a fixed MTU/connect option and reconnect); capture | Core establishes a new interface and switches with no gap; during the rebuild traffic stays blocked or goes through the VPN (no direct leak); UI returns to Connected and the new options are visible. | ⬜ |
 | L-51 | Hostname `remote` resuming after `PAUSE` (⚠ known risk) | Profile with a DNS hostname (not an IP literal) as `remote`; establish connection; force `PAUSE` (black hole past `connTimeout`); restore network; capture DNS + traffic | **Known risk:** `resume()` clears Core's cached server address, so DNS may be resolved while the persistent TUN is blocking the network; the resume may fail/time out instead of reconnecting. Record whether DNS queries are sent inside the blocked TUN, whether `RESUME`/`CONNECTED` eventually occurs, and whether the UI stays honest. Device testing required before claiming this path works. | ⬜ |
+| L-52 | First-connect retry (`RECONNECTING` before first `CONNECTED`) | Start a connection through a black-holed/unreachable network so Core emits `RECONNECTING` before any tunnel has been established; then restore the network; capture | No TUN exists yet; Home must show "Still trying to reach the server. Traffic is not protected until the VPN connects." and must **not** claim "Internet traffic is blocked until the VPN is back." Once `CONNECTED` happens, `connectedAtMillis` is set and a later in-session reconnect shows the blocked-traffic text instead. | 🤖 text unit-tested; device ⬜ |
 
 ## 6. Automated subset in this repository
 
@@ -238,7 +239,7 @@ section 3.
 
 ## 7. Open gaps / not verified
 
-- None of the physical-device leak rows (L-01–L-51 device cases) were executed
+- None of the physical-device leak rows (L-01–L-52 device cases) were executed
   for this branch at the time of writing. L-51 (hostname `remote` resuming
   after `PAUSE`) is a known risk flagged for device testing.
 - No automated packet-capture harness in CI (no device farm with controllable

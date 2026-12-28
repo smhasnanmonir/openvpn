@@ -22,7 +22,7 @@
 > bounded/referenced-only companion imports, device-credential app lock,
 > buffered one-shot UI events, and the corrected privacy-policy URL.
 > **The fix branch could not be compiled or unit-tested on its authoring host
-> (no Android SDK was installed); the 302 tests / 33 suites count below is
+> (no Android SDK was installed); the 314 tests / 34 suites count below is
 > static, not an executed result.** Run the §3 gates in CI before releasing.
 > The android-native branch (A1) has also landed: TUN persistence, TLS 1.2
 > floor (`tls_1_2`), UTF-8 JNI text, A13 quiet background-restart stop,
@@ -49,7 +49,7 @@
 | `main` | release commit of tag **`v1.5.0`** (resolve with `git rev-parse v1.5.0^{commit}`); previous release **`v1.4.0`** (versionCode 57). v1.5.0 is the toolchain/dependency/CI upgrade; its versionCode comes from the CI run number (> 57) |
 | Active branch | `fix/android-app` (off `699b6a3`): 2026-12-28 code-review fixes for the Android app/CI (`CHANGELOG.md` Unreleased). Depends on the android-native branch adding nullable `VpnSnapshot.alwaysOn`/`lockdown` (A17); not compiled locally (no Android SDK) |
 | PR #5 | **merged** (`eb532ce`); closed #4, #6, #7 |
-| Unit tests | **302 tests / 33 suites** statically counted on `fix/android-app` (243 baseline + 59 new: import hardening, trust/import policy updates, settings diff, Always-on status parsing/merge, store AAD/legacy migration, log markers, intent policy, connect-request expiry, reconnect text; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
+| Unit tests | **314 tests / 34 suites** statically counted on `fix/android-app` after merging `fix/integration` (243 baseline + 71 new: Android fixes plus AN's NetworkPolicy/VpnController tests; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
 | Lint | **0 errors, 22 warnings** last verified for v1.5.0 (`:app:lintDebug`/`:app:lintRelease`); the `fix/android-app` changes have not been linted locally. `abortOnError=true`. |
 | Native | Local `x86_64` build verified: three generated-core-header patches compiled in, LOAD `p_align 0x4000`, RELRO + BIND_NOW, stack canary/FORTIFY symbols. `arm64-v8a` is built and gated in CI only (host has no arm64 deps tree). |
 | 16 KB pages | Debug **and signed release** APKs pass `scripts/check-16kb-alignment.sh` (every packaged `.so` LOAD `p_align 0x4000`, `zipalign -c -P 16 4` OK) in CI for both ABIs (including the new Compose 1.12 `libandroidx.graphics.path.so`). A `google_apis_ps16k` API 36 image was installed and boots with `getconf PAGE_SIZE` = 16384, but SurfaceFlinger (`RegionSampling` SIGABRT) crash-loops on this host, so the app could not be launched on 16 KB here. 16 KB **app launch** is still unverified; a real 16 KB device or different emulator host is needed. |
@@ -422,7 +422,7 @@ runtime/device verification.
 | #8 DNS fail-closed | `DnsLeakPolicy`; "Require tunnel DNS" default ON + validated IPv4/IPv6 fallback DNS; refusal before TUN creation; logs fallback usage; Settings UI. | ADR-008, `docs/security.md` |
 | #9 Always-on/lockdown | Settings readiness card via `AlwaysOnVpnPolicy`/`AlwaysOnVpnStatus` (hidden `Settings.Secure` keys, UNKNOWN when unreadable), explanations, link; never claims a kill switch. | `docs/security.md` |
 | #10 MTU | `MtuPolicy`; Auto/1500/1400/1280 setting; fixed value appends `pull-filter ignore tun-mtu` + `tun-mtu N`; MTU in connection details; no auto-reconnect loop. | `docs/openvpn-core-integration.md` |
-| #11 strict trust | `ProfileTrustPolicy`; import + connect-time requirement for CA or legacy `tls-remote`; `peer-fingerprint` is reported but NOT accepted as an anchor (the pinned mbedTLS backend ignores pins), fingerprint-only profiles are rejected; CA-change warning; revocation documented server-side; no CRL/OCSP. | ADR-009, `docs/profile-import.md` |
+| #11 strict trust | `ProfileTrustPolicy`; import + connect-time requirement for a CA (`tls-remote` alone is rejected; CA + leftover `tls-remote` imports with a warning; `remote-cert-tls server` always enforced); `peer-fingerprint` is reported but NOT accepted as an anchor (the pinned mbedTLS backend ignores pins), fingerprint-only profiles are rejected; CA-change warning; revocation documented server-side; no CRL/OCSP. | ADR-009, `docs/profile-import.md` |
 | #12 16 KB + hardening | `scripts/check-16kb-alignment.sh` (packaged `.so` LOAD `p_align >= 0x4000`, `zipalign -c -P 16 4`) wired into CI; hardening flags kept/documented. | `docs/testing.md`, `docs/release.md` |
 | #13 supply chain | `scripts/generate-sbom.sh` (CycloneDX, native + Gradle runtime), SBOM artifact + release asset, `.github/workflows/security.yml` (osv-scanner + gitleaks, scheduled/main, read-only), `.github/dependabot.yml`, `SECURITY.md` SLA/emergency process, `docs/compliance/release-checklist.md`. | `docs/release.md` |
 | #14 lifecycle | `desiredConnectedProfileId` persisted separately from native session; `START_STICKY` restore with fresh native session; bounded backoff + bounded jitter; no boot receiver; force-stop/reboot/other-VPN documented. | ADR-013 |

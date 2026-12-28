@@ -200,11 +200,10 @@ class ProfileTrustPolicyTest {
         val decision = ProfileTrustPolicy.validateForImport("client\nremote example.com 1194\nauth-user-pass\n")
         assertTrue(decision is ImportDecision.Rejected)
         val message = (decision as ImportDecision.Rejected).message
-        assertTrue(message.contains("CA", ignoreCase = true))
-        assertTrue(message.contains("pin", ignoreCase = true))
+        assertTrue(message.contains("no CA certificate", ignoreCase = true))
         assertTrue(message.contains("<ca>"))
         assertTrue(message.contains("import", ignoreCase = true))
-        assertFalse(message.contains("tls-remote"))
+        assertEquals(ProfileTrustPolicy.NO_SERVER_TRUST_MESSAGE, message)
     }
 
     @Test

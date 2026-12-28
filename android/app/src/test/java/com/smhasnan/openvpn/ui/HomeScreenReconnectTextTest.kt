@@ -28,6 +28,7 @@ class HomeScreenReconnectTextTest {
                 paused = false,
                 profile = profile,
                 splitTunnelingActive = false,
+                everConnected = true,
             ),
         )
     }
@@ -39,12 +40,29 @@ class HomeScreenReconnectTextTest {
             paused = false,
             profile = profile,
             splitTunnelingActive = true,
+            everConnected = true,
         )
         assertEquals(
             "Internet traffic is blocked until the VPN is back. " +
                 "Apps excluded from the VPN still use your normal connection.",
             text,
         )
+    }
+
+    @Test
+    fun reconnectingBeforeFirstConnectDoesNotClaimBlockedTraffic() {
+        val text = connectionSupporting(
+            state = VpnState.RECONNECTING,
+            paused = false,
+            profile = profile,
+            splitTunnelingActive = false,
+            everConnected = false,
+        )
+        assertEquals(
+            "Still trying to reach the server. Traffic is not protected until the VPN connects.",
+            text,
+        )
+        assertFalse(text.contains("blocked"))
     }
 
     @Test
@@ -55,6 +73,7 @@ class HomeScreenReconnectTextTest {
             paused = false,
             profile = profile,
             splitTunnelingActive = false,
+            everConnected = false,
         )
         assertFalse(text.contains("protected", ignoreCase = true))
         assertFalse(text.contains("blocked", ignoreCase = true))
@@ -67,6 +86,7 @@ class HomeScreenReconnectTextTest {
             paused = true,
             profile = profile,
             splitTunnelingActive = true,
+            everConnected = true,
         )
         assertTrue(text.contains("NOT protected"))
         assertFalse(text.contains("blocked"))

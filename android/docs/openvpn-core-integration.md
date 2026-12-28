@@ -144,7 +144,7 @@ at 3.9:
 - `tun_builder_set_allow_family`, `tun_builder_set_allow_local_dns`,
   `tun_builder_set_adapter_domain_suffix`
 - `tun_builder_establish` → Kotlin JNI callback returns detached TUN fd
-- `tun_builder_persist` → false (fresh TUN per session)
+- `tun_builder_persist` → true (fd persisted across in-session reconnects; fresh TUN per session/process; ADR-007 addendum)
 - `tun_builder_establish_lite`, `tun_builder_teardown`
 
 `tun_builder_reroute_gw` adds `0.0.0.0/0` and/or `::/0` to the collected routes
@@ -159,8 +159,13 @@ performs both directions of packet I/O**; Android does not proxy packets in
 Kotlin. Kotlin only creates the TUN and hands over fd ownership via
 `ParcelFileDescriptor.detachFd()`.
 
-The core closes the fd during teardown. `tun_builder_persist()` returns false so
-persisted descriptor reuse is disabled by this app.
+The core closes the fd during teardown, except across in-session reconnects:
+`tun_builder_persist()` returns true (ADR-007 addendum), so Core keeps and
+reuses the fd for `PAUSE`/`RESUME`, network-change `reconnect(0)`, and
+transport/ping/`RESTART` retries; it closes the fd on final disconnect,
+captive-portal pause, fatal error, dynamic-challenge restart, `onRevoke` and
+retry give-up. If TunBuilder options change, Core establishes a new interface
+with no gap. A fresh TUN is still created for every new session/process.
 
 ### Socket protection
 

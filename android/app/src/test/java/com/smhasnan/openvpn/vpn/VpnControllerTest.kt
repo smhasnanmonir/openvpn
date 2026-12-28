@@ -211,4 +211,28 @@ class VpnControllerTest {
         assertNull(snapshot().alwaysOn)
         assertNull(snapshot().lockdown)
     }
+
+    @Test
+    fun connectedAtMillisIsNullBeforeFirstConnectAndKeptThroughReconnecting() {
+        VpnController.prepare("profile", "Provider profile", "icon")
+        VpnController.engineEvent("CONNECTING", "", false, false)
+        // Core can emit RECONNECTING during a first-connect retry, before any
+        // TUN/CONNECTED ever existed.
+        VpnController.engineEvent("RECONNECTING", "", false, false)
+        assertEquals(VpnState.RECONNECTING, snapshot().state)
+        assertNull(snapshot().connectedAtMillis)
+
+        VpnController.engineEvent("CONNECTED", "", false, false)
+        val connectedAt = snapshot().connectedAtMillis
+        assertNotNull(connectedAt)
+
+        // An in-session reconnect keeps the session's connectedAtMillis.
+        VpnController.engineEvent("RECONNECTING", "", false, false)
+        assertEquals(VpnState.RECONNECTING, snapshot().state)
+        assertEquals(connectedAt, snapshot().connectedAtMillis)
+
+        // A new connection attempt clears it again.
+        VpnController.prepare("profile", "Provider profile", "icon")
+        assertNull(snapshot().connectedAtMillis)
+    }
 }

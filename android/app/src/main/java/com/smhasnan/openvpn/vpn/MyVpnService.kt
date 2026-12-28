@@ -555,12 +555,7 @@ class MyVpnService : VpnService() {
                 // Without a CA the server cannot be authenticated, so connecting
                 // would be unsafe. tls-remote is not accepted as an anchor.
                 if (!ProfileTrustPolicy.trustMaterial(connectConfig).hasServerTrust) {
-                    fail(
-                        "This profile has no CA certificate, so the app cannot verify that it is " +
-                            "really connecting to the intended VPN server (tls-remote is no longer " +
-                            "accepted). Re-import a profile that includes a <ca> certificate, " +
-                            "then reconnect.",
-                    )
+                    fail(ProfileTrustPolicy.NO_SERVER_TRUST_MESSAGE)
                     return@launch
                 }
                 // Connect-time re-check of the profile directives trusted by the
@@ -665,14 +660,14 @@ class MyVpnService : VpnService() {
         val metadata = stored.summary.metadata
         if (!metadata.autologin) {
             if (credentials.username.isNullOrBlank() || credentials.password.isNullOrBlank()) {
-                return "This profile needs a username and password. Open the app to sign in."
+                return "This profile needs sign-in details. Open the app to sign in."
             }
         }
         if (!metadata.staticChallenge.isNullOrBlank() && credentials.response.isNullOrBlank()) {
             return "This profile requires a static challenge response. Open the app to enter it."
         }
         if (metadata.privateKeyPasswordRequired && credentials.privateKeyPassword.isNullOrBlank()) {
-            return "This profile requires a private key password. Open the app to enter it."
+            return "This profile requires a private key unlock code. Open the app to enter it."
         }
         if (metadata.externalPki) {
             return "External PKI profiles are not supported."
@@ -1360,33 +1355,33 @@ class MyVpnService : VpnService() {
 
     private inner class EngineCallbacks : NativeCallbacks {
         override fun onEngineEvent(
-            nameBytes: ByteArray,
-            infoBytes: ByteArray,
+            name: ByteArray,
+            info: ByteArray,
             error: Boolean,
             fatal: Boolean,
         ) {
             if (destroyed) return
-            val name = String(nameBytes, Charsets.UTF_8)
-            val info = String(infoBytes, Charsets.UTF_8)
+            val eventName = String(name, Charsets.UTF_8)
+            val eventInfo = String(info, Charsets.UTF_8)
             // A PAUSE that races a user disconnect must not resurrect the
             // Reconnecting state or re-arm the retry loop during teardown.
-            if (name == "PAUSE" && (finishing.get() || VpnController.snapshot.value.state == VpnState.DISCONNECTING)) {
+            if (eventName == "PAUSE" && (finishing.get() || VpnController.snapshot.value.state == VpnState.DISCONNECTING)) {
                 return
             }
             // Core reports a rekey key-export failure as an unhandled exception;
             // the preceding engine log identifies it, so the mapper can explain it.
-            val rekeyHint = name == "SESSION_FINISHED" && error && sawKeyingMaterialError
+            val rekeyHint = eventName == "SESSION_FINISHED" && error && sawKeyingMaterialError
             // When the service refused to build the TUN (fail-closed DNS or
             // split-tunnel policy), Core's terminal event text is generic. Carry
             // the app's own reason once and clear it afterwards.
             val tunHint = tunError
             if (tunHint != null &&
-                (name == "SESSION_FINISHED" || name.startsWith("TUN") || name == "CLIENT_HALT")
+                (eventName == "SESSION_FINISHED" || eventName.startsWith("TUN") || eventName == "CLIENT_HALT")
             ) {
                 tunError = null
             }
-            VpnController.engineEvent(name, info, error, fatal, rekeyHint, tunHint = tunHint)
-            when (name) {
+            VpnController.engineEvent(eventName, eventInfo, error, fatal, rekeyHint, tunHint = tunHint)
+            when (eventName) {
                 "CONNECTED" -> {
                     resumeJob?.cancel()
                     pendingNetworkReconnectJob?.cancel()
@@ -1424,7 +1419,7 @@ class MyVpnService : VpnService() {
                     // the restart is caused by our own pull-filter policy refusing a
                     // pushed option, Core would loop forever; fail the session
                     // visibly so the user can change the policy or profile.
-                    if (info.contains("rejected pushed option", ignoreCase = true)) {
+                    if (eventInfo.contains("rejected pushed option", ignoreCase = true)) {
                         fail(
                             "The server pushed an option this app's security policy refuses " +
                                 "(for example a non-AEAD cipher, or compression in strict mode). " +
@@ -1441,16 +1436,16 @@ class MyVpnService : VpnService() {
             updateNotification()
         }
 
-        override fun onEngineLog(lineBytes: ByteArray) {
-            val line = String(lineBytes, Charsets.UTF_8)
-            VpnController.appendLog(LogLevel.INFO, line)
-            if (line.contains("TLS Keying material export error", ignoreCase = true) ||
-                line.contains("KEY_EXPANSION_ERROR", ignoreCase = true)) {
+        override fun onEngineLog(line: ByteArray) {
+            val logLine = String(line, Charsets.UTF_8)
+            VpnController.appendLog(LogLevel.INFO, logLine)
+            if (logLine.contains("TLS Keying material export error", ignoreCase = true) ||
+                logLine.contains("KEY_EXPANSION_ERROR", ignoreCase = true)) {
                 sawKeyingMaterialError = true
             }
             if (!mtuWarningLogged &&
-                (line.contains("Message too long", ignoreCase = true) ||
-                    line.contains("EMSGSIZE", ignoreCase = true))
+                (logLine.contains("Message too long", ignoreCase = true) ||
+                    logLine.contains("EMSGSIZE", ignoreCase = true))
             ) {
                 mtuWarningLogged = true
                 VpnController.appendLog(

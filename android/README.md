@@ -47,10 +47,12 @@ protocol or cryptography.
   validated fallback is configured, instead of silently falling back to the
   underlying network. An optional fallback DNS list is validated and carried
   through the tunnel (ADR-008).
-- **Strict server-trust policy.** Profiles must carry a CA, a
-  `peer-fingerprint`, or a legacy `tls-remote`; untrusted profiles are rejected
-  at import and refused at connect, and a same-name re-import with a different
-  CA shows a warning. Revocation is documented as server/PKI-side (ADR-009).
+- **Strict server-trust policy.** Profiles must carry a CA; untrusted profiles
+  are rejected at import and refused at connect. `tls-remote` alone is rejected
+  (CA + leftover `tls-remote` imports with a warning; Core still checks it), and
+  `remote-cert-tls server` is always enforced (profile variants are replaced).
+  A same-name re-import with a different CA shows a warning. Revocation is
+  documented as server/PKI-side (ADR-009).
 - **Configurable TUN MTU.** Auto (server-pushed), 1500, 1400, or 1280. A fixed
   value is enforced at connect time with `pull-filter ignore tun-mtu` +
   `tun-mtu N` so the pushed value can't override it; the chosen value is shown

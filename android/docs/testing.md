@@ -447,6 +447,11 @@ The leak-test matrix rows live in
       inside the blocked persistent TUN and the resume may fail/time out.
       Device-test with a hostname (not IP literal) `remote` and record DNS and
       reconnect behaviour before claiming this works.
+- [ ] **L-52 First-connect retry before any CONNECTED:** with a black-holed
+      network on first connect, Core may emit `RECONNECTING` before a TUN
+      exists. Home must say "Still trying to reach the server. Traffic is not
+      protected until the VPN connects." (not "traffic is blocked"); only after
+      a real `CONNECTED` does an in-session reconnect say traffic is blocked.
 
 Also verify on a real device/emulator: TLS 1.2 floor (`tls_1_2`) still
 negotiates TLS 1.3 when offered but refuses TLS < 1.2; on Android 12+ a
@@ -466,13 +471,16 @@ impersonation, platform lifecycle, MTU, supply chain) produced these changes:
   persisted selected profile, and connects with stored credentials. Without this
   the system-level kill switch could never bring the tunnel up.
 - **Server certificate usage.** `ProfileImportPolicy.withServerCertificateUsage`
-  appends `remote-cert-tls server` at import and connect when a profile has a CA
-  but no explicit `remote-cert-*`, `tls-remote`, or `peer-fingerprint` policy.
-  This prevents a client certificate signed by the same CA from being accepted
-  as the server. The change is logged and idempotent.
-- **Metered network inheritance.** `VpnService.Builder.setMetered()` follows the
-  underlying network on Android 10+ so data-saver/background restrictions are
-  not bypassed by an always-unmetered VPN.
+  always enforces canonical `remote-cert-tls server` at import and connect for
+  CA-based profiles, replacing any profile-supplied `remote-cert-tls`/
+  `remote-cert-ku`/`remote-cert-eku` variant (and empty `verify-x509-name` is
+  rejected). This prevents a client certificate signed by the same CA from being
+  accepted as the server. The change is logged and idempotent.
+- **Metered network inheritance.** `VpnService.Builder.setMetered()` is not
+  called: the platform default follows the underlying networks set via
+  `setUnderlyingNetworks()` from the NOT_VPN network callback, so metered/
+  data-saver status tracks the real underlying network on Android 10+ and is not
+  bypassed by an always-unmetered VPN.
 - **16 KB page-size alignment.** The native shared library is linked with
   `-Wl,-z,max-page-size=16384`; the built `arm64-v8a` library reports `LOAD`
   alignment `0x4000`.

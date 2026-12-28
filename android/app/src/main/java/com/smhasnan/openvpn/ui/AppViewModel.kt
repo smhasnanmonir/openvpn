@@ -659,7 +659,9 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _importing.value = true
         viewModelScope.launch {
             try {
-                val results = withContext(Dispatchers.IO) { container.importer.import(uris) }
+                val results = withContext(Dispatchers.IO) {
+                    container.importer.import(uris, autoSelect)
+                }
                 container.profiles.refresh()
                 _importReport.value = ImportReport("Import", results)
                 val successes = results.filterIsInstance<ImportOutcome.Success>()
