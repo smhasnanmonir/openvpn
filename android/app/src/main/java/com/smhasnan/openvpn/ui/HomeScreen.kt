@@ -439,7 +439,9 @@ private fun connectionSupporting(
         "Connect to route this device through ${profile.metadata.displayServer ?: "your server"}."
     state == VpnState.PREPARING -> "Preparing the device tunnel…"
     state == VpnState.CONNECTING -> "Negotiating encryption with the server…"
-    state == VpnState.RECONNECTING -> "Re-establishing the secure session…"
+    state == VpnState.RECONNECTING ->
+        "Reconnecting — traffic may not be protected until the tunnel is back unless " +
+            "Always-on VPN with \"Block connections without VPN\" is enabled."
     state == VpnState.DISCONNECTING -> "Closing the tunnel…"
     state == VpnState.ERROR || state == VpnState.AUTH_FAILED ->
         "Check diagnostics for the engine reason, then try again."

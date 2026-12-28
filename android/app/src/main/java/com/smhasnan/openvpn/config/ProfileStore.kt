@@ -32,7 +32,8 @@ class ProfileStore(
             ?.sortedBy { it.lastModified() }
             ?.forEach { file ->
                 runCatching {
-                    val plain = secretBox.decrypt(file.readBytes())
+                    val id = file.name.removeSuffix(EXTENSION)
+                    val plain = secretBox.decrypt(file.readBytes(), associatedData("profile", id))
                     decode(plain.toString(Charsets.UTF_8))
                 }.onSuccess(profiles::add).onFailure {
                     errors += "One saved profile could not be read (${file.name.take(8)}…)."
@@ -43,7 +44,10 @@ class ProfileStore(
 
     fun save(profile: StoredProfile) {
         directory.mkdirs()
-        val payload = secretBox.encrypt(encode(profile).toString().toByteArray(Charsets.UTF_8))
+        val payload = secretBox.encrypt(
+            encode(profile).toString().toByteArray(Charsets.UTF_8),
+            associatedData("profile", profile.summary.id),
+        )
         val target = File(directory, "${profile.summary.id}$EXTENSION")
         val temp = File(directory, "${profile.summary.id}$EXTENSION.tmp")
         FileOutputStream(temp).use { output ->
@@ -64,7 +68,7 @@ class ProfileStore(
         val file = File(directory, "$id$EXTENSION")
         if (!file.exists()) return null
         return runCatching {
-            val plain = secretBox.decrypt(file.readBytes())
+            val plain = secretBox.decrypt(file.readBytes(), associatedData("profile", id))
             decode(plain.toString(Charsets.UTF_8))
         }.getOrNull()?.takeIf { it.summary.id == id }
     }
@@ -167,7 +171,10 @@ class CredentialStore(
             .put("username", credentials.username ?: JSONObject.NULL)
             .put("password", credentials.password ?: JSONObject.NULL)
             .put("privateKeyPassword", credentials.privateKeyPassword ?: JSONObject.NULL)
-        val payload = secretBox.encrypt(json.toString().toByteArray(Charsets.UTF_8))
+        val payload = secretBox.encrypt(
+            json.toString().toByteArray(Charsets.UTF_8),
+            associatedData("credential", profileId),
+        )
         val target = File(directory, "$profileId$EXTENSION")
         val temp = File(directory, "$profileId$EXTENSION.tmp")
         FileOutputStream(temp).use { output ->
@@ -182,7 +189,8 @@ class CredentialStore(
         val file = File(directory, "$profileId$EXTENSION")
         if (!file.exists()) return null
         return runCatching {
-            val json = JSONObject(secretBox.decrypt(file.readBytes()).toString(Charsets.UTF_8))
+            val plain = secretBox.decrypt(file.readBytes(), associatedData("credential", profileId))
+            val json = JSONObject(plain.toString(Charsets.UTF_8))
             if (json.optInt("version") != FORMAT_VERSION) return null
             ProfileCredentials(
                 username = json.nullableString("username"),
@@ -203,8 +211,32 @@ class CredentialStore(
         directory.listFiles()?.forEach { it.delete() }
     }
 
+    /**
+     * Deletes credential blobs (and leftover temp files) whose profile id is not
+     * in [validIds], so deleting a profile can never leave an orphaned secret.
+     */
+    fun sweepOrphans(validIds: Set<String>) {
+        directory.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            val id = when {
+                name.endsWith(EXTENSION) -> name.removeSuffix(EXTENSION)
+                name.endsWith("$EXTENSION.tmp") -> name.removeSuffix("$EXTENSION.tmp")
+                else -> return@forEach
+            }
+            if (id !in validIds) runCatching { file.delete() }
+        }
+    }
+
     private fun JSONObject.nullableString(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return optString(key).takeIf { it.isNotBlank() }
     }
 }
+
+/**
+ * Associated data binding each ciphertext to its store and identifier, so a
+ * blob cannot be swapped between profiles, credentials, or settings keys.
+ */
+private fun associatedData(kind: String, id: String): ByteArray =
+    "$kind:$id".toByteArray(Charsets.UTF_8)

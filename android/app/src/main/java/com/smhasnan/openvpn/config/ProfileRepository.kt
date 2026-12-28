@@ -52,6 +52,9 @@ class ProfileRepository(
             cachedProfile = null
             _profiles.value = summaries.values.sortedByDescending { it.updatedAt }
             reconcileSelection()
+            // Remove credential blobs whose profile was deleted (or restored
+            // from an older backup without its profile).
+            credentialStore.sweepOrphans(summaries.keys)
         }
     }
 
@@ -142,8 +145,13 @@ class ProfileRepository(
 
     suspend fun saveCredentials(id: String, credentials: ProfileCredentials): Result<Unit> =
         withContext(Dispatchers.IO) {
-            runCatching {
-                if (credentials.isEmpty) credentialStore.delete(id) else credentialStore.save(id, credentials)
+            mutex.withLock {
+                runCatching {
+                    // Serialise with delete()/refresh() and refuse to create an
+                    // orphaned credential blob for a profile that no longer exists.
+                    check(profileExistsLocked(id)) { "Profile not found" }
+                    if (credentials.isEmpty) credentialStore.delete(id) else credentialStore.save(id, credentials)
+                }
             }
         }
 
@@ -152,8 +160,12 @@ class ProfileRepository(
     }
 
     suspend fun deleteCredentials(id: String) = withContext(Dispatchers.IO) {
-        credentialStore.delete(id)
+        mutex.withLock { credentialStore.delete(id) }
     }
+
+    /** Caller holds [mutex]. Cold starts may not have refreshed [summaries] yet. */
+    private fun profileExistsLocked(id: String): Boolean =
+        summaries.containsKey(id) || store.load(id) != null
 
     /**
      * Returns the decrypted body for [id], reusing the single cached profile when

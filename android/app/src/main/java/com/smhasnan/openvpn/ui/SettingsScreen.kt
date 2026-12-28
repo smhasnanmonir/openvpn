@@ -31,6 +31,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -43,6 +44,9 @@ import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.smhasnan.openvpn.BuildConfig
 import com.smhasnan.openvpn.config.AlwaysOnVpnPolicy
 import com.smhasnan.openvpn.config.SystemVpnState
@@ -95,9 +99,17 @@ fun SettingsScreen(
     }
     var showAlwaysOnInfo by remember { mutableStateOf(false) }
 
-    // The hidden Always-on settings can change outside the app; re-read them
-    // whenever Settings becomes visible.
+    // The hidden Always-on settings can change outside the app (including on the
+    // system VPN screen); re-read them whenever Settings becomes visible/resumes.
     LaunchedEffect(Unit) { onRefreshAlwaysOn() }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) onRefreshAlwaysOn()
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
 
     val openSystemVpnSettings: () -> Unit = {
         runCatching { context.startActivity(Intent(Settings.ACTION_VPN_SETTINGS)) }
@@ -309,7 +321,9 @@ fun SettingsScreen(
                 Spacer(Modifier.height(8.dp))
                 ToggleRow(
                     title = "Check public IP after connecting",
-                    subtitle = "One request to api.ipify.org through the active network.",
+                    subtitle = "Off by default. When enabled, makes one request to api.ipify.org " +
+                        "through the active network. In Include split-tunnel mode the app's own " +
+                        "package is always routed through the tunnel so this check cannot bypass it.",
                     checked = settings.autoCheckIp,
                     onCheckedChange = onAutoCheckIpToggle,
                 )

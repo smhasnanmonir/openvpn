@@ -1,6 +1,8 @@
 package com.smhasnan.openvpn
 
 import android.content.Intent
+import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -8,6 +10,7 @@ import android.view.WindowManager
 import android.widget.Toast
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.runtime.LaunchedEffect
@@ -18,17 +21,19 @@ import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.smhasnan.openvpn.ui.AppRoot
+import com.smhasnan.openvpn.ui.AppViewModel
 import com.smhasnan.openvpn.ui.LockScreen
 import com.smhasnan.openvpn.ui.theme.OpenVpnTheme
 import java.util.concurrent.Executor
 
 /**
- * Single-activity Compose host. The fingerprint app-lock is a UI gate only; an
+ * Single-activity Compose host. The biometric app lock is a UI gate only; an
  * active VPN service is intentionally not stopped when the UI is locked.
  */
 class MainActivity : FragmentActivity() {
     private enum class BiometricAction { UNLOCK, ENABLE_LOCK, DISABLE_LOCK }
 
+    private val viewModel: AppViewModel by viewModels()
     private val executor: Executor by lazy { ContextCompat.getMainExecutor(this) }
     private lateinit var biometricPrompt: BiometricPrompt
     private var pendingAction = BiometricAction.UNLOCK
@@ -36,20 +41,30 @@ class MainActivity : FragmentActivity() {
     private var locked by mutableStateOf(false)
     private var authenticating by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
-    private var lastStoppedAt = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = appContainer
-        locked = container.settings.settingsNow().biometricLock && !AppLockState.unlockedThisProcess
+        val initialSettings = container.settings.settingsNow()
+        // FLAG_SECURE must be in place before the first frame is drawn, not set
+        // from a recomposition effect after setContent (which could briefly
+        // expose the Recents thumbnail / allow a screenshot).
+        if (initialSettings.biometricLock) {
+            window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        } else {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        }
+        locked = initialSettings.biometricLock && !AppLockState.unlockedThisProcess
         setupBiometricPrompt()
+
+        // A VIEW/SEND intent (e.g. opening a .ovpn from a file manager) is routed
+        // to the importer through the ViewModel; AppRoot consumes it after unlock.
+        viewModel.enqueueImport(importUrisFrom(intent))
 
         setContent {
             val settings by container.settings.settings.collectAsStateWithLifecycle()
-            // The app lock is a UI gate only; FLAG_SECURE keeps the Recents
-            // thumbnail and screenshots from exposing server details whenever
-            // the gate is armed (audit 2026-11-12, finding 1).
+            // Keep the flag in sync when the app lock is toggled at runtime.
             LaunchedEffect(settings.biometricLock) {
                 if (settings.biometricLock) {
                     window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -74,18 +89,34 @@ class MainActivity : FragmentActivity() {
                         },
                     )
                 } else {
-                    AppRoot(onBiometricChangeRequest = ::requestBiometricChange)
+                    AppRoot(
+                        onBiometricChangeRequest = ::requestBiometricChange,
+                        viewModel = viewModel,
+                    )
                 }
             }
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        viewModel.enqueueImport(importUrisFrom(intent))
+    }
+
     override fun onStart() {
         super.onStart()
+        // Rotation/recreation is not backgrounding: never re-lock for it.
+        if (isChangingConfigurations) return
         val container = appContainer
         if (!container.settings.settingsNow().biometricLock) return
         if (locked) return
-        val elapsed = if (lastStoppedAt == 0L) Long.MAX_VALUE else SystemClock.elapsedRealtime() - lastStoppedAt
+        val lastStoppedAt = AppLockState.lastStoppedAt
+        val elapsed = if (lastStoppedAt == 0L) {
+            Long.MAX_VALUE
+        } else {
+            SystemClock.elapsedRealtime() - lastStoppedAt
+        }
         if (elapsed > RELOCK_AFTER_MS) {
             locked = true
             AppLockState.unlockedThisProcess = false
@@ -94,7 +125,9 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        lastStoppedAt = SystemClock.elapsedRealtime()
+        // Stored process-wide so a recreated Activity (configuration change) sees
+        // the real stop time instead of a fresh 0 and relocking spuriously.
+        AppLockState.lastStoppedAt = SystemClock.elapsedRealtime()
         super.onStop()
     }
 
@@ -112,7 +145,7 @@ class MainActivity : FragmentActivity() {
 
                 override fun onAuthenticationFailed() {
                     super.onAuthenticationFailed()
-                    authError = "Fingerprint not recognized. Try again."
+                    authError = "Biometric not recognized. Try again."
                 }
 
                 override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
@@ -137,7 +170,7 @@ class MainActivity : FragmentActivity() {
                         BiometricPrompt.ERROR_NO_BIOMETRICS,
                         BiometricPrompt.ERROR_HW_NOT_PRESENT,
                         BiometricPrompt.ERROR_HW_UNAVAILABLE -> {
-                            authError = "Biometric authentication is unavailable on this device."
+                            authError = "Device authentication is unavailable on this device."
                         }
                         else -> {
                             authError = errString.toString().take(160)
@@ -148,9 +181,23 @@ class MainActivity : FragmentActivity() {
         )
     }
 
+    /**
+     * API 30+ allows strong biometrics **or** the device credential (PIN,
+     * pattern, password), so the lock still works on devices without a usable
+     * fingerprint or when biometrics are temporarily locked. Older releases only
+     * support strong biometrics.
+     */
+    private fun allowedAuthenticators(): Int =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+        } else {
+            BiometricManager.Authenticators.BIOMETRIC_STRONG
+        }
+
     private fun requestUnlock() {
         if (!canUseBiometrics()) {
-            authError = "Set up a screen lock and enroll a fingerprint to unlock."
+            authError = "Set up a screen lock (PIN, pattern, or password) or a strong biometric, then try again."
             return
         }
         if (authenticating) return
@@ -164,7 +211,7 @@ class MainActivity : FragmentActivity() {
         if (enable && !canUseBiometrics()) {
             Toast.makeText(
                 this,
-                "Set up a strong biometric (fingerprint) in system settings first.",
+                "Set up a screen lock or strong biometric in system settings first.",
                 Toast.LENGTH_LONG,
             ).show()
             return
@@ -180,18 +227,22 @@ class MainActivity : FragmentActivity() {
     private fun authenticate(title: String, subtitle: String) {
         authenticating = true
         authError = null
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
+        val builder = BiometricPrompt.PromptInfo.Builder()
             .setTitle(title)
             .setSubtitle(subtitle)
-            .setNegativeButtonText("Cancel")
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
-            .setConfirmationRequired(true)
-            .build()
+            .setAllowedAuthenticators(allowedAuthenticators())
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // DEVICE_CREDENTIAL on API 30+ supplies its own cancel affordance and
+            // rejects a negative button; the older biometric-only prompt needs one.
+            builder.setNegativeButtonText("Cancel")
+            builder.setConfirmationRequired(true)
+        }
+        val promptInfo = builder.build()
         try {
             biometricPrompt.authenticate(promptInfo)
         } catch (e: Exception) {
             authenticating = false
-            authError = "Biometric prompt could not be shown: ${e.javaClass.simpleName}"
+            authError = "Authentication prompt could not be shown: ${e.javaClass.simpleName}"
         }
     }
 
@@ -216,10 +267,31 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun canUseBiometrics(): Boolean {
-        val result = BiometricManager.from(this)
-            .canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+        val result = BiometricManager.from(this).canAuthenticate(allowedAuthenticators())
         return result == BiometricManager.BIOMETRIC_SUCCESS
     }
+
+    /**
+     * Extracts a profile URI from an incoming VIEW/SEND intent. The importer
+     * validates the file name and contents; anything unexpected simply fails
+     * import with its normal message.
+     */
+    private fun importUrisFrom(intent: Intent?): List<Uri> {
+        if (intent == null) return emptyList()
+        return when (intent.action) {
+            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
+            Intent.ACTION_SEND -> listOfNotNull(sharedStreamUri(intent))
+            else -> emptyList()
+        }
+    }
+
+    private fun sharedStreamUri(intent: Intent): Uri? =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(Intent.EXTRA_STREAM, Uri::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
+        }
 
     private companion object {
         const val RELOCK_AFTER_MS = 20_000L
@@ -230,4 +302,8 @@ class MainActivity : FragmentActivity() {
 private object AppLockState {
     @Volatile
     var unlockedThisProcess: Boolean = false
+
+    /** Elapsed-realtime clock of the last time the UI went to the background. */
+    @Volatile
+    var lastStoppedAt: Long = 0L
 }

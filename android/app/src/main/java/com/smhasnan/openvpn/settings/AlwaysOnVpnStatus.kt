@@ -4,18 +4,22 @@ import android.content.Context
 import android.provider.Settings
 
 /**
- * Best-effort reader for Android's hidden system "always-on VPN" settings.
+ * Best-effort reader for Android's hidden system "always-on VPN" settings, with
+ * a preference for the authoritative values published by the running
+ * [android.net.VpnService] (`VpnService.isAlwaysOn()` / `isLockdownEnabled()`,
+ * API 29+) when available.
  *
- * There is no public Android API that reports whether this app is configured as
- * the always-on VPN or whether lockdown ("Block connections without VPN") is
- * enabled. The platform stores both values in [Settings.Secure] under keys that
- * are not part of the public SDK surface, so this reader is deliberately
- * defensive:
+ * There is no public Android API that reports whether another app is configured
+ * as the always-on VPN, and the platform stores the settings in
+ * [Settings.Secure] under keys that are not part of the public SDK surface, so
+ * this reader is deliberately defensive:
  *
- *  - every read is wrapped in [runCatching] and a failed read returns `null`
- *    instead of throwing;
- *  - `always_on_vpn_app` is `null`/blank when no app is configured, and
- *    `always_on_vpn_lockdown` is an `Int` (`0`/`1`) on stock Android but may be
+ *  - every read is wrapped and a failed read returns `null` instead of throwing
+ *    (including a `SecurityException` from a restricted OEM build);
+ *  - `always_on_vpn_app` is `null` when the value could not be read (UNKNOWN), an
+ *    empty/blank string when no app is configured (OFF), and a package name
+ *    otherwise;
+ *  - `always_on_vpn_lockdown` is an `Int` (`0`/`1`) on stock Android but may be
  *    absent (or stored differently) on OEM builds — `null` means "unknown";
  *  - callers must treat unknown values as unknown and must never turn them into
  *    a promise of protection.
@@ -32,17 +36,83 @@ object AlwaysOnVpnStatus {
         val lockdownEnabled: Boolean?,
     )
 
-    fun read(context: Context): Reading {
+    /**
+     * Reads the current Always-on reading, preferring [serviceAlwaysOn] and
+     * [serviceLockdown] (published by the running service from
+     * `VpnService.isAlwaysOn()`/`isLockdownEnabled()`) whenever they are not
+     * `null`, and falling back to the hidden [Settings.Secure] keys otherwise.
+     */
+    fun read(
+        context: Context,
+        serviceAlwaysOn: Boolean? = null,
+        serviceLockdown: Boolean? = null,
+    ): Reading {
+        val secure = readSecure(context)
+        return merge(
+            appPackage = context.packageName,
+            securePackage = secure.alwaysOnPackage,
+            secureLockdown = secure.lockdownEnabled,
+            serviceAlwaysOn = serviceAlwaysOn,
+            serviceLockdown = serviceLockdown,
+        )
+    }
+
+    /** Raw read of the hidden `Settings.Secure` keys only. */
+    fun readSecure(context: Context): Reading {
         val resolver = context.applicationContext.contentResolver
-        val alwaysOnPackage = runCatching {
+        val alwaysOnRaw = try {
             Settings.Secure.getString(resolver, SETTING_ALWAYS_ON_VPN_APP)
-        }.getOrNull()?.takeIf { it.isNotBlank() }
-        val lockdownEnabled = runCatching {
-            // Default to 0 only for a successful read: an exception, not a
-            // missing row, is what returns null below.
-            Settings.Secure.getInt(resolver, SETTING_ALWAYS_ON_VPN_LOCKDOWN, 0) != 0
-        }.getOrNull()
-        return Reading(alwaysOnPackage = alwaysOnPackage, lockdownEnabled = lockdownEnabled)
+        } catch (security: SecurityException) {
+            null
+        } catch (runtime: RuntimeException) {
+            null
+        }
+        val lockdownRaw = try {
+            Settings.Secure.getInt(resolver, SETTING_ALWAYS_ON_VPN_LOCKDOWN, 0)
+        } catch (security: SecurityException) {
+            null
+        } catch (runtime: RuntimeException) {
+            null
+        }
+        return parseReading(alwaysOnRaw, lockdownRaw)
+    }
+
+    /**
+     * Normalises raw platform values. A blank `alwaysOnRaw` is preserved as an
+     * empty string so [AlwaysOnVpnPolicy] classifies it as OFF, while `null`
+     * means the value could not be read (UNKNOWN).
+     */
+    internal fun parseReading(alwaysOnRaw: String?, lockdownRaw: Int?): Reading = Reading(
+        alwaysOnPackage = alwaysOnRaw?.trim(),
+        lockdownEnabled = lockdownRaw?.let { it != 0 },
+    )
+
+    /**
+     * Combines the service-published values with the hidden-setting fallback.
+     * Non-null service values win: the running `VpnService` reports its own
+     * Always-on/lockdown state authoritatively on API 29+.
+     */
+    internal fun merge(
+        appPackage: String,
+        securePackage: String?,
+        secureLockdown: Boolean?,
+        serviceAlwaysOn: Boolean?,
+        serviceLockdown: Boolean?,
+    ): Reading {
+        val lockdown = serviceLockdown ?: secureLockdown
+        return when (serviceAlwaysOn) {
+            true -> Reading(alwaysOnPackage = appPackage, lockdownEnabled = lockdown)
+            false -> {
+                // The service says this app is not the Always-on VPN. Keep a
+                // different configured package if the hidden setting reports
+                // one; never keep our own package (that would contradict the
+                // authoritative service value).
+                val other = securePackage?.takeIf { it.trim() != appPackage && it.isNotBlank() }
+                    ?: if (securePackage != null) "" else null
+                Reading(alwaysOnPackage = other, lockdownEnabled = lockdown)
+            }
+            null -> Reading(alwaysOnPackage = securePackage, lockdownEnabled = lockdown)
+        }
     }
 
     /**

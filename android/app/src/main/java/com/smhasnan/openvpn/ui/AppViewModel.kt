@@ -37,15 +37,15 @@ import com.smhasnan.openvpn.vpn.PublicIpState
 import com.smhasnan.openvpn.vpn.VpnController
 import com.smhasnan.openvpn.vpn.VpnState
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asSharedFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.receiveAsFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.net.SocketTimeoutException
@@ -90,11 +90,22 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     private val _splitTunnelAppsLoading = MutableStateFlow(false)
     val splitTunnelAppsLoading: StateFlow<Boolean> = _splitTunnelAppsLoading.asStateFlow()
 
-    private val _messages = MutableSharedFlow<UiMessage>(extraBufferCapacity = 8)
-    val messages: SharedFlow<UiMessage> = _messages.asSharedFlow()
+    // Channels (not SharedFlow with extraBufferCapacity) so one-shot messages and
+    // connect requests emitted while no UI collector is attached (rotation,
+    // background) are buffered and delivered instead of dropped.
+    private val _messages = Channel<UiMessage>(Channel.BUFFERED)
+    val messages: Flow<UiMessage> = _messages.receiveAsFlow()
 
-    private val _connectRequests = MutableSharedFlow<ConnectRequest>(extraBufferCapacity = 4)
-    val connectRequests: SharedFlow<ConnectRequest> = _connectRequests.asSharedFlow()
+    private val _connectRequests = Channel<ConnectRequest>(Channel.BUFFERED)
+    val connectRequests: Flow<ConnectRequest> = _connectRequests.receiveAsFlow()
+
+    /** Connect request waiting on the system VPN consent dialog; survives rotation. */
+    @Volatile
+    private var pendingConsentRequest: ConnectRequest? = null
+
+    /** Profile URIs delivered by a VIEW/SEND intent, consumed once the UI is unlocked. */
+    private val _pendingImportUris = MutableStateFlow<List<Uri>>(emptyList())
+    val pendingImportUris: StateFlow<List<Uri>> = _pendingImportUris.asStateFlow()
 
     private val _credentialPrompt = MutableStateFlow<CredentialPrompt?>(null)
     val credentialPrompt: StateFlow<CredentialPrompt?> = _credentialPrompt.asStateFlow()
@@ -204,7 +215,35 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun message(text: String, isError: Boolean = false) {
-        _messages.tryEmit(UiMessage(text, isError))
+        _messages.trySend(UiMessage(text, isError))
+    }
+
+    fun holdPendingConsent(request: ConnectRequest) {
+        pendingConsentRequest = request
+    }
+
+    fun takePendingConsent(profileId: String?): ConnectRequest? {
+        val request = pendingConsentRequest
+        if (request != null && request.profileId == profileId) {
+            pendingConsentRequest = null
+            return request
+        }
+        if (profileId == null) pendingConsentRequest = null
+        return null
+    }
+
+    fun clearPendingConsent() {
+        pendingConsentRequest = null
+    }
+
+    /** Queues URIs from an incoming VIEW/SEND intent for import after unlock. */
+    fun enqueueImport(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        _pendingImportUris.value = (_pendingImportUris.value + uris).distinct()
+    }
+
+    fun consumePendingImport() {
+        _pendingImportUris.value = emptyList()
     }
 
     fun refreshProfiles() {
@@ -245,7 +284,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             val needsKey = profile.metadata.privateKeyPasswordRequired &&
                 stored.privateKeyPassword.isNullOrBlank()
             if (!needsUsername && !needsPassword && !needsResponse && !needsKey) {
-                _connectRequests.emit(ConnectRequest(profile.id, promptBase))
+                _connectRequests.send(ConnectRequest(profile.id, promptBase))
             } else {
                 _credentialPrompt.value = CredentialPrompt(
                     profileId = profile.id,
@@ -278,8 +317,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         _credentialPrompt.value = null
         val collectedCredentialFields = prompt.needsUsername ||
             prompt.needsPassword || prompt.needsPrivateKeyPassword
+        // Honor auth-nocache at the data layer too: the dialog hides the option,
+        // but a crafted input must never persist credentials when the profile's
+        // metadata says saving is not allowed.
+        val canSave = input.remember && prompt.allowPasswordSave
         viewModelScope.launch {
-            if (input.remember) {
+            if (canSave) {
                 container.profiles.saveCredentials(
                     prompt.profileId,
                     ProfileCredentials(
@@ -291,7 +334,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             } else if (collectedCredentialFields) {
                 container.profiles.deleteCredentials(prompt.profileId)
             }
-            _connectRequests.emit(ConnectRequest(prompt.profileId, merged))
+            _connectRequests.send(ConnectRequest(prompt.profileId, merged))
         }
     }
 
@@ -437,7 +480,17 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      */
     fun refreshAlwaysOnStatus() {
         val application = getApplication<Application>()
-        val reading = runCatching { AlwaysOnVpnStatus.read(application) }.getOrNull()
+        // The running VpnService publishes authoritative isAlwaysOn()/
+        // isLockdownEnabled() values in the VPN snapshot (API 29+); when present
+        // they take precedence over the hidden Settings.Secure fallback.
+        val snapshot = VpnController.snapshot.value
+        val reading = runCatching {
+            AlwaysOnVpnStatus.read(
+                context = application,
+                serviceAlwaysOn = snapshot.alwaysOn,
+                serviceLockdown = snapshot.lockdown,
+            )
+        }.getOrNull()
         _alwaysOnState.value = AlwaysOnVpnPolicy.classify(
             appPackage = application.packageName,
             alwaysOnPackage = reading?.alwaysOnPackage,
@@ -471,10 +524,11 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
      * Only launcher apps are listed: they are the apps a user recognises, and
      * service/system packages cannot be meaningfully routed or audited.
      *
-     * This app's own package is deliberately excluded. Its only network use is
-     * the optional public-IP check, which is not user traffic, so offering it as
-     * a routable app would be meaningless; in an allow-list it would also look
-     * like a leak when omitted. Excluding it keeps the summary honest.
+     * This app's own package is deliberately excluded from the picker. Its only
+     * network use is the optional public-IP check, which is not user traffic, so
+     * offering it as a routable app would be meaningless. In Include mode the
+     * service always allows this package itself so the IP check travels through
+     * the tunnel (and cannot bypass an allow-list); automatic checks are opt-in.
      */
     @Suppress("DEPRECATION")
     private fun queryInstalledApps(): List<InstalledApp> {
@@ -572,19 +626,27 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
             ?: "Could not check the public IP address."
     }
 
-    fun importProfiles(uris: List<Uri>) {
-        if (_importing.value) return
+    /**
+     * Starts an import. Returns `false` when another import is already running
+     * (so a queued intent import can keep its URIs instead of dropping them).
+     */
+    fun importProfiles(uris: List<Uri>): Boolean {
+        if (_importing.value) return false
+        _importing.value = true
         viewModelScope.launch {
-            _importing.value = true
-            val results = withContext(Dispatchers.IO) { container.importer.import(uris) }
-            container.profiles.refresh()
-            _importReport.value = ImportReport("Import", results)
-            val successes = results.filterIsInstance<ImportOutcome.Success>()
-            if (successes.size == 1 && results.size == 1) {
-                container.profiles.select(successes.first().profileId)
+            try {
+                val results = withContext(Dispatchers.IO) { container.importer.import(uris) }
+                container.profiles.refresh()
+                _importReport.value = ImportReport("Import", results)
+                val successes = results.filterIsInstance<ImportOutcome.Success>()
+                if (successes.size == 1 && results.size == 1) {
+                    container.profiles.select(successes.first().profileId)
+                }
+            } finally {
+                _importing.value = false
             }
-            _importing.value = false
         }
+        return true
     }
 
     fun dismissImportReport() {

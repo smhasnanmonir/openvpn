@@ -2,6 +2,7 @@ package com.smhasnan.openvpn.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.net.Uri
@@ -39,6 +40,7 @@ import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -47,12 +49,13 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.smhasnan.openvpn.appContainer
@@ -77,9 +80,10 @@ private enum class AppTab(val label: String) {
 fun AppRoot(
     onBiometricChangeRequest: (Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    viewModel: AppViewModel = viewModel(),
 ) {
-    val viewModel: AppViewModel = viewModel()
     val context = LocalContext.current
+    val lifecycleOwner = LocalLifecycleOwner.current
     val profiles by viewModel.profiles.collectAsStateWithLifecycle()
     val selectedId by viewModel.selectedId.collectAsStateWithLifecycle()
     val settings by viewModel.settings.collectAsStateWithLifecycle()
@@ -93,12 +97,16 @@ fun AppRoot(
     val alwaysOnState by viewModel.alwaysOnState.collectAsStateWithLifecycle()
     val splitTunnelApps by viewModel.splitTunnelApps.collectAsStateWithLifecycle()
     val splitTunnelAppsLoading by viewModel.splitTunnelAppsLoading.collectAsStateWithLifecycle()
+    val pendingImportUris by viewModel.pendingImportUris.collectAsStateWithLifecycle()
 
     var tab by rememberSaveable { mutableStateOf(AppTab.HOME) }
     // Small in-app navigation state: the split-tunnel editor replaces the tab
     // content, so there is no navigation library dependency.
     var splitTunnelOpen by rememberSaveable { mutableStateOf(false) }
-    var pendingConsent by remember { mutableStateOf<ConnectRequest?>(null) }
+    // Only the profile id is saveable; the credentials stay in the ViewModel so
+    // they never enter saved-instance state, and a recreated activity can still
+    // resume the pending VPN consent request.
+    var pendingConsentProfileId by rememberSaveable { mutableStateOf<String?>(null) }
     var challengeDialogVisible by remember { mutableStateOf(snapshot.state == VpnState.NEEDS_CHALLENGE) }
     val snackbarHostState = remember { SnackbarHostState() }
 
@@ -127,11 +135,19 @@ fun AppRoot(
     val consentLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.StartActivityForResult(),
     ) { result ->
-        val request = pendingConsent
-        pendingConsent = null
-        if (result.resultCode == Activity.RESULT_OK && request != null) {
-            launchService(context, request, viewModel)
+        val profileId = pendingConsentProfileId
+        pendingConsentProfileId = null
+        val request = viewModel.takePendingConsent(profileId)
+        if (result.resultCode == Activity.RESULT_OK && profileId != null) {
+            if (request != null) {
+                launchService(context, request, viewModel)
+            } else {
+                // The process was recreated while the system dialog was open;
+                // re-run the connect flow (it re-prompts only if needed).
+                viewModel.requestConnect()
+            }
         } else {
+            viewModel.clearPendingConsent()
             viewModel.onConsentDenied()
         }
     }
@@ -146,10 +162,19 @@ fun AppRoot(
         viewModel.connectRequests.collect { request ->
             val consent = VpnService.prepare(context)
             if (consent != null) {
-                pendingConsent = request
+                viewModel.holdPendingConsent(request)
+                pendingConsentProfileId = request.profileId
                 consentLauncher.launch(consent)
             } else {
                 launchService(context, request, viewModel)
+            }
+        }
+    }
+
+    LaunchedEffect(pendingImportUris) {
+        if (pendingImportUris.isNotEmpty() && !viewModel.importing.value) {
+            if (viewModel.importProfiles(pendingImportUris)) {
+                viewModel.consumePendingImport()
             }
         }
     }
@@ -162,13 +187,25 @@ fun AppRoot(
 
     LaunchedEffect(Unit) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) !=
-            PackageManager.PERMISSION_GRANTED &&
+            !notificationsAllowed(context) &&
             !context.appContainer.settings.notificationPermissionRequested()
         ) {
             context.appContainer.settings.markNotificationPermissionRequested()
             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
         }
+    }
+
+    // Re-check the notification permission on every resume so returning from
+    // system settings updates the Settings screen instead of showing stale state.
+    var notificationsGranted by remember { mutableStateOf(notificationsAllowed(context)) }
+    DisposableEffect(lifecycleOwner) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_RESUME) {
+                notificationsGranted = notificationsAllowed(context)
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
     }
 
     BackHandler(enabled = splitTunnelOpen) { splitTunnelOpen = false }
@@ -262,9 +299,7 @@ fun AppRoot(
                     onOpenSplitTunnel = { splitTunnelOpen = true },
                     onRefreshAlwaysOn = viewModel::refreshAlwaysOnStatus,
                     onRunSelfTest = viewModel::runSelfTest,
-                    notificationsGranted = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
-                        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
-                        PackageManager.PERMISSION_GRANTED,
+                    notificationsGranted = notificationsGranted,
                     onOpenNotificationSettings = {
                         val intent = Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
                             .putExtra(Settings.EXTRA_APP_PACKAGE, context.packageName)
@@ -336,9 +371,11 @@ private fun AppBottomBar(selected: AppTab, onSelect: (AppTab) -> Unit) {
                     selected = selected == item,
                     onClick = { onSelect(item) },
                     icon = {
+                        // The label below is the accessible name; a description
+                        // on the icon would make TalkBack read the tab twice.
                         Icon(
                             imageVector = item.icon,
-                            contentDescription = item.label,
+                            contentDescription = null,
                             modifier = Modifier.size(22.dp),
                         )
                     },
@@ -362,8 +399,13 @@ private fun AppBottomBar(selected: AppTab, onSelect: (AppTab) -> Unit) {
     }
 }
 
+private fun notificationsAllowed(context: Context): Boolean =
+    Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+        ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS) ==
+        PackageManager.PERMISSION_GRANTED
+
 private fun launchService(
-    context: android.content.Context,
+    context: Context,
     request: ConnectRequest,
     viewModel: AppViewModel,
 ) {

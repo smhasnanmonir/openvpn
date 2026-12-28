@@ -8,6 +8,9 @@ import com.smhasnan.openvpn.security.SecretBox
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.ScheduledThreadPoolExecutor
+import java.util.concurrent.TimeUnit
 
 enum class ThemeMode { SYSTEM, LIGHT, DARK }
 
@@ -78,7 +81,13 @@ data class AppSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val biometricLock: Boolean = false,
     val blockUnusedFamilies: Boolean = true,
-    val autoCheckIp: Boolean = true,
+    /**
+     * Automatically check the public IP after connecting. Off by default: in
+     * Include split-tunnel mode the check only goes through the tunnel when the
+     * app's own package is allowed, and the check contacts a third party, so it
+     * is opt-in. Users can still tap "Check IP address" manually.
+     */
+    val autoCheckIp: Boolean = false,
     /**
      * Fail closed when the server pushes no usable DNS resolver. While enabled a
      * profile without tunnel DNS (and without a configured fallback) cannot
@@ -108,6 +117,13 @@ data class AppSettings(
  * The split-tunnel package list and the fallback resolvers are privacy-sensitive
  * metadata; they are stored as [EncryptedSettingCodec] blobs instead of
  * plaintext preferences. Values written by older builds migrate on first read.
+ *
+ * Persistence is incremental and off the main thread: [update] publishes the new
+ * in-memory snapshot immediately and hands the changed keys only to a single
+ * background writer thread, so Keystore encryption never runs on the caller's
+ * (UI) thread and unrelated sensitive values are not re-encrypted. Fallback DNS
+ * edits are coalesced for [DNS_DEBOUNCE_MS] while the user types; the final
+ * value is still written even though every keystroke updates in-memory state.
  */
 class SettingsRepository(
     context: Context,
@@ -127,28 +143,80 @@ class SettingsRepository(
     /** Profile the user last asked to connect. Survives process death; drives the sticky-service restore. */
     val desiredConnectedProfileId: StateFlow<String?> = _desiredConnectedProfileId.asStateFlow()
 
+    /** Single background writer: Keystore work and disk writes stay off the main thread. */
+    private val writer = ScheduledThreadPoolExecutor(1) { runnable ->
+        Thread(runnable, "settings-writer").apply { isDaemon = true }
+    }.apply { removeOnCancelPolicy = true }
+
+    private val dnsWriteLock = Any()
+    private var pendingDnsWrite: ScheduledFuture<*>? = null
+
     fun update(transform: (AppSettings) -> AppSettings) {
-        val updated = transform(_settings.value)
-        prefs.edit()
-            .putString(KEY_THEME, updated.themeMode.name)
-            .putBoolean(KEY_BIOMETRIC, updated.biometricLock)
-            .putBoolean(KEY_BLOCK_FAMILIES, updated.blockUnusedFamilies)
-            .putBoolean(KEY_AUTO_IP, updated.autoCheckIp)
-            .putBoolean(KEY_REQUIRE_TUNNEL_DNS, updated.requireTunnelDns)
-            .apply { putSensitive(KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, updated.fallbackDnsServers) }
-            .putString(KEY_MTU_MODE, updated.mtuMode.name)
-            .putString(KEY_SPLIT_TUNNEL_MODE, updated.splitTunnelMode.name)
-            .apply {
-                putSensitive(
-                    KEY_SPLIT_TUNNEL_PACKAGES,
-                    KEY_SPLIT_TUNNEL_PACKAGES_ENC,
-                    updated.splitTunnelPackages.joinToString("\n"),
-                )
-            }
-            .putString(KEY_COMPRESSION_POLICY, updated.compressionPolicy.name)
-            .putString(KEY_CIPHER_POLICY, updated.cipherPolicy.name)
-            .apply()
+        val previous = _settings.value
+        val updated = transform(previous)
+        if (updated == previous) return
         _settings.value = updated
+        val changed = SettingsDiff.changed(previous, updated)
+        if (changed.isEmpty()) return
+        if (SettingField.FALLBACK_DNS in changed) {
+            scheduleDnsWrite(updated.fallbackDnsServers)
+        }
+        val immediate = changed - SettingField.FALLBACK_DNS
+        if (immediate.isNotEmpty()) {
+            writer.execute { persist(immediate, updated) }
+        }
+    }
+
+    private fun persist(fields: Set<SettingField>, updated: AppSettings) {
+        val editor = prefs.edit()
+        if (SettingField.THEME in fields) editor.putString(KEY_THEME, updated.themeMode.name)
+        if (SettingField.BIOMETRIC in fields) editor.putBoolean(KEY_BIOMETRIC, updated.biometricLock)
+        if (SettingField.BLOCK_FAMILIES in fields) {
+            editor.putBoolean(KEY_BLOCK_FAMILIES, updated.blockUnusedFamilies)
+        }
+        if (SettingField.AUTO_CHECK_IP in fields) editor.putBoolean(KEY_AUTO_IP, updated.autoCheckIp)
+        if (SettingField.REQUIRE_TUNNEL_DNS in fields) {
+            editor.putBoolean(KEY_REQUIRE_TUNNEL_DNS, updated.requireTunnelDns)
+        }
+        if (SettingField.MTU_MODE in fields) editor.putString(KEY_MTU_MODE, updated.mtuMode.name)
+        if (SettingField.SPLIT_TUNNEL_MODE in fields) {
+            editor.putString(KEY_SPLIT_TUNNEL_MODE, updated.splitTunnelMode.name)
+        }
+        if (SettingField.SPLIT_TUNNEL_PACKAGES in fields) {
+            putSensitive(
+                editor,
+                KEY_SPLIT_TUNNEL_PACKAGES,
+                KEY_SPLIT_TUNNEL_PACKAGES_ENC,
+                updated.splitTunnelPackages.joinToString("\n"),
+            )
+        }
+        if (SettingField.COMPRESSION_POLICY in fields) {
+            editor.putString(KEY_COMPRESSION_POLICY, updated.compressionPolicy.name)
+        }
+        if (SettingField.CIPHER_POLICY in fields) {
+            editor.putString(KEY_CIPHER_POLICY, updated.cipherPolicy.name)
+        }
+        if (SettingField.FALLBACK_DNS in fields) {
+            putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, updated.fallbackDnsServers)
+        }
+        editor.apply()
+    }
+
+    private fun scheduleDnsWrite(value: String) {
+        synchronized(dnsWriteLock) {
+            pendingDnsWrite?.cancel(false)
+            pendingDnsWrite = writer.schedule(
+                {
+                    runCatching {
+                        val editor = prefs.edit()
+                        putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, value)
+                        editor.apply()
+                    }
+                },
+                DNS_DEBOUNCE_MS,
+                TimeUnit.MILLISECONDS,
+            )
+        }
     }
 
     fun setSelectedProfile(id: String?) {
@@ -186,7 +254,8 @@ class SettingsRepository(
         themeMode = enumOrDefault(prefs.getString(KEY_THEME, null), ThemeMode.SYSTEM),
         biometricLock = prefs.getBoolean(KEY_BIOMETRIC, false),
         blockUnusedFamilies = prefs.getBoolean(KEY_BLOCK_FAMILIES, true),
-        autoCheckIp = prefs.getBoolean(KEY_AUTO_IP, true),
+        // New installs default off (opt-in); an explicit saved choice is kept.
+        autoCheckIp = prefs.getBoolean(KEY_AUTO_IP, false),
         requireTunnelDns = prefs.getBoolean(KEY_REQUIRE_TUNNEL_DNS, true),
         fallbackDnsServers = readSensitive(KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC).orEmpty(),
         mtuMode = enumOrDefault(prefs.getString(KEY_MTU_MODE, null), MtuMode.AUTO),
@@ -215,14 +284,14 @@ class SettingsRepository(
      * read. Corrupt/undecryptable values fall back to the empty default.
      */
     private fun readSensitive(legacyKey: String, encKey: String): String? {
-        EncryptedSettingCodec.decode(secretBox, prefs.getString(encKey, null))?.let { return it }
+        EncryptedSettingCodec.decode(secretBox, prefs.getString(encKey, null), encKey)?.let { return it }
         val legacy = prefs.getString(legacyKey, null) ?: return null
         if (legacy.isNotBlank()) {
             // Best-effort migration: a transient Keystore failure must not
             // crash startup; the value stays plaintext until the next update.
             runCatching {
                 prefs.edit {
-                    putString(encKey, EncryptedSettingCodec.encode(secretBox, legacy))
+                    putString(encKey, EncryptedSettingCodec.encode(secretBox, legacy, encKey))
                     remove(legacyKey)
                 }
             }
@@ -230,16 +299,26 @@ class SettingsRepository(
         return legacy.ifBlank { null }
     }
 
-    /** Writes a sensitive value encrypted and removes any legacy plaintext copy. */
-    private fun SharedPreferences.Editor.putSensitive(legacyKey: String, encKey: String, value: String) {
-        remove(legacyKey)
-        if (value.isBlank()) remove(encKey) else putString(encKey, EncryptedSettingCodec.encode(secretBox, value))
+    /** Writes a sensitive value encrypted (bound to [encKey]) and removes any legacy plaintext copy. */
+    private fun putSensitive(
+        editor: SharedPreferences.Editor,
+        legacyKey: String,
+        encKey: String,
+        value: String,
+    ) {
+        editor.remove(legacyKey)
+        if (value.isBlank()) {
+            editor.remove(encKey)
+        } else {
+            editor.putString(encKey, EncryptedSettingCodec.encode(secretBox, value, encKey))
+        }
     }
 
     private inline fun <reified T : Enum<T>> enumOrDefault(raw: String?, fallback: T): T =
         raw?.let { runCatching { enumValueOf<T>(it) }.getOrNull() } ?: fallback
 
     private companion object {
+        const val DNS_DEBOUNCE_MS = 300L
         const val KEY_THEME = "theme_mode"
         const val KEY_BIOMETRIC = "biometric_lock"
         const val KEY_BLOCK_FAMILIES = "block_unused_families"
