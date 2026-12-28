@@ -7,10 +7,13 @@ import java.util.Base64
  * Pure profile trust policy (#11).
  *
  * OpenVPN authenticates the server when the profile contains a trust anchor:
- * a CA it verifies the server certificate against, or a legacy `tls-remote`
- * subject pin. Profiles with neither (for example a bare `remote` +
- * `auth-user-pass` export) can be made to connect to an attacker-controlled
- * server, and the client would have no way to notice.
+ * a CA it verifies the server certificate against. Profiles without one (for
+ * example a bare `remote` + `auth-user-pass` export) can be made to connect to
+ * an attacker-controlled server, and the client would have no way to notice.
+ *
+ * `tls-remote` is not a trust anchor: OpenVPN removed it in 2.4, and a legacy
+ * profile that still relies on it is rejected with an explicit message instead
+ * of being accepted silently.
  *
  * `peer-fingerprint` is *not* counted as a trust anchor here: the pinned
  * OpenVPN 3 Core build uses the mbedTLS backend, which has no peer-fingerprint
@@ -28,11 +31,11 @@ data class TrustMaterial(
 ) {
     /**
      * True when the profile gives this client something it can actually verify
-     * the server with. `peer-fingerprint` is deliberately excluded (see class
-     * documentation).
+     * the server with. `peer-fingerprint` and the removed legacy `tls-remote`
+     * option are deliberately excluded (see class documentation).
      */
     val hasServerTrust: Boolean
-        get() = hasCa || hasTlsRemote
+        get() = hasCa
 }
 
 sealed interface ImportDecision {
@@ -55,20 +58,29 @@ private const val PEER_FINGERPRINT_NOT_ENFORCED_MESSAGE =
         "so the server identity could not be authenticated. Ask your VPN provider for a profile " +
         "that includes a <ca> certificate, or add one to the .ovpn file, then import it again."
 
+private const val TLS_REMOTE_REMOVED_MESSAGE =
+    "This profile relies on tls-remote, which OpenVPN removed in 2.4 and which this app does " +
+        "not accept as a trust anchor, so the server identity cannot be verified. Ask your VPN " +
+        "provider for a profile that includes a <ca> certificate, or add one to the .ovpn file, " +
+        "then import it again."
+
 object ProfileTrustPolicy {
     /** Real (not commented-out) trust directives present in [config]. */
     fun trustMaterial(config: String): TrustMaterial = scanTrust(config).material
 
     /**
      * Fails closed for profiles that contain no trust anchor this backend can
-     * enforce. A profile without a CA or a legacy `tls-remote` directive must
-     * not be imported, because server authentication would be impossible (or, in
-     * the case of a peer-fingerprint-only profile, silently skipped).
+     * enforce. A profile without a CA must not be imported, because server
+     * authentication would be impossible (or, in the case of a peer-fingerprint
+     * or removed tls-remote profile, silently skipped).
      */
     fun validateForImport(config: String): ImportDecision {
         val material = trustMaterial(config)
         return when {
+            // A CA is a real anchor; a leftover legacy tls-remote line alongside
+            // it is ignored (the importer warns) instead of rejecting the profile.
             material.hasServerTrust -> ImportDecision.Allowed
+            material.hasTlsRemote -> ImportDecision.Rejected(TLS_REMOTE_REMOVED_MESSAGE)
             material.hasPeerFingerprint -> ImportDecision.Rejected(PEER_FINGERPRINT_NOT_ENFORCED_MESSAGE)
             else -> ImportDecision.Rejected(NO_SERVER_TRUST_MESSAGE)
         }
@@ -128,7 +140,8 @@ private fun scanTrust(config: String): ScanResult {
         val line = rawLine.trim()
         when (block) {
             InlineBlock.CA -> {
-                if (line.equals("</ca>", ignoreCase = true)) {
+                // OpenVPN matches inline block tags case-sensitively.
+                if (line == "</ca>") {
                     block = InlineBlock.NONE
                     caCompleted = true
                 } else {
@@ -137,7 +150,7 @@ private fun scanTrust(config: String): ScanResult {
                 continue
             }
             InlineBlock.PEER_FINGERPRINT -> {
-                if (line.equals("</peer-fingerprint>", ignoreCase = true)) {
+                if (line == "</peer-fingerprint>") {
                     block = InlineBlock.NONE
                 }
                 continue
@@ -146,11 +159,11 @@ private fun scanTrust(config: String): ScanResult {
         }
         if (line.isEmpty() || line.startsWith("#") || line.startsWith(";")) continue
         when {
-            line.equals("<ca>", ignoreCase = true) -> {
+            line == "<ca>" -> {
                 hasCa = true
                 block = InlineBlock.CA
             }
-            line.equals("<peer-fingerprint>", ignoreCase = true) -> {
+            line == "<peer-fingerprint>" -> {
                 hasPeerFingerprint = true
                 block = InlineBlock.PEER_FINGERPRINT
             }

@@ -76,10 +76,56 @@ class ProfileTrustPolicyTest {
     }
 
     @Test
-    fun legacyTlsRemoteCountsAsExplicitTrust() {
+    fun legacyTlsRemoteIsDetectedButIsNotATrustAnchor() {
         val material = ProfileTrustPolicy.trustMaterial("client\nremote example.com 1194\ntls-remote example.com\n")
         assertTrue(material.hasTlsRemote)
+        assertFalse(material.hasServerTrust)
+    }
+
+    @Test
+    fun legacyTlsRemoteProfilesAreRejectedWithAClearMessage() {
+        val decision = ProfileTrustPolicy.validateForImport(
+            "client\nremote example.com 1194\ntls-remote example.com\n",
+        )
+        assertTrue(decision is ImportDecision.Rejected)
+        val message = (decision as ImportDecision.Rejected).message
+        assertTrue(message.contains("tls-remote", ignoreCase = true))
+        assertTrue(message.contains("<ca>"))
+    }
+
+    @Test
+    fun caPlusLegacyTlsRemoteLineIsAllowed() {
+        val config = """
+            client
+            remote example.com 1194
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB
+            -----END CERTIFICATE-----
+            </ca>
+            tls-remote example.com
+            auth-user-pass
+        """.trimIndent()
+        val material = ProfileTrustPolicy.trustMaterial(config)
+        assertTrue(material.hasCa)
+        assertTrue(material.hasTlsRemote)
         assertTrue(material.hasServerTrust)
+        assertEquals(ImportDecision.Allowed, ProfileTrustPolicy.validateForImport(config))
+    }
+
+    @Test
+    fun inlineTagMatchingIsCaseSensitive() {
+        // OpenVPN only recognises the lowercase inline tag spellings.
+        assertFalse(ProfileTrustPolicy.trustMaterial("client\n<CA>\nMIIB\n</CA>\n").hasCa)
+        assertTrue(ProfileTrustPolicy.trustMaterial("client\n<ca>\nMIIB\n</ca>\n").hasCa)
+        assertFalse(
+            ProfileTrustPolicy.trustMaterial("client\n<CA>\nMIIB\n</ca>\n").hasCa,
+        )
+        assertFalse(
+            ProfileTrustPolicy.trustMaterial(
+                "client\n<peer-fingerprint-block>\nAA:BB\n</peer-fingerprint-block>\n",
+            ).hasPeerFingerprint,
+        )
     }
 
     @Test
@@ -139,7 +185,10 @@ class ProfileTrustPolicyTest {
     @Test
     fun validatesProfilesWithAnEnforceableTrustAnchor() {
         assertEquals(ImportDecision.Allowed, ProfileTrustPolicy.validateForImport(CA_PROFILE))
-        assertEquals(ImportDecision.Allowed, ProfileTrustPolicy.validateForImport("client\ntls-remote example.com\n"))
+        // tls-remote was removed in OpenVPN 2.4 and is no longer an anchor.
+        assertTrue(
+            ProfileTrustPolicy.validateForImport("client\ntls-remote example.com\n") is ImportDecision.Rejected,
+        )
         // A pin alone is not enforceable by this TLS backend.
         assertTrue(
             ProfileTrustPolicy.validateForImport("client\npeer-fingerprint AA:BB\n") is ImportDecision.Rejected,

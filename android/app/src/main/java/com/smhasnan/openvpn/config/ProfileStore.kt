@@ -32,8 +32,15 @@ class ProfileStore(
             ?.sortedBy { it.lastModified() }
             ?.forEach { file ->
                 runCatching {
-                    val plain = secretBox.decrypt(file.readBytes())
-                    decode(plain.toString(Charsets.UTF_8))
+                    val id = file.name.removeSuffix(EXTENSION)
+                    val payload = file.readBytes()
+                    val plain = secretBox.decrypt(payload, associatedData("profile", id))
+                    val profile = decode(plain.toString(Charsets.UTF_8))
+                    if (secretBox.isLegacy(payload)) {
+                        // Upgrade a pre-AAD blob to the current format right away.
+                        runCatching { save(profile) }
+                    }
+                    profile
                 }.onSuccess(profiles::add).onFailure {
                     errors += "One saved profile could not be read (${file.name.take(8)}…)."
                 }
@@ -41,9 +48,30 @@ class ProfileStore(
         return ProfileLoadResult(profiles.sortedByDescending { it.summary.updatedAt }, errors)
     }
 
+    /**
+     * Ids of every profile file present on disk, including blobs that currently
+     * fail to decrypt. Used to decide which credential files are true orphans:
+     * a transient Keystore/corruption failure must never delete credentials of
+     * a profile that still exists on disk.
+     */
+    fun storedIds(): Set<String> {
+        val ids = LinkedHashSet<String>()
+        directory.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            if (!name.endsWith(EXTENSION) || name.endsWith(".tmp")) return@forEach
+            val id = name.removeSuffix(EXTENSION)
+            if (id.isNotEmpty()) ids.add(id)
+        }
+        return ids
+    }
+
     fun save(profile: StoredProfile) {
         directory.mkdirs()
-        val payload = secretBox.encrypt(encode(profile).toString().toByteArray(Charsets.UTF_8))
+        val payload = secretBox.encrypt(
+            encode(profile).toString().toByteArray(Charsets.UTF_8),
+            associatedData("profile", profile.summary.id),
+        )
         val target = File(directory, "${profile.summary.id}$EXTENSION")
         val temp = File(directory, "${profile.summary.id}$EXTENSION.tmp")
         FileOutputStream(temp).use { output ->
@@ -64,8 +92,11 @@ class ProfileStore(
         val file = File(directory, "$id$EXTENSION")
         if (!file.exists()) return null
         return runCatching {
-            val plain = secretBox.decrypt(file.readBytes())
-            decode(plain.toString(Charsets.UTF_8))
+            val payload = file.readBytes()
+            val plain = secretBox.decrypt(payload, associatedData("profile", id))
+            val profile = decode(plain.toString(Charsets.UTF_8))
+            if (secretBox.isLegacy(payload)) runCatching { save(profile) }
+            profile
         }.getOrNull()?.takeIf { it.summary.id == id }
     }
 
@@ -164,10 +195,14 @@ class CredentialStore(
         directory.mkdirs()
         val json = JSONObject()
             .put("version", FORMAT_VERSION)
+            .put("profileId", profileId)
             .put("username", credentials.username ?: JSONObject.NULL)
             .put("password", credentials.password ?: JSONObject.NULL)
             .put("privateKeyPassword", credentials.privateKeyPassword ?: JSONObject.NULL)
-        val payload = secretBox.encrypt(json.toString().toByteArray(Charsets.UTF_8))
+        val payload = secretBox.encrypt(
+            json.toString().toByteArray(Charsets.UTF_8),
+            associatedData("credential", profileId),
+        )
         val target = File(directory, "$profileId$EXTENSION")
         val temp = File(directory, "$profileId$EXTENSION.tmp")
         FileOutputStream(temp).use { output ->
@@ -182,13 +217,24 @@ class CredentialStore(
         val file = File(directory, "$profileId$EXTENSION")
         if (!file.exists()) return null
         return runCatching {
-            val json = JSONObject(secretBox.decrypt(file.readBytes()).toString(Charsets.UTF_8))
+            val payload = file.readBytes()
+            val plain = secretBox.decrypt(payload, associatedData("credential", profileId))
+            val json = JSONObject(plain.toString(Charsets.UTF_8))
             if (json.optInt("version") != FORMAT_VERSION) return null
-            ProfileCredentials(
+            // Newer blobs record the owning profile id; a copied blob must not
+            // be accepted under another id. Older blobs without the field are
+            // migrated below.
+            val storedId = json.nullableString("profileId")
+            if (storedId != null && storedId != profileId) return null
+            val credentials = ProfileCredentials(
                 username = json.nullableString("username"),
                 password = json.nullableString("password"),
                 privateKeyPassword = json.nullableString("privateKeyPassword"),
             )
+            if (secretBox.isLegacy(payload) || storedId == null) {
+                runCatching { save(profileId, credentials) }
+            }
+            credentials
         }.getOrNull()
     }
 
@@ -203,8 +249,32 @@ class CredentialStore(
         directory.listFiles()?.forEach { it.delete() }
     }
 
+    /**
+     * Deletes credential blobs (and leftover temp files) whose profile id is not
+     * in [validIds], so deleting a profile can never leave an orphaned secret.
+     */
+    fun sweepOrphans(validIds: Set<String>) {
+        directory.listFiles()?.forEach { file ->
+            if (!file.isFile) return@forEach
+            val name = file.name
+            val id = when {
+                name.endsWith(EXTENSION) -> name.removeSuffix(EXTENSION)
+                name.endsWith("$EXTENSION.tmp") -> name.removeSuffix("$EXTENSION.tmp")
+                else -> return@forEach
+            }
+            if (id !in validIds) runCatching { file.delete() }
+        }
+    }
+
     private fun JSONObject.nullableString(key: String): String? {
         if (!has(key) || isNull(key)) return null
         return optString(key).takeIf { it.isNotBlank() }
     }
 }
+
+/**
+ * Associated data binding each ciphertext to its store and identifier, so a
+ * blob cannot be swapped between profiles, credentials, or settings keys.
+ */
+private fun associatedData(kind: String, id: String): ByteArray =
+    "$kind:$id".toByteArray(Charsets.UTF_8)

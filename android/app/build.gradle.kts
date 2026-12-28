@@ -29,7 +29,7 @@ android {
     defaultConfig {
         applicationId = "com.smhasnan.openvpn"
         minSdk = 26
-        targetSdk = 35
+        targetSdk = 36
         versionCode = appVersionCode
         versionName = appVersion
 
@@ -43,7 +43,7 @@ android {
         buildConfigField(
             "String",
             "PRIVACY_POLICY_URL",
-            "\"https://github.com/smhasnanmonir/openvpn/blob/main/docs/legal/privacy-policy.md\"",
+            "\"https://github.com/smhasnanmonir/openvpn/blob/main/android/docs/legal/privacy-policy.md\"",
         )
 
         val requestedAbis = (project.findProperty("abis") as String?)

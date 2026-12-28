@@ -80,7 +80,7 @@ Items that cannot be verified on the build host are marked as manual.
 
 - [ ] `docs/legal/privacy-policy.md` is up to date and **published at the
       canonical public HTTPS URL**
-      <https://github.com/smhasnanmonir/openvpn/blob/main/docs/legal/privacy-policy.md>
+      <https://github.com/smhasnanmonir/openvpn/blob/main/android/docs/legal/privacy-policy.md>
       (or a verified custom domain); that URL is set in Play Console and the
       store listing, is reachable without login, and matches
       `BuildConfig.PRIVACY_POLICY_URL` (checked in-app via Settings → About →
@@ -130,8 +130,10 @@ Items that cannot be verified on the build host are marked as manual.
 
 - [ ] Automated subset recorded: JVM unit tests (`:app:testDebugUnitTest`),
       lint, debug/release builds, 16 KB + ABI gate on both the debug and
-      signed release APKs, release certificate/version/badging assertions, SBOM,
-      scheduled scan status.
+      signed release APKs, release `app-release.aab` App Bundle with both ABIs
+      and aligned native libraries (uploaded as a release asset; Play App
+      Signing upload key verified in Play Console), release
+      certificate/version/badging assertions, SBOM, scheduled scan status.
 - [ ] Device/manual checks that are required for the release scope are listed
       with results in [`docs/testing.md`](../testing.md); anything not run is
       explicitly marked "not verified" rather than assumed.

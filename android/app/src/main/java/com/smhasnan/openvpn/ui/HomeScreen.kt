@@ -79,6 +79,7 @@ fun HomeScreen(
     importing: Boolean,
     portalState: PortalState,
     splitTunnelWarning: String?,
+    splitTunnelingActive: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onReconnect: () -> Unit,
@@ -154,6 +155,7 @@ fun HomeScreen(
                     snapshot = snapshot,
                     profile = profile,
                     elapsedMillis = elapsedMillis,
+                    splitTunnelingActive = splitTunnelingActive,
                     canSwitchProfile = profiles.size > 1,
                     onOpenProfileSwitcher = { switcherOpen = true },
                     onConnect = onConnect,
@@ -256,6 +258,7 @@ private fun ConnectionCard(
     snapshot: VpnSnapshot,
     profile: ProfileSummary,
     elapsedMillis: Long,
+    splitTunnelingActive: Boolean,
     canSwitchProfile: Boolean,
     onOpenProfileSwitcher: () -> Unit,
     onConnect: () -> Unit,
@@ -353,7 +356,12 @@ private fun ConnectionCard(
             )
             Spacer(Modifier.height(6.dp))
             Text(
-                text = connectionSupporting(snapshot.state, paused, profile),
+                text = connectionSupporting(
+                    state = snapshot.state,
+                    paused = paused,
+                    profile = profile,
+                    splitTunnelingActive = splitTunnelingActive,
+                ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurfaceVariant,
             )
@@ -415,11 +423,11 @@ private fun ConnectionCard(
     }
 }
 
-private fun connectionHeadline(state: VpnState, paused: Boolean): String = when {
+internal fun connectionHeadline(state: VpnState, paused: Boolean): String = when {
     paused -> "VPN paused for sign-in"
     state == VpnState.PREPARING -> "Preparing the tunnel"
-    state == VpnState.CONNECTING -> "Connecting"
-    state == VpnState.RECONNECTING -> "Reconnecting"
+    state == VpnState.CONNECTING -> "Connecting…"
+    state == VpnState.RECONNECTING -> "Reconnecting…"
     state == VpnState.DISCONNECTING -> "Disconnecting"
     state == VpnState.NEEDS_CHALLENGE -> "Verification required"
     state == VpnState.AUTH_FAILED -> "Sign-in was rejected"
@@ -428,18 +436,27 @@ private fun connectionHeadline(state: VpnState, paused: Boolean): String = when 
     else -> "Connected"
 }
 
-private fun connectionSupporting(
+internal fun connectionSupporting(
     state: VpnState,
     paused: Boolean,
     profile: ProfileSummary,
+    splitTunnelingActive: Boolean,
 ): String = when {
     // A paused snapshot is never CONNECTED, so it can never render "Protected".
     paused -> "Your traffic is NOT protected until you finish signing in and resume the VPN."
     state == VpnState.DISCONNECTED ->
         "Connect to route this device through ${profile.metadata.displayServer ?: "your server"}."
     state == VpnState.PREPARING -> "Preparing the device tunnel…"
+    // CONNECTING stays neutral: no claim that traffic is protected or blocked yet.
     state == VpnState.CONNECTING -> "Negotiating encryption with the server…"
-    state == VpnState.RECONNECTING -> "Re-establishing the secure session…"
+    // In-session reconnects keep the TUN up (tunPersist), so ordinary traffic is
+    // blocked until the tunnel is back. Split-tunnel excluded apps still bypass.
+    state == VpnState.RECONNECTING -> buildString {
+        append("Internet traffic is blocked until the VPN is back.")
+        if (splitTunnelingActive) {
+            append(" Apps excluded from the VPN still use your normal connection.")
+        }
+    }
     state == VpnState.DISCONNECTING -> "Closing the tunnel…"
     state == VpnState.ERROR || state == VpnState.AUTH_FAILED ->
         "Check diagnostics for the engine reason, then try again."

@@ -34,4 +34,34 @@ class EncryptedSettingCodecTest {
         assertNull(EncryptedSettingCodec.decode(fakeBox, null))
         assertNull(EncryptedSettingCodec.decode(fakeBox, " "))
     }
+
+    @Test
+    fun contextIsBoundWhenTheSecretBoxSupportsAssociatedData() {
+        val aadBox = object : SecretBox {
+            override fun encrypt(plaintext: ByteArray): ByteArray = encrypt(plaintext, ByteArray(0))
+            override fun decrypt(payload: ByteArray): ByteArray = decrypt(payload, ByteArray(0))
+
+            override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray =
+                payload(associatedData) + plaintext
+
+            override fun decrypt(payload: ByteArray, associatedData: ByteArray): ByteArray {
+                val prefix = payload(associatedData)
+                require(payload.size >= prefix.size && payload.copyOfRange(0, prefix.size).contentEquals(prefix)) {
+                    "associated data mismatch"
+                }
+                return payload.copyOfRange(prefix.size, payload.size)
+            }
+
+            private fun payload(associatedData: ByteArray): ByteArray =
+                byteArrayOf(2, associatedData.size.toByte()) + associatedData
+        }
+
+        val stored = EncryptedSettingCodec.encode(aadBox, "com.example.app", "split_tunnel_packages_enc")
+        assertEquals(
+            "com.example.app",
+            EncryptedSettingCodec.decode(aadBox, stored, "split_tunnel_packages_enc"),
+        )
+        // A blob bound to one preference key cannot be replayed under another.
+        assertNull(EncryptedSettingCodec.decode(aadBox, stored, "fallback_dns_servers_enc"))
+    }
 }

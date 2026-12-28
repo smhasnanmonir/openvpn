@@ -3,11 +3,11 @@
 **App:** OpenVPN Client for Android, package `com.smhasnan.openvpn`
 (debug variant `com.smhasnan.openvpn.debug`)
 **Policy version:** 1.0
-**Last updated:** 2026-11-11
+**Last updated:** 2026-12-28
 **Source of truth:** this document (`docs/legal/privacy-policy.md`) in the
 project repository.
 **Canonical public URL:**
-<https://github.com/smhasnanmonir/openvpn/blob/main/docs/legal/privacy-policy.md>
+<https://github.com/smhasnanmonir/openvpn/blob/main/android/docs/legal/privacy-policy.md>
 — the app links here from Settings → About, and this is the URL to enter in
 Google Play Console and the store listing. Publication steps and the Console
 checklist are in [`README.md`](README.md).

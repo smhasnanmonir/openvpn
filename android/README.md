@@ -275,7 +275,7 @@ Release publishing.
 
 ## Android compatibility and policy notes
 
-- `minSdk 26`, `targetSdk 35`, `compileSdk 37`.
+- `minSdk 26`, `targetSdk 36`, `compileSdk 37`.
 - The foreground service declares
   `android:foregroundServiceType="specialUse"` with the required
   `FOREGROUND_SERVICE_SPECIAL_USE` permission and

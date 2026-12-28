@@ -15,7 +15,7 @@ tag must not be published if the policy no longer matches the shipped build.
 Until a custom domain is configured, the canonical public URL is the rendered
 document on the default branch:
 
-<https://github.com/smhasnanmonir/openvpn/blob/main/docs/legal/privacy-policy.md>
+<https://github.com/smhasnanmonir/openvpn/blob/main/android/docs/legal/privacy-policy.md>
 
 The app links to it from **Settings → About → Privacy policy**. The URL lives in
 `app/build.gradle.kts` as `PRIVACY_POLICY_URL`; change it there (and here) if the

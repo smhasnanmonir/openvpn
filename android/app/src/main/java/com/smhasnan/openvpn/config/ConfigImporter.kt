@@ -18,6 +18,13 @@ private const val CA_CHANGE_WARNING =
     "A profile with this name was imported earlier with a different CA certificate. " +
         "Verify the new CA before trusting this profile."
 
+private const val AUTH_NOCACHE_INLINE_WARNING =
+    "This profile disables credential saving; the password from the profile was not stored."
+
+private const val LEGACY_TLS_REMOTE_WARNING =
+    "This profile contains a legacy tls-remote line, which OpenVPN removed in 2.4. " +
+        "Server identity is verified through the profile's CA instead."
+
 /**
  * Imports .ovpn documents selected through the Storage Access Framework.
  *
@@ -37,7 +44,9 @@ class ConfigImporter(
             )
         }
         val documents = uris.mapNotNull { uri ->
-            val name = displayName(uri) ?: uri.lastPathSegment ?: "profile.ovpn"
+            val name = displayName(uri)
+                ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                ?: "profile.ovpn"
             PickedDocument(uri, name)
         }
         val profiles = documents.filter { ImportFilePolicy.isProfileFile(it.name) }
@@ -64,10 +73,27 @@ class ConfigImporter(
         }
         return try {
             val mainFile = File(tempDir, "profile.ovpn")
-            copyBounded(document.uri, mainFile)
+            var copiedTotal = copyBounded(document.uri, mainFile, ImportFilePolicy.MAX_TOTAL_BYTES)
+
+            // Only companions the profile actually references are read. A user
+            // may have selected unrelated files alongside the .ovpn; they must
+            // not be copied into the directory Core resolves references from.
+            val referenced = runCatching { mainFile.readText(Charsets.UTF_8) }
+                .getOrDefault("")
+                .let(ImportFilePolicy::referencedCompanionNames)
+            val relevantCompanions = companions.filter { companion ->
+                companion.name in referenced
+            }
+            if (relevantCompanions.size > ImportFilePolicy.MAX_COMPANIONS) {
+                return ImportOutcome.Failure(
+                    document.name,
+                    "This profile references more than ${ImportFilePolicy.MAX_COMPANIONS} companion files, " +
+                        "which exceeds the import limit.",
+                )
+            }
 
             val writtenNames = mutableSetOf<String>()
-            for (companion in companions) {
+            for (companion in relevantCompanions) {
                 val safeName = ImportFilePolicy.safeCompanionName(companion.name)
                     ?: return ImportOutcome.Failure(
                         document.name,
@@ -79,7 +105,11 @@ class ConfigImporter(
                         "Two selected files have the same name: $safeName.",
                     )
                 }
-                copyBounded(companion.uri, File(tempDir, safeName))
+                copiedTotal += copyBounded(
+                    companion.uri,
+                    File(tempDir, safeName),
+                    ImportFilePolicy.MAX_TOTAL_BYTES - copiedTotal,
+                )
             }
 
             val merged = NativeEngine.mergeConfig(mainFile.absolutePath)
@@ -94,14 +124,31 @@ class ConfigImporter(
                 )
             }
 
-            val eval = NativeEngine.evalConfig(merged.content)
+            // Core inlines `auth-user-pass <file>` (and proxy credentials) into
+            // the merged profile. Strip those blocks before anything is stored;
+            // the extracted username/password go to the encrypted credential
+            // store instead of the profile blob. Inline proxy credentials have
+            // no separate store here and are rejected.
+            val credentialScan = InlineCredentialPolicy.strip(merged.content)
+            credentialScan.rejectedReason?.let { reason ->
+                return ImportOutcome.Failure(document.name, reason)
+            }
+            var content = credentialScan.config
+
+            ProfileImportPolicy.validateServerIdentity(content)?.let { reason ->
+                return ImportOutcome.Failure(document.name, reason)
+            }
+            ProfileImportPolicy.validateDirectives(content)?.let { reason ->
+                return ImportOutcome.Failure(document.name, reason)
+            }
+
+            val eval = NativeEngine.evalConfig(content)
             if (eval.error) {
                 return ImportOutcome.Failure(
                     document.name,
                     LogSanitizer.sanitize(eval.message).ifBlank { "OpenVPN Core rejected this profile." },
                 )
             }
-            var content = merged.content
             var metadata = eval.metadata
             if (eval.metadata.externalPki) {
                 if (ProfileImportPolicy.declaresExternalPki(content)) {
@@ -152,10 +199,11 @@ class ConfigImporter(
                 metadata = tlsEval.metadata.copy(clientCertNotRequired = metadata.clientCertNotRequired)
             }
 
-            // Enforce server-certificate usage for CA-based profiles that do not
-            // already constrain it. Without remote-cert-tls server, any
-            // certificate signed by the CA (including a client certificate) can
-            // be accepted as the server.
+            // Always enforce server-certificate usage: replace any profile
+            // remote-cert-tls/ku/eku variant with the canonical
+            // `remote-cert-tls server`. Without it, any certificate signed by
+            // the CA (including a client certificate) could be accepted as the
+            // server.
             val contentBeforeServerUsage = content
             val serverUsage = ProfileImportPolicy.withServerCertificateUsage(content)
             if (serverUsage != content) {
@@ -171,21 +219,32 @@ class ConfigImporter(
                 }
                 VpnController.appendLog(
                     LogLevel.INFO,
-                    "Profile import: added remote-cert-tls server to require a server certificate.",
+                    "Profile import: enforced remote-cert-tls server to require a server certificate.",
                 )
                 content = serverUsage
                 metadata = certEval.metadata.copy(clientCertNotRequired = metadata.clientCertNotRequired)
             }
 
-            // Fail closed when the profile carries no server trust anchor (a CA or
-            // an explicit legacy tls-remote policy). A peer-fingerprint pin alone is
-            // not accepted because the pinned mbedTLS backend ignores it; without a
-            // CA/tls-remote anchor OpenVPN cannot authenticate the server at all.
+            // Fail closed when the profile carries no server trust anchor (a CA
+            // certificate or inline <ca> block). A peer-fingerprint pin alone is
+            // not accepted because the pinned mbedTLS backend ignores it, and the
+            // removed legacy tls-remote option is rejected explicitly.
             when (val trust = ProfileTrustPolicy.validateForImport(content)) {
                 is ImportDecision.Rejected ->
                     return ImportOutcome.Failure(document.name, trust.message)
                 ImportDecision.Allowed -> Unit
             }
+
+            // Respect auth-nocache: when the profile disables credential saving,
+            // the username may be kept but the inlined password must not be
+            // persisted. The user is told in the import report.
+            val extracted = InlineCredentialPolicy.extractCredentials(
+                credentialScan,
+                metadata.allowPasswordSave,
+            )
+            val extractedCredentials = extracted.credentials
+            val credentialWarnings = mutableListOf<String>()
+            if (extracted.passwordDropped) credentialWarnings += AUTH_NOCACHE_INLINE_WARNING
 
             val hash = sha256(content)
             // Profiles imported by older builds were hashed before
@@ -197,7 +256,16 @@ class ConfigImporter(
                 ?: if (previousHash != null) repository.findByHash(previousHash) else null
             existing?.let { already ->
                 repository.select(already.id)
-                return ImportOutcome.Success(document.name, already.id, alreadyImported = true)
+                val notes = credentialWarnings.toMutableList()
+                if (extractedCredentials != null) {
+                    saveExtractedCredentials(already.id, extractedCredentials)?.let { notes += it }
+                }
+                return ImportOutcome.Success(
+                    document.name,
+                    already.id,
+                    alreadyImported = true,
+                    warning = notes.takeIf { it.isNotEmpty() }?.joinToString("\n"),
+                )
             }
 
             val suggested = ImportFilePolicy.suggestedDisplayName(document.name).ifBlank {
@@ -209,6 +277,11 @@ class ConfigImporter(
             // is usable, but the user should know about weak ciphers or a changed
             // CA before trusting a same-named profile.
             val warnings = mutableListOf<String>()
+            warnings += credentialWarnings
+            val trustMaterial = ProfileTrustPolicy.trustMaterial(content)
+            if (trustMaterial.hasCa && trustMaterial.hasTlsRemote) {
+                warnings += LEGACY_TLS_REMOTE_WARNING
+            }
             val legacyCiphers = ProfileSecurityPolicy.legacyCipherFindings(content)
                 .map { it.value.uppercase() }
                 .distinct()
@@ -249,6 +322,9 @@ class ConfigImporter(
             repository.add(stored).getOrElse {
                 return ImportOutcome.Failure(document.name, "Could not save the profile securely.")
             }
+            if (extractedCredentials != null) {
+                saveExtractedCredentials(summary.id, extractedCredentials)?.let { warnings += it }
+            }
             ImportOutcome.Success(
                 document.name,
                 summary.id,
@@ -269,7 +345,28 @@ class ConfigImporter(
         }
     }
 
-    private fun copyBounded(uri: Uri, destination: File) {
+    /**
+     * Stores credentials extracted from an inlined `<auth-user-pass>` block in
+     * the encrypted credential store. Returns a warning when saving failed, or
+     * `null` on success. Never logs the credential values.
+     */
+    private suspend fun saveExtractedCredentials(
+        profileId: String,
+        credentials: ProfileCredentials,
+    ): String? {
+        val saved = repository.saveCredentials(profileId, credentials)
+        return if (saved.isSuccess) {
+            null
+        } else {
+            "Credentials from the profile could not be saved securely. Enter them when connecting."
+        }
+    }
+
+    private fun copyBounded(uri: Uri, destination: File, remainingTotalBytes: Long): Long {
+        if (remainingTotalBytes <= 0L) {
+            error("Selected files exceed the ${ImportFilePolicy.MAX_TOTAL_BYTES / (1024 * 1024)} MiB import size limit.")
+        }
+        val perFileLimit = minOf(ImportFilePolicy.MAX_FILE_BYTES, remainingTotalBytes)
         val input: InputStream = context.contentResolver.openInputStream(uri)
             ?: error("The selected file could not be opened.")
         input.use { source ->
@@ -280,9 +377,15 @@ class ConfigImporter(
                     val read = source.read(buffer)
                     if (read < 0) break
                     total += read
-                    require(total <= ImportFilePolicy.MAX_FILE_BYTES) { "One of the selected files is too large." }
+                    if (total > perFileLimit) {
+                        if (perFileLimit < ImportFilePolicy.MAX_FILE_BYTES) {
+                            error("Selected files exceed the ${ImportFilePolicy.MAX_TOTAL_BYTES / (1024 * 1024)} MiB import size limit.")
+                        }
+                        error("One of the selected files is too large.")
+                    }
                     output.write(buffer, 0, read)
                 }
+                return total
             }
         }
     }

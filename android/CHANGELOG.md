@@ -4,6 +4,142 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+### Security
+
+- **Reconnect and TUN-persistence documentation (android-native A1).** The
+  persistent TUN keeps the interface up across in-session reconnects
+  (`PAUSE`/`RESUME`, network-change `reconnect(0)`, transport/ping/`RESTART`
+  retries; option changes rebuild with no gap) and closes it on final
+  disconnect, captive-portal pause, fatal error, dynamic-challenge restart,
+  `onRevoke` and retry give-up. Home now says "Reconnecting…" + "Internet
+  traffic is blocked until the VPN is back." (plus "Apps excluded from the VPN
+  still use your normal connection." when split tunneling is active);
+  CONNECTING stays neutral. Added ADR-007 addendum, ADR-002 update, security.md
+  reconnect/TLS 1.2 floor (`tls_1_2`)/unwiped Core copies/A13 notes, and leak-test
+  matrix rows L-48–L-51 (including the known hostname-`remote` resume risk).
+  `android/README.md` now says targetSdk 36.
+- **Server-certificate usage is always enforced.** Profiles with a CA have any
+  `remote-cert-tls`, `remote-cert-ku` or `remote-cert-eku` lines removed and the
+  canonical `remote-cert-tls server` appended at import (previously any
+  `remote-cert-*` directive skipped the check). Empty `verify-x509-name`
+  directives are rejected with a clear message.
+  **Breaking compatibility note:** profiles that relied on `remote-cert-eku`
+  alone may stop connecting — `remote-cert-tls server` requires the server
+  certificate to carry the `serverAuth` extended key usage and a compatible key
+  usage, so a server certificate without those now fails `CERT_VERIFY_FAIL`.
+- **`tls-remote` is no longer accepted as a trust anchor** (OpenVPN removed it
+  in 2.4); profiles relying on it are rejected with an explicit message. A
+  profile that also has a `<ca>` block still imports (the leftover line produces
+  a warning). Inline `<ca>`/`<peer-fingerprint>` tags now match
+  case-sensitively like OpenVPN. `ignore-unknown-option`, `capath`,
+  `setenv FORWARD_COMPATIBLE` and `http-proxy` with an authfile argument are
+  rejected with a clear message.
+- **Profiles opened/shared from another app require confirmation and are never
+  auto-selected.** Only `content://` URIs are accepted (the `file://` scheme and
+  `BROWSABLE` category were removed), recreated activities / Recents relaunches
+  do not re-import the same intent, and the import dialog shows the file name.
+- **Inline credentials respect `auth-nocache`**: when a profile disables
+  credential saving, an inlined password is dropped (with a warning) instead of
+  being stored. Profiles saved by older builds with inlined `<auth-user-pass>`
+  blocks are migrated on refresh: the password is moved to the encrypted
+  credential store (unless auth-nocache) and the profile blob is rewritten.
+- **Keystore upgrades and credential binding**: legacy version-1 blobs are
+  re-encrypted as version 2 (AAD-bound) when loaded; credential payloads record
+  the owning `profileId` and reject copied blobs. `SecretBox` no-AAD overloads
+  again write legacy version-1 payloads while production stores always use AAD.
+- **Settings persistence**: `SettingsRepository.update` is synchronised, a
+  failed Keystore encryption is logged without dropping the rest of the batch,
+  and the app-lock/paths notes were refined. Always-on detection maps a
+  successful `null` read to OFF (not UNKNOWN) and observes the service-published
+  values as they change.
+- **Blocked profile directives** (`ignore-unknown-option`, `capath`,
+  `setenv FORWARD_COMPATIBLE`, `http-proxy ... authfile`) and one-line inline
+  `<auth-user-pass>` username-only blocks are handled; buffered connect
+  requests expire after 30 s; mode options expose a `selectableGroup`.
+- **Inline credentials no longer stay in the stored profile.** Credentials that
+  Core inlines from `auth-user-pass <file>` into the merged profile are stripped
+  from the profile blob and moved to the encrypted credential store; inline
+  `<http-proxy-user-pass>` blocks are rejected. Credential saving is opt-in
+  (default off) and hidden/enforced when the profile sets `auth-nocache`
+  (`allowPasswordSave=false`).
+- **Imports are bounded and only read referenced companions**: companion files
+  are capped at 32 files and 16 MiB total (profile + companions), and only files
+  named by profile directives are copied into the private import directory.
+  Display-name fallback no longer uses a URI path containing `/`.
+- **Keystore blobs are bound to their store and id** with AES-GCM associated
+  data (`profile:<id>`, `credential:<id>`, settings key) in payload format
+  version 2; legacy version 1 blobs remain readable and fail closed on wrong
+  AAD. Profile/CredentialStore avoid orphaned credential blobs: saving takes the
+  repository mutex and checks the profile still exists; refresh sweeps orphans.
+  Keys remain non-StrongBox and not device-unlock-bound so Always-on can
+  decrypt while locked (documented in ADR-003 and `docs/security.md`).
+- **Log redaction** adds `crv1` (dynamic challenge), `static key`,
+  `tls-crypt-v2`, `<tls-auth>`, `<tls-crypt>`, `<key>` and `-----begin` markers.
+- **Always-on/lockdown detection** treats a blank setting as OFF, catches
+  `SecurityException` as UNKNOWN, and prefers the running service's
+  `VpnService.isAlwaysOn()`/`isLockdownEnabled()` values (published in the VPN
+  snapshot) over the hidden `Settings.Secure` keys.
+- **Public-IP auto-check defaults off** for new installs; the manual check stays
+  available. In Include split-tunnel mode the service keeps the app's own
+  package allowed so the check cannot bypass the tunnel.
+
+### Fixed
+
+- **App lock no longer re-locks on rotation/config changes** (`lastStoppedAt` is
+  process-wide and `isChangingConfigurations` is honoured). On Android 11+ the
+  prompt accepts strong biometrics **or** the device credential (PIN/pattern/
+  password); the texts and icons reflect that.
+- **`FLAG_SECURE` is set in `onCreate` before `setContent`** when the app lock
+  is armed, so the first frame cannot be captured.
+- **Settings updates only persist changed keys** on a background writer thread
+  and coalesce fallback-DNS edits (300 ms debounce) instead of re-encrypting
+  every sensitive value on the main thread.
+- **Pending VPN consent survives recreation**: only the profile id is saved in
+  `rememberSaveable` and the credentials stay in the ViewModel.
+- **One-shot UI messages and connect requests use buffered channels** instead of
+  `SharedFlow` (no dropped snackbars/connect requests while no collector is
+  attached); notification permission is re-checked on `ON_RESUME`.
+- **Accessibility**: `ToggleRow` is a single switch semantics node, split-tunnel
+  app/mode rows are single focus targets (checkbox/radio not separately
+  clickable), and bottom-nav icons no longer duplicate the tab label.
+- **Reconnecting text** now states that traffic may be unprotected until the
+  tunnel is back unless Always-on VPN with "Block connections without VPN" is
+  enabled.
+- **`.ovpn` files can be opened/shared into the app** via `VIEW`/`SEND` intent
+  filters, routed to the importer after unlock.
+- Unused imports removed from `AppRoot`.
+
+### Build and CI
+
+- `targetSdk` raised to 36 (Android 16); edge-to-edge, predictive back, FGS
+  `specialUse` and `QUERY_ALL_PACKAGES` reviewed and documented in
+  `docs/security.md`.
+- **Android App Bundle**: the tag job builds `:app:bundleRelease`, requires both
+  ABIs, uses a pinned bundletool (`1.18.3`, SHA-256 verified) to generate the
+  universal APK from the bundle and runs the full 16 KB gate (ELF LOAD alignment
+  + `zipalign -P 16`) on that generated APK, and publishes `app-release.aab`
+  alongside the APK and SBOM; Play App Signing documented in `docs/release.md`.
+- **Notes**: `android.yml` uses `paths` filters, so branch protection should
+  not list the Android check as a required status check without a
+  always-running companion (documented in `docs/release.md`).
+- **Workflows hardened**: all actions in `android.yml`/`security.yml` are pinned
+  to full commit SHAs with version comments; `contents: read` remains the default
+  with write only on the release job; `android.yml` has `paths` filters (tags
+  still run) and skips the native-dependency cache on `v*` tags.
+- Privacy policy URL corrected to `…/blob/main/android/docs/legal/privacy-policy.md`
+  in the app and legal/compliance docs (the old path 404'd).
+
+### Tests
+
+- Added JVM tests for inline credential stripping (including one-line blocks and
+  auth-nocache), companion-reference parsing, blocked-directive validation and
+  intent URI filtering, updated trust/import policy tests, and new tests for
+  settings diffing, Always-on status parsing/merge, associated-data binding and
+  legacy re-encryption in the stores/codec, connect-request expiry, and the new
+  log redaction markers (302 tests in 33 suites, counted statically; the fix
+  branch was prepared on a host without the Android SDK). Also covers the
+  reconnect wording (blocked traffic + split-tunnel caveat, neutral Connecting).
+
 ## [1.5.1] - 2026-11-12
 
 ### Security
