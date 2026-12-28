@@ -29,15 +29,24 @@ func (s *Session) startNetworkWatcher() {
 		// SIGUSR1 would replay a cached SCRV1 static-challenge response (P4).
 		return
 	}
-	go s.watchNetwork(networkPollInterval)
+	// Snapshot the watcher configuration on the calling goroutine; the
+	// watcher goroutine must not read the package-level knobs that tests
+	// temporarily override and restore.
+	interval := networkPollInterval
+	if interval <= 0 {
+		interval = 3 * time.Second
+	}
+	fingerprint := networkFingerprintFn
+	if fingerprint == nil {
+		fingerprint = fingerprintSessionNetwork
+	}
+	cooldown := networkCooldownPeriod
+	go s.watchNetwork(interval, fingerprint, cooldown)
 }
 
-func (s *Session) watchNetwork(interval time.Duration) {
-	if interval <= 0 {
-		interval = networkPollInterval
-	}
+func (s *Session) watchNetwork(interval time.Duration, fingerprint func(string, []string) string, cooldown time.Duration) {
 	tunnel, vpnIPs := s.tunnelInfo()
-	tracker := &changeTracker{baseline: networkFingerprintFn(tunnel, vpnIPs)}
+	tracker := &changeTracker{baseline: fingerprint(tunnel, vpnIPs)}
 	lastMono := time.Now()
 	lastWall := lastMono.Round(0)
 	ticker := time.NewTicker(interval)
@@ -52,7 +61,7 @@ func (s *Session) watchNetwork(interval time.Duration) {
 			return
 		case now := <-ticker.C:
 			tunnel, vpnIPs := s.tunnelInfo()
-			current := networkFingerprintFn(tunnel, vpnIPs)
+			current := fingerprint(tunnel, vpnIPs)
 			monoDelta := now.Sub(lastMono)
 			wallDelta := now.Round(0).Sub(lastWall)
 			slept := detectSleepJump(monoDelta, wallDelta, interval)
@@ -63,8 +72,8 @@ func (s *Session) watchNetwork(interval time.Duration) {
 			// While disconnected or in the cooldown after a (re)connect keep the
 			// baseline current so stale changes cannot fire later (P4).
 			if !connected ||
-				(!connectedAt.IsZero() && time.Since(connectedAt) < networkCooldownPeriod) ||
-				(!lastSignal.IsZero() && time.Since(lastSignal) < networkCooldownPeriod) {
+				(!connectedAt.IsZero() && time.Since(connectedAt) < cooldown) ||
+				(!lastSignal.IsZero() && time.Since(lastSignal) < cooldown) {
 				tracker.reset(current)
 				continue
 			}

@@ -6,9 +6,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 
@@ -243,7 +246,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 			_ = windows.CloseHandle(h)
 			return nil, net.ErrClosed
 		}
-		return &pipeConn{File: os.NewFile(uintptr(h), l.name), addr: pipeAddr(l.name)}, nil
+		return newPipeConn(h, l.name, true)
 	}
 }
 
@@ -285,9 +288,335 @@ type pipeAddr string
 func (a pipeAddr) Network() string { return "pipe" }
 func (a pipeAddr) String() string  { return string(a) }
 
+// pipeConn is a full-duplex named pipe connection built directly on an
+// overlapped HANDLE (the pipe is created/opened with FILE_FLAG_OVERLAPPED).
+// It deliberately avoids os.File: Go's Windows poll.FD updates a shared offset
+// field in both Read and Write, so concurrent reading and writing through one
+// *os.File is a data race even though the pipe itself is duplex.
+//
+// Each direction has its own OVERLAPPED, manual-reset event and mutex, so a
+// Read and a Write can be in flight at the same time without sharing state.
+// Deadlines are checked by waiting in short bounded slices, which lets
+// SetDeadline/SetReadDeadline/SetWriteDeadline take effect while an operation
+// is blocked.
 type pipeConn struct {
-	*os.File
-	addr pipeAddr
+	h      windows.Handle
+	addr   pipeAddr
+	server bool
+
+	readMu  sync.Mutex
+	writeMu sync.Mutex
+
+	ovRead  windows.Overlapped
+	ovWrite windows.Overlapped
+	evRead  windows.Handle
+	evWrite windows.Handle
+	evClose windows.Handle
+
+	deadlineMu    sync.Mutex
+	readDeadline  time.Time
+	writeDeadline time.Time
+
+	closed    atomic.Bool
+	closeOnce sync.Once
+	closeErr  error
+}
+
+const pipeWaitSlice = 25 * time.Millisecond
+
+func newPipeConn(h windows.Handle, name string, server bool) (net.Conn, error) {
+	evRead, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("create the pipe read event: %w", err)
+	}
+	evWrite, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		_ = windows.CloseHandle(evRead)
+		return nil, fmt.Errorf("create the pipe write event: %w", err)
+	}
+	evClose, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		_ = windows.CloseHandle(h)
+		_ = windows.CloseHandle(evRead)
+		_ = windows.CloseHandle(evWrite)
+		return nil, fmt.Errorf("create the pipe close event: %w", err)
+	}
+	return &pipeConn{
+		h:       h,
+		addr:    pipeAddr(name),
+		server:  server,
+		evRead:  evRead,
+		evWrite: evWrite,
+		evClose: evClose,
+	}, nil
+}
+
+func pipeTimeoutError(op string) error {
+	return &net.OpError{Op: op, Net: "pipe", Err: os.ErrDeadlineExceeded}
+}
+
+// boundedWaitMilliseconds returns how long to wait before re-checking the
+// deadline, capped at pipeWaitSlice so a newly set or extended deadline is
+// observed promptly even while an operation is blocked.
+func boundedWaitMilliseconds(deadline time.Time) uint32 {
+	wait := pipeWaitSlice
+	if !deadline.IsZero() {
+		if rem := time.Until(deadline); rem < wait {
+			if rem <= 0 {
+				return 0
+			}
+			wait = rem
+		}
+	}
+	ms := (wait + time.Millisecond - 1) / time.Millisecond
+	if ms < 1 {
+		ms = 1
+	}
+	if max := pipeWaitSlice / time.Millisecond; ms > max {
+		ms = max
+	}
+	return uint32(ms)
+}
+
+func (c *pipeConn) getReadDeadline() time.Time {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	return c.readDeadline
+}
+
+func (c *pipeConn) getWriteDeadline() time.Time {
+	c.deadlineMu.Lock()
+	defer c.deadlineMu.Unlock()
+	return c.writeDeadline
+}
+
+func (c *pipeConn) SetDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
+	return nil
+}
+
+func (c *pipeConn) SetReadDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	c.deadlineMu.Lock()
+	c.readDeadline = t
+	c.deadlineMu.Unlock()
+	return nil
+}
+
+func (c *pipeConn) SetWriteDeadline(t time.Time) error {
+	if c.closed.Load() {
+		return net.ErrClosed
+	}
+	c.deadlineMu.Lock()
+	c.writeDeadline = t
+	c.deadlineMu.Unlock()
+	return nil
+}
+
+func (c *pipeConn) abortOverlapped(ov *windows.Overlapped) (uint32, error) {
+	_ = windows.CancelIoEx(c.h, ov)
+	var n uint32
+	err := windows.GetOverlappedResult(c.h, ov, &n, true)
+	if err == nil {
+		// The operation completed concurrently with the deadline; keep the
+		// result instead of discarding transferred bytes.
+		return n, nil
+	}
+	return 0, err
+}
+
+// waitOverlapped waits for a submitted overlapped operation to finish, the
+// connection to close, or the direction's deadline to expire. On timeout or
+// close it cancels the operation and drains it with GetOverlappedResult
+// before returning so the OVERLAPPED/event cannot be reused or freed while the
+// kernel still references them.
+func (c *pipeConn) waitOverlapped(ov *windows.Overlapped, ioEvent windows.Handle, read bool) (uint32, error) {
+	for {
+		deadline := c.getWriteDeadline()
+		if read {
+			deadline = c.getReadDeadline()
+		}
+		if !deadline.IsZero() && !time.Now().Before(deadline) {
+			n, err := c.abortOverlapped(ov)
+			if err == nil {
+				return n, nil
+			}
+			return 0, os.ErrDeadlineExceeded
+		}
+		idx, werr := windows.WaitForMultipleObjects(
+			[]windows.Handle{ioEvent, c.evClose}, false, boundedWaitMilliseconds(deadline))
+		if werr != nil {
+			_, _ = c.abortOverlapped(ov)
+			return 0, werr
+		}
+		switch idx {
+		case windows.WAIT_OBJECT_0:
+			var n uint32
+			err := windows.GetOverlappedResult(c.h, ov, &n, false)
+			if errors.Is(err, windows.ERROR_IO_INCOMPLETE) {
+				continue
+			}
+			if errors.Is(err, windows.ERROR_MORE_DATA) {
+				return n, nil
+			}
+			return n, err
+		case windows.WAIT_OBJECT_0 + 1:
+			_, _ = c.abortOverlapped(ov)
+			return 0, net.ErrClosed
+		case uint32(windows.WAIT_TIMEOUT):
+			continue
+		default:
+			_, _ = c.abortOverlapped(ov)
+			return 0, fmt.Errorf("wait for the helper pipe I/O: unexpected wait result %d", idx)
+		}
+	}
+}
+
+func (c *pipeConn) readOnce(b []byte) (uint32, error) {
+	if err := windows.ResetEvent(c.evRead); err != nil {
+		return 0, err
+	}
+	c.ovRead = windows.Overlapped{HEvent: c.evRead}
+	// The kernel writes into b asynchronously; keep the buffer reachable until
+	// the operation is complete.
+	defer runtime.KeepAlive(b)
+	var n uint32
+	err := windows.ReadFile(c.h, b, &n, &c.ovRead)
+	if err == nil {
+		return n, nil
+	}
+	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return 0, err
+	}
+	return c.waitOverlapped(&c.ovRead, c.evRead, true)
+}
+
+func (c *pipeConn) writeOnce(b []byte) (uint32, error) {
+	if err := windows.ResetEvent(c.evWrite); err != nil {
+		return 0, err
+	}
+	c.ovWrite = windows.Overlapped{HEvent: c.evWrite}
+	defer runtime.KeepAlive(b)
+	var n uint32
+	err := windows.WriteFile(c.h, b, &n, &c.ovWrite)
+	if err == nil {
+		return n, nil
+	}
+	if !errors.Is(err, windows.ERROR_IO_PENDING) {
+		return 0, err
+	}
+	return c.waitOverlapped(&c.ovWrite, c.evWrite, false)
+}
+
+func mapPipeReadError(err error) (error, bool) {
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) ||
+		errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) ||
+		errors.Is(err, windows.ERROR_NO_DATA) ||
+		errors.Is(err, windows.ERROR_HANDLE_EOF) {
+		return io.EOF, true
+	}
+	return err, false
+}
+
+func (c *pipeConn) Read(b []byte) (int, error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	if dl := c.getReadDeadline(); !dl.IsZero() && !time.Now().Before(dl) {
+		return 0, pipeTimeoutError("read")
+	}
+	n, err := c.readOnce(b)
+	if err != nil {
+		if c.closed.Load() {
+			return 0, net.ErrClosed
+		}
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return 0, pipeTimeoutError("read")
+		}
+		if mapped, ok := mapPipeReadError(err); ok {
+			return 0, mapped
+		}
+		return 0, err
+	}
+	if n == 0 {
+		return 0, io.EOF
+	}
+	return int(n), nil
+}
+
+func (c *pipeConn) Write(b []byte) (int, error) {
+	c.writeMu.Lock()
+	defer c.writeMu.Unlock()
+	if c.closed.Load() {
+		return 0, net.ErrClosed
+	}
+	if len(b) == 0 {
+		return 0, nil
+	}
+	written := 0
+	for written < len(b) {
+		if c.closed.Load() {
+			return written, net.ErrClosed
+		}
+		if dl := c.getWriteDeadline(); !dl.IsZero() && !time.Now().Before(dl) {
+			return written, pipeTimeoutError("write")
+		}
+		n, err := c.writeOnce(b[written:])
+		written += int(n)
+		if err != nil {
+			if c.closed.Load() {
+				return written, net.ErrClosed
+			}
+			if errors.Is(err, os.ErrDeadlineExceeded) {
+				return written, pipeTimeoutError("write")
+			}
+			return written, err
+		}
+		if n == 0 {
+			return written, io.ErrShortWrite
+		}
+	}
+	return written, nil
+}
+
+// Close is idempotent. It wakes any blocked Read/Write, cancels their
+// overlapped I/O, waits for them to drain, and only then releases the handle
+// and event objects so there is no use-after-close of kernel handles.
+func (c *pipeConn) Close() error {
+	c.closeOnce.Do(func() {
+		c.closed.Store(true)
+		_ = windows.SetEvent(c.evClose)
+		_ = windows.CancelIoEx(c.h, nil)
+		c.readMu.Lock()
+		c.readMu.Unlock()
+		c.writeMu.Lock()
+		c.writeMu.Unlock()
+		if c.server {
+			_ = windows.DisconnectNamedPipe(c.h)
+		}
+		if err := windows.CloseHandle(c.h); err != nil {
+			c.closeErr = err
+		}
+		_ = windows.CloseHandle(c.evRead)
+		_ = windows.CloseHandle(c.evWrite)
+		_ = windows.CloseHandle(c.evClose)
+	})
+	return c.closeErr
 }
 
 func (c *pipeConn) LocalAddr() net.Addr  { return c.addr }
@@ -306,7 +635,7 @@ func dialPipe(ctx context.Context, name string) (net.Conn, error) {
 			windows.OPEN_EXISTING,
 			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 		if err == nil {
-			return &pipeConn{File: os.NewFile(uintptr(h), name), addr: pipeAddr(name)}, nil
+			return newPipeConn(h, name, false)
 		}
 		if errors.Is(err, windows.ERROR_PIPE_BUSY) || (errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && time.Now().Before(deadline)) {
 			select {
