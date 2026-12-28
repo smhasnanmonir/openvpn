@@ -51,7 +51,15 @@ func listenFakeService(t *testing.T) (net.Listener, serviceproto.Config) {
 		cfg.UserSID = sid
 		cfg.Endpoint = fmt.Sprintf(`\\.\pipe\OpenVPNDesktopTest-%d-%d`, os.Getpid(), time.Now().UnixNano())
 	case "darwin":
-		cfg.Endpoint = filepath.Join(t.TempDir(), "helper.sock")
+		// macOS sun_path is limited to 104 bytes and t.TempDir() paths under
+		// /var/folders/... are already too long once the test name and
+		// helper.sock are appended. Use a short 0700 directory under /tmp.
+		dir, err := os.MkdirTemp("/tmp", "ovs-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.RemoveAll(dir) })
+		cfg.Endpoint = filepath.Join(dir, "helper.sock")
 	default:
 		probe, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {

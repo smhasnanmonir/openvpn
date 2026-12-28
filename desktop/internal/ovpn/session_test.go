@@ -608,7 +608,7 @@ gotEvent:
 func TestNetworkWatcherIgnoresFlappingAndRespectsCooldown(t *testing.T) {
 	oldInterval, oldFP, oldCooldown := networkPollInterval, networkFingerprintFn, networkCooldownPeriod
 	networkPollInterval = 15 * time.Millisecond
-	networkCooldownPeriod = 250 * time.Millisecond
+	networkCooldownPeriod = 3 * time.Second
 	defer func() {
 		networkPollInterval, networkFingerprintFn, networkCooldownPeriod = oldInterval, oldFP, oldCooldown
 	}()
@@ -662,10 +662,24 @@ func TestNetworkWatcherIgnoresFlappingAndRespectsCooldown(t *testing.T) {
 	s.connectedAt = time.Now()
 	s.mu.Unlock()
 	phase.Store(2)
+	// Wait for several polls (enough for the change tracker to confirm a new
+	// fingerprint several times over) while asserting no signal is sent.
+	startCalls := calls.Load()
+	deadline = time.Now().Add(2 * time.Second)
+	for calls.Load() < startCalls+5 && time.Now().Before(deadline) {
+		select {
+		case sig := <-sigCh:
+			t.Fatalf("cooldown did not prevent a fast reconnect loop: %q", sig)
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+	if calls.Load() < startCalls+5 {
+		t.Fatal("network watcher stopped polling during cooldown")
+	}
 	select {
 	case sig := <-sigCh:
 		t.Fatalf("cooldown did not prevent a fast reconnect loop: %q", sig)
-	case <-time.After(150 * time.Millisecond):
+	default:
 	}
 }
 
