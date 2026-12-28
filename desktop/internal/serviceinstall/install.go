@@ -72,10 +72,11 @@ func normalize(opts Options) (Options, error) {
 	return opts, nil
 }
 
-// ensureConfig reuses a valid system token so an upgrade does not invalidate
-// the GUI's per-user token; it creates a new one when the file is missing or
-// invalid. The per-user file is always rewritten so a repaired install works.
-func ensureConfig(opts Options) (serviceproto.Config, error) {
+// ensureSystemConfig reuses a valid system token so an upgrade does not
+// invalidate the GUI's per-user token; it creates a new one when the file is
+// missing or invalid. It also records the installing user's SID for the
+// Windows named-pipe DACL.
+func ensureSystemConfig(opts Options) (serviceproto.Config, error) {
 	systemPath, err := serviceproto.SystemPath()
 	if err != nil {
 		return serviceproto.Config{}, err
@@ -86,10 +87,26 @@ func ensureConfig(opts Options) (serviceproto.Config, error) {
 		if tokenErr != nil {
 			return serviceproto.Config{}, tokenErr
 		}
-		cfg = serviceproto.Config{Addr: opts.ListenAddr, Token: token}
+		cfg = serviceproto.Config{Addr: opts.ListenAddr, Token: token, UserSID: opts.UserSID}
 		if saveErr := serviceproto.Save(systemPath, cfg); saveErr != nil {
 			return serviceproto.Config{}, fmt.Errorf("write %s: %w", systemPath, saveErr)
 		}
+		return cfg, nil
+	}
+	if opts.UserSID != "" && cfg.UserSID != opts.UserSID {
+		cfg.UserSID = opts.UserSID
+		if saveErr := serviceproto.Save(systemPath, cfg); saveErr != nil {
+			return serviceproto.Config{}, fmt.Errorf("update %s: %w", systemPath, saveErr)
+		}
+	}
+	return cfg, nil
+}
+
+// ensureConfig writes both the system and per-user token files.
+func ensureConfig(opts Options) (serviceproto.Config, error) {
+	cfg, err := ensureSystemConfig(opts)
+	if err != nil {
+		return serviceproto.Config{}, err
 	}
 	if opts.UserConfig != "" {
 		if err := serviceproto.Save(opts.UserConfig, cfg); err != nil {

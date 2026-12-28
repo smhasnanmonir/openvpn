@@ -6,10 +6,21 @@ import java.util.concurrent.atomic.AtomicLong
  * Owns one native OpenVPN 3 Core session. All methods are safe to call from a
  * background thread; native code serializes start/stop and joins the engine
  * worker before the session is destroyed.
+ *
+ * Locking:
+ * - [lifecycleLock] serializes operations that may join the native engine
+ *   worker or destroy the session ([connect], [respondToChallenge],
+ *   [disconnect], [close]).
+ * - [handleLock] only protects the handle value and short JNI calls that never
+ *   wait for the engine thread. Long joins are intentionally performed without
+ *   holding [handleLock], so an engine callback that reads stats/info can never
+ *   deadlock against a disconnect that is waiting for that same engine thread.
  */
 class NativeSession(private val callbacks: NativeCallbacks) : AutoCloseable {
     private val handle = AtomicLong(0L)
     private val closed = AtomicLong(0L)
+    private val handleLock = Any()
+    private val lifecycleLock = Any()
 
     init {
         if (!OpenVpnNative.isAvailable) {
@@ -33,23 +44,65 @@ class NativeSession(private val callbacks: NativeCallbacks) : AutoCloseable {
         blockUnusedFamilies: Boolean,
         strictCompression: Boolean = false,
     ): Boolean {
-        val current = handle.get()
-        if (current == 0L) return false
-        return OpenVpnNative.connect(
-            current,
-            config,
-            username.orEmpty(),
-            password.orEmpty(),
-            response.orEmpty(),
-            keyPassword.orEmpty(),
-            blockUnusedFamilies,
-            strictCompression,
-        )
+        val configBytes = config.toByteArray(Charsets.UTF_8)
+        val userBytes = username.orEmpty().toByteArray(Charsets.UTF_8)
+        val passwordBytes = password.orEmpty().toByteArray(Charsets.UTF_8)
+        val responseBytes = response.orEmpty().toByteArray(Charsets.UTF_8)
+        val keyPasswordBytes = keyPassword.orEmpty().toByteArray(Charsets.UTF_8)
+        return try {
+            synchronized(lifecycleLock) {
+                val current = synchronized(handleLock) { handle.get() }
+                if (current == 0L) {
+                    false
+                } else {
+                    OpenVpnNative.connect(
+                        current,
+                        configBytes,
+                        userBytes,
+                        passwordBytes,
+                        responseBytes,
+                        keyPasswordBytes,
+                        blockUnusedFamilies,
+                        strictCompression,
+                    )
+                }
+            }
+        } finally {
+            configBytes.fill(0.toByte())
+            userBytes.fill(0.toByte())
+            passwordBytes.fill(0.toByte())
+            responseBytes.fill(0.toByte())
+            keyPasswordBytes.fill(0.toByte())
+        }
     }
 
-    fun respondToChallenge(response: String): Boolean = synchronized(handleLock) {
-        val current = handle.get()
-        current != 0L && OpenVpnNative.respondToChallenge(current, response)
+    fun respondToChallenge(
+        response: String,
+        username: String?,
+        password: String?,
+        keyPassword: String?,
+    ): Boolean {
+        val responseBytes = response.toByteArray(Charsets.UTF_8)
+        val userBytes = username.orEmpty().toByteArray(Charsets.UTF_8)
+        val passwordBytes = password.orEmpty().toByteArray(Charsets.UTF_8)
+        val keyPasswordBytes = keyPassword.orEmpty().toByteArray(Charsets.UTF_8)
+        return try {
+            synchronized(lifecycleLock) {
+                val current = synchronized(handleLock) { handle.get() }
+                current != 0L && OpenVpnNative.respondToChallenge(
+                    current,
+                    responseBytes,
+                    userBytes,
+                    passwordBytes,
+                    keyPasswordBytes,
+                )
+            }
+        } finally {
+            responseBytes.fill(0.toByte())
+            userBytes.fill(0.toByte())
+            passwordBytes.fill(0.toByte())
+            keyPasswordBytes.fill(0.toByte())
+        }
     }
 
     fun reconnect(seconds: Int = 0): Boolean = synchronized(handleLock) {
@@ -57,40 +110,54 @@ class NativeSession(private val callbacks: NativeCallbacks) : AutoCloseable {
         current != 0L && OpenVpnNative.reconnect(current, seconds)
     }
 
-    /**
-     * Guards the native handle against [close] freeing it between the read and
-     * the JNI call. All short handle calls take this lock, so [close] waits for an
-     * in-flight stats/challenge/disconnect call before `destroySession` frees the
-     * native session. Engine callbacks never call back into NativeSession, so
-     * holding the lock across the destroy join cannot deadlock.
-     *
-     * `connect()` is intentionally not locked: it blocks for the duration of the
-     * session attempt and must not block `disconnect()`/`close()`. Destroying the
-     * session while `connect()` runs is handled by the native bridge, which stops
-     * and joins the engine worker before deleting the session.
-     */
-    private val handleLock = Any()
-
     fun resume(): Boolean = synchronized(handleLock) {
         val current = handle.get()
         current != 0L && OpenVpnNative.resume(current)
     }
 
-    fun disconnect() = synchronized(handleLock) {
-        val current = handle.get()
-        if (current != 0L) {
-            runCatching { OpenVpnNative.disconnect(current) }
+    /**
+     * Signals the native worker to stop without waiting for it to finish.
+     * Safe to call from the main thread during service destruction; the actual
+     * join happens later in [disconnect]/[close] on a background thread.
+     */
+    fun requestStop() {
+        synchronized(handleLock) {
+            val current = handle.get()
+            if (current != 0L) {
+                runCatching { OpenVpnNative.stop(current) }
+            }
+        }
+    }
+
+    fun disconnect() {
+        synchronized(lifecycleLock) {
+            val current = synchronized(handleLock) { handle.get() }
+            if (current != 0L) {
+                runCatching { OpenVpnNative.disconnect(current) }
+            }
         }
     }
 
     fun statsJson(): String? = synchronized(handleLock) {
         val current = handle.get()
-        if (current == 0L) null else runCatching { OpenVpnNative.getStats(current) }.getOrNull()
+        if (current == 0L) {
+            null
+        } else {
+            runCatching {
+                String(OpenVpnNative.getStats(current), Charsets.UTF_8)
+            }.getOrNull()
+        }
     }
 
     fun connectionInfoJson(): String? = synchronized(handleLock) {
         val current = handle.get()
-        if (current == 0L) null else runCatching { OpenVpnNative.getConnectionInfo(current) }.getOrNull()
+        if (current == 0L) {
+            null
+        } else {
+            runCatching {
+                String(OpenVpnNative.getConnectionInfo(current), Charsets.UTF_8)
+            }.getOrNull()
+        }
     }
 
     fun isRunning(): Boolean = synchronized(handleLock) {
@@ -100,8 +167,8 @@ class NativeSession(private val callbacks: NativeCallbacks) : AutoCloseable {
 
     override fun close() {
         if (closed.compareAndSet(0L, 1L)) {
-            synchronized(handleLock) {
-                val current = handle.getAndSet(0L)
+            synchronized(lifecycleLock) {
+                val current = synchronized(handleLock) { handle.getAndSet(0L) }
                 if (current != 0L) OpenVpnNative.destroySession(current)
             }
         }

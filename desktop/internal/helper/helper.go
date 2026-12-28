@@ -8,6 +8,7 @@ package helper
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -29,16 +30,56 @@ var StateDir = stateDir()
 
 // Main dispatches a helper subcommand and returns a process exit code.
 func Main(args []string, env []string) int {
+	// Under a setuid install the real uid is the caller and the environment is
+	// fully attacker-controlled. Drop it before anything can read os.Getenv.
+	if os.Getuid() > 0 && os.Geteuid() == 0 {
+		os.Clearenv()
+		env = nil
+	}
 	if len(args) == 0 {
 		usage()
 		return 2
 	}
 	envm := envMap(env)
-	switch args[0] {
+	cmd := args[0]
+	if callerIsUnprivileged(envm) {
+		// Never let an unprivileged caller influence privileged decisions
+		// through OPENVPN_DESKTOP_* variables (sudo env_keep, pkexec, ...).
+		for k := range envm {
+			if strings.HasPrefix(strings.ToUpper(k), "OPENVPN_DESKTOP_") {
+				delete(envm, k)
+				_ = os.Unsetenv(k)
+			}
+		}
+		if cmd != "run" && cmd != "doctor" && cmd != "version" && cmd != "--version" {
+			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: this command is only available when run directly as root")
+			return 2
+		}
+	}
+	if StateDir == "" && cmd != "version" && cmd != "--version" && cmd != "doctor" {
+		fmt.Fprintln(os.Stderr, "openvpn-desktop helper: this platform is not supported")
+		return 2
+	}
+	switch cmd {
 	case "run":
+		if len(args) == 2 && args[1] == "--cleanup" {
+			// Safe final-cleanup path reachable through the restricted sudo
+			// (`helper run *`) and pkexec rules: no config or code is run.
+			_ = RemoveKillSwitch()
+			_ = restoreResolvBackup()
+			restoreStaleDNS()
+			cleanupStaleSplits()
+			removeStaleSessions()
+			return 0
+		}
 		return runCommand(args[1:], envm)
 	case "dns-up":
-		if err := DNSUp(envm); err != nil {
+		policyPath, err := parsePolicyFlag(args[1:])
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "openvpn-desktop dns-up:", err)
+			return 2
+		}
+		if err := DNSUp(envm, policyPath); err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop dns-up:", err)
 			return 1
 		}
@@ -59,7 +100,11 @@ func Main(args []string, env []string) int {
 				ips = append(ips, s)
 			}
 		}
-		if err := InstallKillSwitch(ips, false); err != nil {
+		var allows []serverAllow
+		for _, ip := range ips {
+			allows = append(allows, serverAllow{IP: ip, Proto: "udp", Port: 1194})
+		}
+		if err := InstallKillSwitch(allows, false); err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop kill-switch-up:", err)
 			return 1
 		}
@@ -86,6 +131,34 @@ func Main(args []string, env []string) int {
 		usage()
 		return 2
 	}
+}
+
+// callerIsUnprivileged reports whether Main was invoked through sudo, pkexec
+// or a setuid bit by a non-root caller. Those callers may only start a
+// session or print diagnostics; install/uninstall and raw firewall/DNS
+// commands require a real root invocation.
+func callerIsUnprivileged(env map[string]string) bool {
+	if uid := os.Getuid(); uid > 0 {
+		return true
+	}
+	return strings.TrimSpace(env["SUDO_UID"]) != "" || strings.TrimSpace(env["PKEXEC_UID"]) != ""
+}
+
+// invokingUID returns the uid of the unprivileged caller that asked for a
+// session (sudo, pkexec or setuid), or 0 when the helper runs directly as
+// root.
+func invokingUID(env map[string]string) int {
+	for _, key := range []string{"SUDO_UID", "PKEXEC_UID"} {
+		if raw := strings.TrimSpace(env[key]); raw != "" {
+			if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+				return n
+			}
+		}
+	}
+	if uid := os.Getuid(); uid > 0 {
+		return uid
+	}
+	return 0
 }
 
 func usage() {
@@ -135,12 +208,17 @@ type runOptions struct {
 	perAppMode  string
 	perAppExec  []string
 	verb        int
+	exitOnEOF   bool
 }
 
 func parseRun(args []string) (runOptions, error) {
 	opt := runOptions{verb: 3, fullDNS: true}
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
+		if arg == "--exit-on-stdin-eof" {
+			opt.exitOnEOF = true
+			continue
+		}
 		var key, val string
 		if strings.HasPrefix(arg, "--") {
 			if eq := strings.IndexByte(arg, '='); eq >= 0 {
@@ -189,6 +267,8 @@ func parseRun(args []string) (runOptions, error) {
 				return opt, fmt.Errorf("invalid --verb %q", val)
 			}
 			opt.verb = n
+		case "--exit-on-stdin-eof":
+			opt.exitOnEOF = val == "" || val == "1" || strings.EqualFold(val, "true")
 		default:
 			return opt, fmt.Errorf("unknown option %q", key)
 		}
@@ -250,9 +330,18 @@ func runCommand(args []string, env map[string]string) int {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
 		return 1
 	}
+	ownerUID := invokingUID(env)
+	releaseLock, err := acquireSessionLock()
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
+		return 1
+	}
+	defer releaseLock()
 	removeStaleSessions()
+	// Only one session may run at a time, so any DNS state on disk is stale.
+	restoreStaleDNS()
 
-	raw, err := readBoundedRegular(opt.config, 4<<20)
+	raw, err := readBoundedRegular(opt.config, 4<<20, ownerUID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper: read config:", err)
 		return 1
@@ -269,13 +358,6 @@ func runCommand(args []string, env map[string]string) int {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", trust.Message)
 		return 1
 	}
-	clean = appendSetenv(clean,
-		"OPENVPN_DESKTOP_REQUIRE_DNS", boolFlag(opt.requireDNS),
-		"OPENVPN_DESKTOP_FALLBACK_DNS", opt.fallbackDNS,
-		"OPENVPN_DESKTOP_FULL_DNS", boolFlag(opt.fullDNS),
-		"OPENVPN_DESKTOP_KILL_SWITCH", boolFlag(opt.killSwitch),
-		"OPENVPN_DESKTOP_ALLOW_LAN", boolFlag(opt.allowLAN),
-	)
 	if len(removed) > 0 {
 		fmt.Fprintf(os.Stderr, "[openvpn-desktop] removed profile directives: %s\n", strings.Join(removed, ", "))
 	}
@@ -287,16 +369,31 @@ func runCommand(args []string, env map[string]string) int {
 	}
 	_ = secureDir(workDir)
 	defer os.RemoveAll(workDir)
+	policyPath := filepath.Join(workDir, "policy.json")
+	policy := dnsPolicy{
+		Version:     1,
+		RequireDNS:  opt.requireDNS,
+		FallbackDNS: dnspolicy.ParseFallback(opt.fallbackDNS),
+		FullDNS:     opt.fullDNS,
+	}
+	if err := writePolicyFile(policyPath, policy); err != nil {
+		fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
+		return 1
+	}
 
-	var serverIPs []string
+	var allows []serverAllow
 	if opt.killSwitch {
-		pinned, ips, err := pinRemoteHosts(clean)
+		pinned, _, err := pinRemoteHosts(clean)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: kill switch:", err)
 			return 1
 		}
 		clean = pinned
-		serverIPs = ips
+		allows = serverAllowList(clean)
+		if len(allows) == 0 {
+			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: kill switch: no server address could be resolved")
+			return 1
+		}
 	}
 
 	configPath := filepath.Join(workDir, "openvpn.conf")
@@ -306,7 +403,7 @@ func runCommand(args []string, env map[string]string) int {
 	}
 	credsPath := ""
 	if opt.credentials != "" {
-		data, err := readBoundedRegular(opt.credentials, 64<<10)
+		data, err := readBoundedRegular(opt.credentials, 64<<10, ownerUID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: credentials:", err)
 			return 1
@@ -319,7 +416,7 @@ func runCommand(args []string, env map[string]string) int {
 	}
 	keyPassPath := ""
 	if opt.keyPassword != "" {
-		data, err := readBoundedRegular(opt.keyPassword, 64<<10)
+		data, err := readBoundedRegular(opt.keyPassword, 64<<10, ownerUID)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: key password:", err)
 			return 1
@@ -331,7 +428,7 @@ func runCommand(args []string, env map[string]string) int {
 		}
 	}
 	mgmtPassPath := filepath.Join(workDir, "management.pass")
-	mgmtPass, err := readBoundedRegular(opt.mgmtPass, 4096)
+	mgmtPass, err := readBoundedRegular(opt.mgmtPass, 4096, ownerUID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper: management password:", err)
 		return 1
@@ -346,11 +443,12 @@ func runCommand(args []string, env map[string]string) int {
 		return 1
 	}
 	if opt.killSwitch {
-		if err := InstallKillSwitch(serverIPs, opt.perAppMode != "off"); err != nil {
+		if err := InstallKillSwitch(allows, opt.perAppMode != "off"); err != nil {
 			fmt.Fprintln(os.Stderr, "openvpn-desktop helper: could not install kill switch:", err)
 			return 1
 		}
-		defer RemoveKillSwitch()
+		// The table stays across in-session retries; kill-switch-down/cleanup
+		// removes it on the final disconnect.
 	}
 
 	openvpn, err := findOpenVPN()
@@ -375,7 +473,7 @@ func runCommand(args []string, env map[string]string) int {
 	// OpenVPN 2.7 otherwise runs its own DNS script, which would bypass the
 	// fail-closed policy. Windows uses --block-outside-dns instead.
 	argsOpenVPN = append(argsOpenVPN, dnsUpdownArgs()...)
-	argsOpenVPN = append(argsOpenVPN, platformRunArgs(self)...)
+	argsOpenVPN = append(argsOpenVPN, platformRunArgs(self, policyPath)...)
 	if credsPath != "" {
 		argsOpenVPN = append(argsOpenVPN, "--auth-user-pass", credsPath)
 	}
@@ -388,10 +486,13 @@ func runCommand(args []string, env map[string]string) int {
 	cmd.Env = minimalEnv(opt)
 	cmd.Stdout = os.Stdout
 	cmd.Stderr = os.Stderr
-	cmd.Stdin = os.Stdin
+	if !opt.exitOnEOF {
+		cmd.Stdin = os.Stdin
+	}
 	split, err := startSplit(splitSpec{
 		Mode:        opt.perAppMode,
 		Executables: opt.perAppExec,
+		UID:         ownerUID,
 	})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper: per-app split tunneling:", err)
@@ -416,6 +517,20 @@ func runCommand(args []string, env map[string]string) int {
 		}
 	}
 
+	waitCh := make(chan error, 1)
+	waitDone := make(chan struct{})
+	go func() {
+		err := cmd.Wait()
+		close(waitDone)
+		waitCh <- err
+	}()
+	if opt.exitOnEOF {
+		go func() {
+			_, _ = io.Copy(io.Discard, os.Stdin)
+			stopOpenVPN(cmd, opt.mgmtAddr, strings.TrimSpace(string(mgmtPass)), waitDone)
+		}()
+	}
+
 	sigCh := make(chan os.Signal, 8)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT, syscall.SIGHUP)
 	defer signal.Stop(sigCh)
@@ -431,9 +546,8 @@ func runCommand(args []string, env map[string]string) int {
 		}
 	}()
 
-	waitErr := cmd.Wait()
+	waitErr := <-waitCh
 	close(done)
-	_ = RemoveKillSwitch()
 	_ = restoreResolvBackup()
 	if waitErr != nil {
 		if exit, ok := waitErr.(*exec.ExitError); ok {
@@ -445,41 +559,18 @@ func runCommand(args []string, env map[string]string) int {
 	return 0
 }
 
-func appendSetenv(config string, kv ...string) string {
-	body := strings.TrimRight(config, "\r\n")
-	for i := 0; i+1 < len(kv); i += 2 {
-		if kv[i] == "" || kv[i+1] == "" {
-			continue
-		}
-		body += "\nsetenv " + kv[i] + " " + kv[i+1]
-	}
-	return body + "\n"
-}
-
 func stripManagedSetenv(config string) string {
-	names := []string{
-		"OPENVPN_DESKTOP_REQUIRE_DNS",
-		"OPENVPN_DESKTOP_FALLBACK_DNS",
-		"OPENVPN_DESKTOP_FULL_DNS",
-		"OPENVPN_DESKTOP_KILL_SWITCH",
-		"OPENVPN_DESKTOP_ALLOW_LAN",
-	}
 	lines := strings.Split(config, "\n")
 	out := make([]string, 0, len(lines))
 	for _, line := range lines {
-		t := strings.TrimSpace(line)
-		lower := strings.ToLower(t)
-		skip := false
-		for _, name := range names {
-			if strings.HasPrefix(lower, "setenv "+strings.ToLower(name)+" ") ||
-				strings.EqualFold(t, "setenv "+name) {
-				skip = true
-				break
+		fields := strings.Fields(strings.TrimSpace(line))
+		if len(fields) >= 2 && (strings.EqualFold(fields[0], "setenv") || strings.EqualFold(fields[0], "setenv-safe")) {
+			name := strings.ToUpper(fields[1])
+			if strings.HasPrefix(name, "OPENVPN_DESKTOP_") || strings.HasPrefix(name, "DESKTOP_") {
+				continue
 			}
 		}
-		if !skip {
-			out = append(out, line)
-		}
+		out = append(out, line)
 	}
 	return strings.Join(out, "\n")
 }
@@ -535,10 +626,13 @@ func pinRemoteHosts(config string) (string, []string, error) {
 }
 
 func ensureStateDir() error {
-	if err := os.MkdirAll(StateDir, 0o700); err != nil {
+	if StateDir == "" || !filepath.IsAbs(StateDir) {
+		return errors.New("this platform has no privileged state directory")
+	}
+	if err := ensureSecureStateDir(StateDir); err != nil {
 		return err
 	}
-	return secureDir(StateDir)
+	return nil
 }
 
 func removeStaleSessions() {
@@ -558,24 +652,83 @@ func removeStaleSessions() {
 	}
 }
 
-func readBoundedRegular(path string, max int64) ([]byte, error) {
-	st, err := os.Lstat(path)
+// readBoundedRegular opens path without following links, checks the opened
+// file's owner and mode, and reads from that same descriptor. allowedUID is
+// the invoking user's uid (0 for a direct root invocation); a file owned by
+// root or that user is accepted.
+func readBoundedRegular(path string, max int64, allowedUID int) ([]byte, error) {
+	return openBoundedRegular(path, max, allowedUID)
+}
+
+type dnsPolicy struct {
+	Version     int      `json:"version"`
+	RequireDNS  bool     `json:"requireDns"`
+	FallbackDNS []string `json:"fallbackDns,omitempty"`
+	FullDNS     bool     `json:"fullDns"`
+}
+
+func writePolicyFile(path string, p dnsPolicy) error {
+	data, err := json.MarshalIndent(p, "", "  ")
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if st.Mode()&os.ModeSymlink != 0 {
-		return nil, fmt.Errorf("%s is a symlink; refusing to follow a link as root", path)
+	data = append(data, '\n')
+	return writeFile(path, data, 0o600)
+}
+
+func readPolicyFile(path string) (dnsPolicy, error) {
+	var p dnsPolicy
+	if path == "" {
+		return p, errors.New("Require tunnel DNS policy file is missing: pass --policy <path>")
 	}
-	if !st.Mode().IsRegular() {
-		return nil, fmt.Errorf("%s is not a regular file", path)
+	allowedUID := 0
+	if uid := os.Getuid(); uid > 0 {
+		allowedUID = uid // allows non-root unit tests; the real hook runs as uid 0
 	}
-	if st.Size() > max {
-		return nil, fmt.Errorf("%s is larger than %d bytes", path, max)
+	data, err := readBoundedRegular(path, 64<<10, allowedUID)
+	if err != nil {
+		return p, fmt.Errorf("read policy file: %w", err)
 	}
-	if unsafeMode(st) {
-		return nil, fmt.Errorf("%s is writable by other users (mode %o); refusing to run it as root", path, st.Mode().Perm())
+	dec := json.NewDecoder(strings.NewReader(string(data)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&p); err != nil {
+		return p, fmt.Errorf("parse policy file: %w", err)
 	}
-	return os.ReadFile(path)
+	if p.Version != 1 {
+		return p, fmt.Errorf("unsupported policy file version %d", p.Version)
+	}
+	fallback := make([]string, 0, len(p.FallbackDNS))
+	for _, item := range p.FallbackDNS {
+		if strings.TrimSpace(item) == "" {
+			continue
+		}
+		if _, ok := dnspolicy.NormalizeServer(item); !ok {
+			return p, fmt.Errorf("invalid fallback DNS server %q in the policy file", item)
+		}
+		fallback = append(fallback, item)
+	}
+	p.FallbackDNS = fallback
+	return p, nil
+}
+
+func parsePolicyFlag(args []string) (string, error) {
+	path := ""
+	for i := 0; i < len(args); i++ {
+		if args[i] == "--policy" && i+1 < len(args) {
+			path = args[i+1]
+			i++
+			continue
+		}
+		if strings.HasPrefix(args[i], "--policy=") {
+			path = strings.TrimPrefix(args[i], "--policy=")
+			continue
+		}
+		return "", fmt.Errorf("unknown dns-up argument %q", args[i])
+	}
+	if strings.TrimSpace(path) == "" {
+		return "", errors.New("Require tunnel DNS policy file is missing: pass --policy <path>")
+	}
+	return path, nil
 }
 
 func writeFile(path string, data []byte, mode os.FileMode) error {

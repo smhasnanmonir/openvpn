@@ -38,10 +38,11 @@ helper builds OpenVPN's argv itself.
 
 - **Recommended:** a polkit action runs only
   `/usr/local/libexec/openvpn-desktop/openvpn-desktop-helper` through `pkexec`.
-  Authentication is required (`auth_admin_keep`).
-- **Alternative:** a sudoers rule allows `sudo -n` to run only that binary. This
-  is passwordless and grants every local user the right to invoke the helper;
-  use it only on single-user machines.
+  Authentication is required (`auth_admin`, not retained).
+- **Alternative:** a sudoers rule allows `sudo -n` to run only that binary's
+  `run` subcommand. This is passwordless and grants every local user the right
+  to start a connection; use it only on single-user machines. Unprivileged
+  callers may not use `install`, `uninstall`, `cleanup` or `kill-switch-*`.
 - **Discouraged:** setuid on the helper. It removes the authentication prompt
   entirely. The helper still sanitizes the profile and controls argv, but polkit
   or sudo is safer.
@@ -135,11 +136,13 @@ is why polkit/sudo (with authentication) is preferred over setuid.
 
 ## Server authentication
 
-- A profile must contain a CA certificate (`<ca>` or `ca`) or a legacy
-  `tls-remote` subject pin. Otherwise import fails and connect is refused again.
-- `remote-cert-tls server` is appended when a CA-based profile does not already
-  constrain server usage (`remote-cert-tls`, `remote-cert-eku`,
-  `remote-cert-ku`, `tls-remote`, `verify-x509-name`, `peer-fingerprint`).
+- A profile must contain a CA certificate (`<ca>` or `ca`). Otherwise import
+  fails and connect is refused again. Legacy `tls-remote` is rejected and does
+  not count as a trust anchor.
+- `remote-cert-tls server` is always enforced: existing `remote-cert-tls`,
+  `remote-cert-ku` and `remote-cert-eku` lines are replaced and the server
+  constraint is appended. A non-empty `verify-x509-name` is kept; an empty one
+  is rejected.
 - A `peer-fingerprint`-only profile is refused. The Android client refuses it
   because its mbedTLS core ignores pins; the desktop keeps the same policy so a
   profile is treated the same way on both platforms. A profile with a CA and a
@@ -241,10 +244,11 @@ non-zero exit and an explanatory message.
     binary and refuses a user-owned Homebrew binary, so a compromised login
     account cannot replace the daemon's executable.
   - Linux: root-owned fixed directories (see above).
-- Windows DNS uses the TAP-Windows6 driver plus
-  `--windows-driver tap --block-outside-dns --register-dns`; a Wintun-only setup may block non-tunnel
-  DNS without applying pushed resolvers. Prefer TAP for DNS.
-- macOS DNS uses `networksetup` on the primary network service, saving and
+- Windows DNS relies on OpenVPN's `--block-outside-dns` with the driver
+  selected by the helper (see `internal/helper/platform_windows.go`). This
+  blocks ordinary DNS outside the tunnel but does not cover DNS-over-HTTPS
+  (DoH), LLMNR or mDNS.
+- macOS DNS uses `networksetup` on the active network service(s), saving and
   restoring the previous resolvers/search domains. `networksetup` is per
   service, so split-domain DNS is approximate; full-tunnel DNS is reliable.
 - Kill switch and per-app split tunneling are **Linux-only**. The GUI hides them
@@ -254,9 +258,13 @@ non-zero exit and an explanatory message.
   `osascript` administrator approval or `pkexec`; the helper then copies itself
   to a privileged location and writes the token files. Windows upgrades stop
   the old service and recreate it with the new binary.
-- Signed updates use an Ed25519 key pair: the public key is built into the app,
-  the private key lives only in CI secrets. Installed apps reject unsigned
-  manifests/archives.
+- Updates use an Ed25519 key pair: the public key is built into the app, the
+  private key lives only in CI secrets. The signature covers the archive
+  (SHA-256) or delta digest only; the manifest's version, URL and target are
+  not signed by MyGo 0.9.x. Installed apps still require a valid archive
+  signature, but a compromised or replayed update feed could present an older
+  signed archive under a higher manifest version. Keep the release feed and
+  GitHub release permissions trusted; this is a known upstream limitation.
 - Code signing/notarization is configured in the release workflow: Authenticode
   for the Windows GUI/helper/installer and Developer ID + notarization for the
   macOS app/helper. A public release must not ship unsigned binaries.
@@ -329,16 +337,20 @@ optional requests exist besides the VPN:
   redirect is the portal signal), and is disabled by clearing/disable the
   setting.
 
-Start at login writes an XDG autostart entry only. By default the app opens
-locked and `--autoconnect` connects only after the user unlocks the vault.
+Start at login writes an XDG autostart entry (Linux), a per-user `Run` value
+(Windows) or a LaunchAgent (macOS). By default the app opens locked (and
+minimized to the tray when one is available) and `--autoconnect` connects only
+after the user unlocks the vault. `OPENVPN_DESKTOP_AUTOCONNECT` and
+`OPENVPN_DESKTOP_PASSPHRASE` are honored only by builds with the `testenv`
+build tag; release builds ignore them.
 
-The unlock screen offers **Remember on this device**, which is checked by
-default and can be unticked; `--autoconnect` then needs no prompt. It stores the
-master password in the system credential store: DPAPI (bound to the Windows
-user) on Windows, the login keyring through `secret-tool` on Linux. Nothing is
-stored in plaintext, and **Forget saved password** in Settings removes it.
-macOS has no storing path: the keychain tool only accepts a password as an
-argument, which would expose it in the process list.
+The unlock screen offers **Remember on this device**, which is **off by
+default** (opt-in). When enabled, it stores the master password in the system
+credential store: DPAPI (bound to the Windows user) on Windows, the login
+keyring through `secret-tool` on Linux. Nothing is stored in plaintext, and
+**Forget saved password** in Settings removes it. macOS has no storing path:
+the keychain tool only accepts a password as an argument, which would expose it
+in the process list.
 
 Understand the tradeoff: a remembered password protects against a stolen disk or
 backup, not against malware or another process running as the same user. Do not
@@ -356,12 +368,18 @@ extend this to a plaintext file, an exported key or a build-time default.
 - DNS application depends on the host's resolver manager. In a container,
   network namespace or unusual distribution, fail-closed may stop a connection
   that would otherwise work; that is intentional and the error explains it.
-- Per-app split tunneling and the nftables kill switch are Linux-only.
+- Per-app split tunneling and the nftables kill switch are Linux-only; macOS
+  has no pf-based kill switch and there is no Linux daemon or headless mode.
 - Real Windows/macOS tunnel verification, code signing and notarization remain
   release/manual steps; this Linux host can only cross-compile and unit-test
   those wrappers.
-- Windows DNS depends on TAP-Windows6; macOS `networksetup` DNS is per network
-  service rather than per tunnel.
+- Windows **Require tunnel DNS** relies on `--block-outside-dns` with the driver
+  selected by the helper (see `internal/helper/platform_windows.go`) and does
+  not cover DoH, LLMNR or mDNS. macOS `networksetup` DNS is per network service
+  rather than per tunnel.
+- Update manifests are not signed: the Ed25519 signature covers the archive or
+  delta digest, not the manifest version/URL/target. A compromised feed could
+  replay an older signed archive under a newer version label.
 - Captive-portal detection is heuristic (a probe response); a portal that
   proxies traffic without redirecting or returning a page can be missed.
 - Start-at-login opens the app locked; it cannot connect before the vault is

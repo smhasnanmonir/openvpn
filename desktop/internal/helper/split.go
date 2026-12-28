@@ -5,6 +5,8 @@ type splitSpec struct {
 	Mode        string
 	Executables []string
 	OpenVPNPID  int
+	// UID is the invoking user's uid; only that user's processes are moved.
+	UID int
 }
 
 // splitController stops the per-app rules and monitoring.

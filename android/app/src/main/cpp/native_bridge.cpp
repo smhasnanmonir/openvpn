@@ -5,16 +5,19 @@
 // core callbacks and the small Kotlin interface in nativevpn/NativeCallbacks.kt.
 
 #include <jni.h>
+#include <pthread.h>
 
 #include <algorithm>
 #include <atomic>
 #include <cctype>
-#include <stdexcept>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <cstdlib>
 #include <memory>
 #include <mutex>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -26,21 +29,80 @@
 
 namespace {
 
-std::string to_std(JNIEnv *env, jstring value)
+// A JavaVM is valid for the process lifetime; the pointer is set once in
+// JNI_OnLoad before any callback thread can attach.
+std::atomic<JavaVM *> g_vm{nullptr};
+pthread_key_t g_callback_thread_key;
+std::atomic<bool> g_callback_thread_key_created{false};
+
+// Threads attached lazily by env_for_callback() (for example Core's internal
+// helper threads) must detach before they exit. The pthread key destructor runs
+// on thread exit and detaches only threads that we attached.
+void detach_callback_thread(void *)
 {
-    if (value == nullptr)
+    JavaVM *vm = g_vm.load();
+    if (vm == nullptr)
+        return;
+    JNIEnv *env = nullptr;
+    if (vm->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_OK)
+        vm->DetachCurrentThread();
+}
+
+// Volatile overwrite followed by a release of the heap buffer. Used for
+// credentials and other secret material held in std::string.
+void secure_wipe(std::string &value)
+{
+    if (!value.empty())
+    {
+        volatile char *p = value.data();
+        for (std::size_t i = 0; i < value.size(); ++i)
+            p[i] = 0;
+    }
+    value.clear();
+    std::string().swap(value);
+}
+
+std::string bytes_to_std(JNIEnv *env, jbyteArray value)
+{
+    if (env == nullptr || value == nullptr)
         return {};
-    const char *chars = env->GetStringUTFChars(value, nullptr);
-    if (chars == nullptr)
+    const jsize len = env->GetArrayLength(value);
+    if (len <= 0)
         return {};
-    std::string out(chars);
-    env->ReleaseStringUTFChars(value, chars);
+    std::string out(static_cast<std::size_t>(len), '\0');
+    env->GetByteArrayRegion(value, 0, len, reinterpret_cast<jbyte *>(&out[0]));
+    if (env->ExceptionCheck())
+    {
+        env->ExceptionClear();
+        secure_wipe(out);
+        return {};
+    }
     return out;
 }
 
-jstring to_java(JNIEnv *env, const std::string &value)
+jbyteArray bytes_to_java(JNIEnv *env, const std::string &value)
 {
-    return env->NewStringUTF(value.c_str());
+    if (env == nullptr)
+        return nullptr;
+    const std::size_t raw_len = std::min<std::size_t>(value.size(), 0x7fffffffU);
+    const jsize len = static_cast<jsize>(raw_len);
+    jbyteArray out = env->NewByteArray(len);
+    if (out == nullptr)
+    {
+        env->ExceptionClear();
+        return nullptr;
+    }
+    if (len > 0)
+    {
+        env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte *>(value.data()));
+        if (env->ExceptionCheck())
+        {
+            env->ExceptionClear();
+            env->DeleteLocalRef(out);
+            return nullptr;
+        }
+    }
+    return out;
 }
 
 std::string lower_ascii(std::string value)
@@ -50,19 +112,19 @@ std::string lower_ascii(std::string value)
     return value;
 }
 
-// Never let a log line carrying credentials or key material reach Kotlin.
-std::string sanitize_log(const std::string &line)
+bool contains_sensitive_marker(const std::string &lower)
 {
-    const std::string lower = lower_ascii(line);
     // Must stay in sync with LogSanitizer.markers in
     // app/src/main/java/com/smhasnan/openvpn/util/LogSanitizer.kt
-    // (audit 2026-11-12, finding 2: both lists change together).
+    // (audit 2026-11-12, finding 2 and review 2026-12-28 A14/A23: both lists
+    // change together).
     static const char *const markers[] = {
         "password",
         "passphrase",
         "private key",
         "begin certificate",
         "begin rsa private",
+        "-----begin",
         "auth-token",
         "auth_token",
         "session_id",
@@ -72,12 +134,28 @@ std::string sanitize_log(const std::string &line)
         "auth-user-pass",
         "proxy-user-pass",
         "proxy-password",
+        // Static/tls-crypt key material and inline key blocks.
+        "static key",
+        "tls-crypt-v2",
+        "<tls-auth>",
+        "<tls-crypt>",
+        "<key>",
+        // Dynamic challenge CRV1 cookie (state ID + encoded username).
+        "crv1",
     };
     for (const char *marker : markers)
     {
         if (lower.find(marker) != std::string::npos)
-            return "[redacted: sensitive log line]";
+            return true;
     }
+    return false;
+}
+
+// Never let a log line carrying credentials or key material reach Kotlin.
+std::string sanitize_log(const std::string &line)
+{
+    if (contains_sensitive_marker(lower_ascii(line)))
+        return "[redacted: sensitive log line]";
     if (line.size() > 2048)
         return line.substr(0, 2048) + "...[truncated]";
     return line;
@@ -85,6 +163,8 @@ std::string sanitize_log(const std::string &line)
 
 std::string sanitize_error(const std::string &message)
 {
+    if (contains_sensitive_marker(lower_ascii(message)))
+        return "[redacted: sensitive error]";
     std::string out = message;
     if (out.size() > 1024)
         out = out.substr(0, 1024) + "...[truncated]";
@@ -146,27 +226,113 @@ bool callback_exception(JNIEnv *env)
     return false;
 }
 
+void wipe_provide_creds(openvpn::ClientAPI::ProvideCreds &creds)
+{
+    secure_wipe(creds.username);
+    secure_wipe(creds.password);
+    secure_wipe(creds.http_proxy_user);
+    secure_wipe(creds.http_proxy_pass);
+    secure_wipe(creds.response);
+    secure_wipe(creds.dynamicChallengeCookie);
+}
+
+void wipe_stack_credentials(std::string &config,
+                            std::string &username,
+                            std::string &password,
+                            std::string &response,
+                            std::string &key_password,
+                            std::string &dynamic_cookie)
+{
+    secure_wipe(config);
+    secure_wipe(username);
+    secure_wipe(password);
+    secure_wipe(response);
+    secure_wipe(key_password);
+    secure_wipe(dynamic_cookie);
+}
+
+struct ProvideCredsWiper
+{
+    openvpn::ClientAPI::ProvideCreds &creds;
+    explicit ProvideCredsWiper(openvpn::ClientAPI::ProvideCreds &value)
+        : creds(value)
+    {
+    }
+    ~ProvideCredsWiper()
+    {
+        wipe_provide_creds(creds);
+    }
+};
+
+struct ConfigWiper
+{
+    openvpn::ClientAPI::Config &cfg;
+    explicit ConfigWiper(openvpn::ClientAPI::Config &value)
+        : cfg(value)
+    {
+    }
+    ~ConfigWiper()
+    {
+        secure_wipe(cfg.content);
+        secure_wipe(cfg.privateKeyPassword);
+    }
+};
+
 class JniSession final : public monirvpn::EngineCallbacks
 {
   public:
     JniSession(JNIEnv *env, jobject callbacks)
-        : callbacks_(env->NewGlobalRef(callbacks))
     {
+        if (env == nullptr || callbacks == nullptr)
+            throw std::runtime_error("Invalid callback object");
         env->GetJavaVM(&vm_);
+        if (vm_ != nullptr)
+            g_vm.store(vm_);
+        jobject global = env->NewGlobalRef(callbacks);
+        if (global == nullptr)
+            throw std::runtime_error("Could not create callback global reference");
+        callbacks_ = global;
         jclass cls = env->GetObjectClass(callbacks);
-        event_mid_ = env->GetMethodID(cls, "onEngineEvent", "(Ljava/lang/String;Ljava/lang/String;ZZ)V");
-        log_mid_ = env->GetMethodID(cls, "onEngineLog", "(Ljava/lang/String;)V");
-        tun_mid_ = env->GetMethodID(cls, "onTunEstablish", "(Ljava/lang/String;)I");
-        protect_mid_ = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
-        challenge_mid_ = env->GetMethodID(cls, "onChallenge", "(Ljava/lang/String;ZZLjava/lang/String;)V");
-        env->DeleteLocalRef(cls);
-        if (callback_exception(env))
+        if (cls == nullptr)
+        {
+            callback_exception(env);
+            env->DeleteGlobalRef(callbacks_);
+            callbacks_ = nullptr;
             throw std::runtime_error("NativeCallbacks has an incompatible signature");
+        }
+        auto fail_constructor = [&]() {
+            callback_exception(env);
+            env->DeleteLocalRef(cls);
+            env->DeleteGlobalRef(callbacks_);
+            callbacks_ = nullptr;
+            throw std::runtime_error("NativeCallbacks has an incompatible signature");
+        };
+        event_mid_ = env->GetMethodID(cls, "onEngineEvent", "([B[BZZ)V");
+        if (event_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        log_mid_ = env->GetMethodID(cls, "onEngineLog", "([B)V");
+        if (log_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        tun_mid_ = env->GetMethodID(cls, "onTunEstablish", "([B)I");
+        if (tun_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        protect_mid_ = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
+        if (protect_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        challenge_mid_ = env->GetMethodID(cls, "onChallenge", "([BZZ[B)V");
+        if (challenge_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        env->DeleteLocalRef(cls);
     }
 
     ~JniSession() override
     {
+        terminal_stop_.store(true);
         disconnect();
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            secure_wipe(config_);
+        }
         JNIEnv *env = nullptr;
         bool attached = false;
         if (vm_ != nullptr)
@@ -194,7 +360,7 @@ class JniSession final : public monirvpn::EngineCallbacks
                  bool strict_compression)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (running_)
+        if (running_ || terminal_stop_.load())
             return false;
         if (thread_.joinable())
             thread_.join();
@@ -210,41 +376,89 @@ class JniSession final : public monirvpn::EngineCallbacks
         return start_locked();
     }
 
+    // Non-blocking stop signal for the main thread. The worker is joined later
+    // by disconnect()/the destructor on a background thread.
+    void request_stop()
+    {
+        std::shared_ptr<monirvpn::OvpnClient> client;
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            terminal_stop_.store(true);
+            stop_requested_.store(true);
+            client = client_;
+        }
+        if (client)
+            client->stop();
+    }
+
     void disconnect()
     {
         std::shared_ptr<monirvpn::OvpnClient> client;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            stop_requested_.store(true);
             client = client_;
         }
-        if (client)
-            client->stop();
+        // OpenVPNClient::stop() is a no-op until Core enables foreign-thread
+        // stop access near the end of connect_setup(). Keep signalling while
+        // the worker is still running so a stop that arrives in that window is
+        // not lost (and the join below cannot hang forever).
+        while (running_.load())
+        {
+            if (client)
+                client->stop();
+            std::unique_lock<std::mutex> lock(done_mutex_);
+            done_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]
+                              { return !running_.load(); });
+        }
         if (thread_.joinable())
             thread_.join();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             client_.reset();
-            running_ = false;
+            {
+                std::lock_guard<std::mutex> done_lock(done_mutex_);
+                running_ = false;
+            }
+            wipe_credentials_locked();
         }
     }
 
-    bool respond_to_challenge(const std::string &response)
+    bool respond_to_challenge(const std::string &response,
+                              const std::string &username,
+                              const std::string &password,
+                              const std::string &key_password)
     {
+        if (terminal_stop_.load())
+            return false;
+        std::string cookie;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (client_)
-                dynamic_cookie_ = client_->dynamic_challenge_cookie();
+            {
+                cookie = client_->dynamic_challenge_cookie();
+                // The cookie is a secret (CRV1 state ID + encoded username):
+                // clear it from the old client immediately after copying it.
+                client_->clear_dynamic_challenge_cookie();
+            }
         }
+        // The stored credentials were wiped after the previous provide_creds;
+        // the challenge response path receives them again from the service.
         disconnect();
+        bool started = false;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            username_ = username;
+            password_ = password;
+            key_password_ = key_password;
             response_ = response;
+            dynamic_cookie_ = cookie;
             dynamic_challenge_pending_ = false;
+            if (!running_)
+                started = start_locked();
         }
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (running_)
-            return false;
-        return start_locked();
+        secure_wipe(cookie);
+        return started;
     }
 
     bool reconnect(int seconds)
@@ -348,25 +562,31 @@ class JniSession final : public monirvpn::EngineCallbacks
     // EngineCallbacks
     void on_event(const std::string &name, const std::string &info, bool error, bool fatal) override
     {
-        if (name == "DYNAMIC_CHALLENGE")
-            dynamic_challenge_pending_ = true;
-        std::string safe_info = name == "DYNAMIC_CHALLENGE" ? info : sanitize_error(info);
+        std::string safe_info;
         if (name == "DYNAMIC_CHALLENGE")
         {
+            dynamic_challenge_pending_ = true;
+            // The raw info is the CRV1 cookie (state ID and encoded username).
+            // Only the human-readable challenge prompt crosses to Kotlin.
             openvpn::ClientAPI::DynamicChallenge challenge;
             if (openvpn::ClientAPI::OpenVPNClientHelper::parse_dynamic_challenge(info, challenge))
                 safe_info = challenge.challenge;
-            else
-                safe_info.clear();
+        }
+        else
+        {
+            safe_info = sanitize_error(info);
         }
         JNIEnv *env = env_for_callback();
         if (env == nullptr || callbacks_ == nullptr || event_mid_ == nullptr)
             return;
-        jstring jname = to_java(env, name);
-        jstring jinfo = to_java(env, safe_info);
-        env->CallVoidMethod(callbacks_, event_mid_, jname, jinfo, static_cast<jboolean>(error), static_cast<jboolean>(fatal));
-        env->DeleteLocalRef(jname);
-        env->DeleteLocalRef(jinfo);
+        jbyteArray jname = bytes_to_java(env, name);
+        jbyteArray jinfo = bytes_to_java(env, safe_info);
+        if (jname != nullptr && jinfo != nullptr)
+            env->CallVoidMethod(callbacks_, event_mid_, jname, jinfo, static_cast<jboolean>(error), static_cast<jboolean>(fatal));
+        if (jname != nullptr)
+            env->DeleteLocalRef(jname);
+        if (jinfo != nullptr)
+            env->DeleteLocalRef(jinfo);
         callback_exception(env);
     }
 
@@ -376,9 +596,11 @@ class JniSession final : public monirvpn::EngineCallbacks
         if (env == nullptr || callbacks_ == nullptr || log_mid_ == nullptr)
             return;
         const std::string safe = sanitize_log(line);
-        jstring jline = to_java(env, safe);
-        env->CallVoidMethod(callbacks_, log_mid_, jline);
-        env->DeleteLocalRef(jline);
+        jbyteArray jline = bytes_to_java(env, safe);
+        if (jline != nullptr)
+            env->CallVoidMethod(callbacks_, log_mid_, jline);
+        if (jline != nullptr)
+            env->DeleteLocalRef(jline);
         callback_exception(env);
     }
 
@@ -400,7 +622,9 @@ class JniSession final : public monirvpn::EngineCallbacks
         JNIEnv *env = env_for_callback();
         if (env == nullptr || callbacks_ == nullptr || tun_mid_ == nullptr)
             return -1;
-        jstring jjson = to_java(env, config_json);
+        jbyteArray jjson = bytes_to_java(env, config_json);
+        if (jjson == nullptr)
+            return -1;
         const jint fd = env->CallIntMethod(callbacks_, tun_mid_, jjson);
         env->DeleteLocalRef(jjson);
         if (callback_exception(env))
@@ -413,31 +637,67 @@ class JniSession final : public monirvpn::EngineCallbacks
                       bool response_required,
                       const std::string &state_id) override
     {
+        (void)state_id;
         JNIEnv *env = env_for_callback();
         if (env == nullptr || callbacks_ == nullptr || challenge_mid_ == nullptr)
             return;
-        jstring jchallenge = to_java(env, challenge);
-        jstring jstate = to_java(env, state_id);
-        env->CallVoidMethod(callbacks_,
-                            challenge_mid_,
-                            jchallenge,
-                            static_cast<jboolean>(echo),
-                            static_cast<jboolean>(response_required),
-                            jstate);
-        env->DeleteLocalRef(jchallenge);
-        env->DeleteLocalRef(jstate);
+        jbyteArray jchallenge = bytes_to_java(env, challenge);
+        // The state ID comes from the CRV1 cookie and is never needed by
+        // Kotlin; keep it from crossing JNI.
+        jbyteArray jstate = bytes_to_java(env, std::string());
+        if (jchallenge != nullptr && jstate != nullptr)
+            env->CallVoidMethod(callbacks_,
+                                challenge_mid_,
+                                jchallenge,
+                                static_cast<jboolean>(echo),
+                                static_cast<jboolean>(response_required),
+                                jstate);
+        if (jchallenge != nullptr)
+            env->DeleteLocalRef(jchallenge);
+        if (jstate != nullptr)
+            env->DeleteLocalRef(jstate);
         callback_exception(env);
     }
 
   private:
     bool start_locked()
     {
+        // A terminal stop (service destruction/request_stop or destructor) is
+        // permanent: never start another worker after it.
+        if (terminal_stop_.load())
+            return false;
         client_ = std::make_shared<monirvpn::OvpnClient>(this);
         client_->set_block_unused_families(block_unused_families_);
-        running_ = true;
-        thread_ = std::thread([this]()
-                              { run(); });
+        stop_requested_.store(false);
+        {
+            std::lock_guard<std::mutex> done_lock(done_mutex_);
+            running_ = true;
+        }
+        try
+        {
+            thread_ = std::thread([this]()
+                                  { run(); });
+        }
+        catch (...)
+        {
+            {
+                std::lock_guard<std::mutex> done_lock(done_mutex_);
+                running_ = false;
+            }
+            done_cv_.notify_all();
+            client_.reset();
+            throw;
+        }
         return true;
+    }
+
+    void wipe_credentials_locked()
+    {
+        secure_wipe(username_);
+        secure_wipe(password_);
+        secure_wipe(response_);
+        secure_wipe(key_password_);
+        secure_wipe(dynamic_cookie_);
     }
 
     void run()
@@ -446,8 +706,8 @@ class JniSession final : public monirvpn::EngineCallbacks
         bool attached = false;
         if (vm_ != nullptr && vm_->GetEnv(reinterpret_cast<void **>(&env), JNI_VERSION_1_6) == JNI_EDETACHED)
         {
-            vm_->AttachCurrentThread(&env, nullptr);
-            attached = true;
+            if (vm_->AttachCurrentThread(&env, nullptr) == JNI_OK)
+                attached = true;
         }
 
         std::shared_ptr<monirvpn::OvpnClient> client;
@@ -468,73 +728,117 @@ class JniSession final : public monirvpn::EngineCallbacks
             key_password = key_password_;
             dynamic_cookie = dynamic_cookie_;
             strict_compression = strict_compression_;
+            // Credentials are needed only on this stack for provide_creds, so
+            // do not keep a second plaintext copy in the session object while
+            // the connection is running. A challenge response supplies them
+            // again through respond_to_challenge().
+            wipe_credentials_locked();
         }
 
         if (client)
         {
-            openvpn::ClientAPI::Config cfg;
-            cfg.content = config;
-            cfg.guiVersion = "OpenVPNClient Android 1.0.0";
-            cfg.info = true;
-            cfg.echo = true;
-            cfg.autologinSessions = true;
-            cfg.retryOnAuthFailed = false;
-            cfg.tunPersist = false;
-            cfg.clockTickMS = 0;
-            cfg.connTimeout = 60;
-            // Compatibility: some providers push asymmetric (server -> client)
-            // LZO compression. Core's default ("no") tears the session down with
-            // COMPRESS_ERROR right after CONNECTED; "asym" accepts exactly that
-            // legacy server-side mode while still refusing symmetric compression.
-            // Strict policy (#19) keeps "no": the generated core patch then fails
-            // the connection with a clear error when a server pushes a real
-            // compressor instead of silently degrading to asymmetric mode.
-            cfg.compressionMode = strict_compression ? "no" : "asym";
-            cfg.privateKeyPassword = key_password;
-            cfg.googleDnsFallback = false;
-            cfg.synchronousDnsLookup = false;
-            cfg.enableRouteEmulation = true;
-
-            openvpn::ClientAPI::ProvideCreds creds;
-            creds.username = username;
-            creds.password = password;
-            creds.response = response;
-            creds.dynamicChallengeCookie = dynamic_cookie;
-
             openvpn::ClientAPI::Status status;
-            try
+            if (!stop_requested_.load())
             {
-                const auto eval = client->eval_config(cfg);
-                if (eval.error)
+                openvpn::ClientAPI::Config cfg;
+                ConfigWiper cfg_wiper{cfg};
+                cfg.content = config;
+                cfg.guiVersion = "OpenVPNClient Android 1.0.0";
+                cfg.info = true;
+                cfg.echo = true;
+                cfg.autologinSessions = true;
+                cfg.retryOnAuthFailed = false;
+                // Keep the Android TUN interface (and its routes/DNS) up across
+                // Core's internal reconnects and PAUSE/RESUME cycles. Core reuses
+                // the persisted descriptor when the captured tun options are
+                // equal and calls tun_builder_establish() again otherwise, so
+                // Android atomically replaces the interface. The final
+                // disconnect closes the fd and tears the interface down.
+                cfg.tunPersist = true;
+                cfg.clockTickMS = 0;
+                cfg.connTimeout = 60;
+                // Android TLS floor: never negotiate below TLS 1.2. Core only
+                // raises the floor (it will not lower a stricter profile value,
+                // e.g. tls-version-min 1.3). Core's override keyword is
+                // "tls_1_2", not "1.2".
+                cfg.tlsVersionMinOverride = "tls_1_2";
+                // Compatibility: some providers push asymmetric (server -> client)
+                // LZO compression. Core's default ("no") tears the session down with
+                // COMPRESS_ERROR right after CONNECTED; "asym" accepts exactly that
+                // legacy server-side mode while still refusing symmetric compression.
+                // Strict policy (#19) keeps "no": the generated core patch then fails
+                // the connection with a clear error when a server pushes a real
+                // compressor instead of silently degrading to asymmetric mode.
+                cfg.compressionMode = strict_compression ? "no" : "asym";
+                cfg.privateKeyPassword = key_password;
+                cfg.googleDnsFallback = false;
+                cfg.synchronousDnsLookup = false;
+                cfg.enableRouteEmulation = true;
+
+                try
                 {
-                    on_event("PROFILE_REJECTED", eval.message, true, true);
-                    status.error = true;
-                    status.message = eval.message;
-                }
-                else
-                {
-                    const auto creds_status = client->provide_creds(creds);
-                    if (creds_status.error)
+                    const auto eval = client->eval_config(cfg);
+                    secure_wipe(cfg.content);
+                    secure_wipe(cfg.privateKeyPassword);
+                    // eval_config has copied the parsed options into Core; the
+                    // raw profile text is no longer needed on this stack.
+                    secure_wipe(config);
+                    if (eval.error)
                     {
-                        on_event("CREDENTIALS_REJECTED", creds_status.message, true, true);
-                        status = creds_status;
+                        wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
+                        on_event("PROFILE_REJECTED", eval.message, true, true);
+                        status.error = true;
+                        status.message = eval.message;
+                    }
+                    else if (stop_requested_.load())
+                    {
+                        // Stop arrived before credentials were handed to Core.
+                        wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
                     }
                     else
                     {
-                        status = client->connect();
+                        openvpn::ClientAPI::ProvideCreds creds;
+                        ProvideCredsWiper creds_wiper{creds};
+                        creds.username = username;
+                        creds.password = password;
+                        creds.response = response;
+                        creds.dynamicChallengeCookie = dynamic_cookie;
+                        const auto creds_status = client->provide_creds(creds);
+                        wipe_provide_creds(creds);
+                        // Core now owns the only copy needed for the session.
+                        // Wipe the stack copies before connect() blocks.
+                        wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
+                        if (creds_status.error)
+                        {
+                            on_event("CREDENTIALS_REJECTED", creds_status.message, true, true);
+                            status = creds_status;
+                        }
+                        else if (stop_requested_.load())
+                        {
+                            // Stop arrived while credentials were being provided.
+                        }
+                        else
+                        {
+                            status = client->connect();
+                        }
                     }
                 }
+                catch (const std::exception &e)
+                {
+                    wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
+                    status.error = true;
+                    status.message = e.what();
+                }
+                catch (...)
+                {
+                    wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
+                    status.error = true;
+                    status.message = "Unknown native engine failure";
+                }
             }
-            catch (const std::exception &e)
-            {
-                status.error = true;
-                status.message = e.what();
-            }
-            catch (...)
-            {
-                status.error = true;
-                status.message = "Unknown native engine failure";
-            }
+
+            // Idempotent: normally already wiped before connect() blocked.
+            wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
 
             // A dynamic challenge intentionally ends the blocking connect() call.
             // Keep the session object alive so the app can supply the response and
@@ -543,8 +847,16 @@ class JniSession final : public monirvpn::EngineCallbacks
             if (!challenge_pending)
                 on_event("SESSION_FINISHED", status.message, status.error, false);
         }
+        else
+        {
+            wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
+        }
 
-        running_ = false;
+        {
+            std::lock_guard<std::mutex> done_lock(done_mutex_);
+            running_ = false;
+        }
+        done_cv_.notify_all();
         if (attached && vm_ != nullptr)
             vm_->DetachCurrentThread();
     }
@@ -559,6 +871,12 @@ class JniSession final : public monirvpn::EngineCallbacks
         {
             if (vm_->AttachCurrentThread(&env, nullptr) != JNI_OK)
                 return nullptr;
+            if (g_callback_thread_key_created.load())
+                pthread_setspecific(g_callback_thread_key, reinterpret_cast<void *>(1));
+        }
+        else if (result != JNI_OK)
+        {
+            return nullptr;
         }
         return env;
     }
@@ -572,9 +890,13 @@ class JniSession final : public monirvpn::EngineCallbacks
     jmethodID challenge_mid_ = nullptr;
 
     mutable std::mutex mutex_;
+    std::mutex done_mutex_;
+    std::condition_variable done_cv_;
     std::shared_ptr<monirvpn::OvpnClient> client_;
     std::thread thread_;
     std::atomic<bool> running_{false};
+    std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> terminal_stop_{false};
     std::atomic<bool> dynamic_challenge_pending_{false};
     std::string config_;
     std::string username_;
@@ -652,32 +974,38 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_destroySession(JNIEnv *, jobje
     delete from_handle(handle);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_evalConfig(JNIEnv *env, jobject, jstring config)
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_evalConfig(JNIEnv *env, jobject, jbyteArray config)
 {
+    std::string content = bytes_to_std(env, config);
+    std::string out;
     try
     {
-        return to_java(env, eval_config_json(to_std(env, config)));
+        out = eval_config_json(content);
     }
     catch (const std::exception &e)
     {
-        return to_java(env, std::string("{\"error\":true,\"message\":\"") + json_escape(sanitize_error(e.what())) + "\"}");
+        out = std::string("{\"error\":true,\"message\":\"") + json_escape(sanitize_error(e.what())) + "\"}";
     }
     catch (...)
     {
-        return to_java(env, "{\"error\":true,\"message\":\"Unsupported or malformed profile\"}");
+        out = "{\"error\":true,\"message\":\"Unsupported or malformed profile\"}";
     }
+    secure_wipe(content);
+    return bytes_to_java(env, out);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
-Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_mergeConfig(JNIEnv *env, jobject, jstring path)
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_mergeConfig(JNIEnv *env, jobject, jbyteArray path)
 {
     using namespace monirvpn;
     using namespace openvpn;
+    const std::string path_str = bytes_to_std(env, path);
+    std::string out;
     try
     {
         ClientAPI::OpenVPNClientHelper helper;
-        const auto merged = helper.merge_config(to_std(env, path), true);
+        const auto merged = helper.merge_config(path_str, true);
         std::ostringstream os;
         os << '{';
         os << "\"status\":\"" << json_escape(merged.status) << '"';
@@ -686,49 +1014,67 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_mergeConfig(JNIEnv *env, jobje
         os << ",\"content\":\"" << json_escape(merged.profileContent) << '"';
         os << ",\"refCount\":" << merged.refPathList.size();
         os << '}';
-        return to_java(env, os.str());
+        out = os.str();
     }
     catch (const std::exception &e)
     {
-        return to_java(env, std::string("{\"status\":\"ERROR\",\"errorText\":\"") + json_escape(sanitize_error(e.what())) + "\"}");
+        out = std::string("{\"status\":\"ERROR\",\"errorText\":\"") + json_escape(sanitize_error(e.what())) + "\"}";
     }
     catch (...)
     {
-        return to_java(env, "{\"status\":\"ERROR\",\"errorText\":\"Unable to read profile\"}");
+        out = "{\"status\":\"ERROR\",\"errorText\":\"Unable to read profile\"}";
     }
+    return bytes_to_java(env, out);
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
 Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_connect(JNIEnv *env,
                                                           jobject,
                                                           jlong handle,
-                                                          jstring config,
-                                                          jstring username,
-                                                          jstring password,
-                                                          jstring response,
-                                                          jstring keyPassword,
+                                                          jbyteArray config,
+                                                          jbyteArray username,
+                                                          jbyteArray password,
+                                                          jbyteArray response,
+                                                          jbyteArray keyPassword,
                                                           jboolean blockUnusedFamilies,
                                                           jboolean strictCompression)
 {
     auto *session = from_handle(handle);
     if (session == nullptr)
         return JNI_FALSE;
+    std::string config_str = bytes_to_std(env, config);
+    std::string username_str = bytes_to_std(env, username);
+    std::string password_str = bytes_to_std(env, password);
+    std::string response_str = bytes_to_std(env, response);
+    std::string key_password_str = bytes_to_std(env, keyPassword);
+    bool result = false;
     try
     {
-        return session->connect(to_std(env, config),
-                                to_std(env, username),
-                                to_std(env, password),
-                                to_std(env, response),
-                                to_std(env, keyPassword),
-                                blockUnusedFamilies == JNI_TRUE,
-                                strictCompression == JNI_TRUE)
-                   ? JNI_TRUE
-                   : JNI_FALSE;
+        result = session->connect(config_str,
+                                  username_str,
+                                  password_str,
+                                  response_str,
+                                  key_password_str,
+                                  blockUnusedFamilies == JNI_TRUE,
+                                  strictCompression == JNI_TRUE);
     }
     catch (...)
     {
-        return JNI_FALSE;
+        result = false;
     }
+    secure_wipe(config_str);
+    secure_wipe(username_str);
+    secure_wipe(password_str);
+    secure_wipe(response_str);
+    secure_wipe(key_password_str);
+    return result ? JNI_TRUE : JNI_FALSE;
+}
+
+extern "C" JNIEXPORT void JNICALL
+Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_stop(JNIEnv *, jobject, jlong handle)
+{
+    if (auto *session = from_handle(handle))
+        session->request_stop();
 }
 
 extern "C" JNIEXPORT void JNICALL
@@ -739,11 +1085,35 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_disconnect(JNIEnv *, jobject, 
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
-Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_respondToChallenge(JNIEnv *env, jobject, jlong handle, jstring response)
+Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_respondToChallenge(JNIEnv *env,
+                                                                    jobject,
+                                                                    jlong handle,
+                                                                    jbyteArray response,
+                                                                    jbyteArray username,
+                                                                    jbyteArray password,
+                                                                    jbyteArray keyPassword)
 {
-    if (auto *session = from_handle(handle))
-        return session->respond_to_challenge(to_std(env, response)) ? JNI_TRUE : JNI_FALSE;
-    return JNI_FALSE;
+    auto *session = from_handle(handle);
+    if (session == nullptr)
+        return JNI_FALSE;
+    std::string response_str = bytes_to_std(env, response);
+    std::string username_str = bytes_to_std(env, username);
+    std::string password_str = bytes_to_std(env, password);
+    std::string key_password_str = bytes_to_std(env, keyPassword);
+    bool result = false;
+    try
+    {
+        result = session->respond_to_challenge(response_str, username_str, password_str, key_password_str);
+    }
+    catch (...)
+    {
+        result = false;
+    }
+    secure_wipe(response_str);
+    secure_wipe(username_str);
+    secure_wipe(password_str);
+    secure_wipe(key_password_str);
+    return result ? JNI_TRUE : JNI_FALSE;
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -762,20 +1132,20 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_resume(JNIEnv *, jobject, jlon
     return JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_getStats(JNIEnv *env, jobject, jlong handle)
 {
     if (auto *session = from_handle(handle))
-        return to_java(env, session->stats_json());
-    return to_java(env, "{}");
+        return bytes_to_java(env, session->stats_json());
+    return bytes_to_java(env, "{}");
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_getConnectionInfo(JNIEnv *env, jobject, jlong handle)
 {
     if (auto *session = from_handle(handle))
-        return to_java(env, session->connection_info_json());
-    return to_java(env, "{}");
+        return bytes_to_java(env, session->connection_info_json());
+    return bytes_to_java(env, "{}");
 }
 
 extern "C" JNIEXPORT jboolean JNICALL
@@ -786,9 +1156,10 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_isRunning(JNIEnv *, jobject, j
     return JNI_FALSE;
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_engineInfo(JNIEnv *env, jobject)
 {
+    std::string out;
     try
     {
         openvpn::ClientAPI::OpenVPNClientHelper helper;
@@ -798,17 +1169,19 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_engineInfo(JNIEnv *env, jobjec
         os << ",\"platform\":\"" << json_escape(helper.platform()) << '"';
         os << ",\"copyright\":\"" << json_escape(helper.copyright()) << '"';
         os << '}';
-        return to_java(env, os.str());
+        out = os.str();
     }
     catch (...)
     {
-        return to_java(env, "{\"coreVersion\":\"unknown\",\"platform\":\"unknown\",\"copyright\":\"\"}");
+        out = "{\"coreVersion\":\"unknown\",\"platform\":\"unknown\",\"copyright\":\"\"}";
     }
+    return bytes_to_java(env, out);
 }
 
-extern "C" JNIEXPORT jstring JNICALL
+extern "C" JNIEXPORT jbyteArray JNICALL
 Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_selfTest(JNIEnv *env, jobject)
 {
+    std::string out;
     try
     {
         openvpn::ClientAPI::OpenVPNClientHelper helper;
@@ -833,19 +1206,23 @@ Java_com_smhasnan_openvpn_nativevpn_OpenVpnNative_selfTest(JNIEnv *env, jobject)
         os << "\"ok\":" << (ok ? "true" : "false");
         os << ",\"message\":\"" << json_escape(sanitize_error(result)) << '"';
         os << '}';
-        return to_java(env, os.str());
+        out = os.str();
     }
     catch (const std::exception &e)
     {
-        return to_java(env, std::string("{\"ok\":false,\"message\":\"") + json_escape(sanitize_error(e.what())) + "\"}");
+        out = std::string("{\"ok\":false,\"message\":\"") + json_escape(sanitize_error(e.what())) + "\"}";
     }
     catch (...)
     {
-        return to_java(env, "{\"ok\":false,\"message\":\"Native self-test failed\"}");
+        out = "{\"ok\":false,\"message\":\"Native self-test failed\"}";
     }
+    return bytes_to_java(env, out);
 }
 
-extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *, void *)
+extern "C" JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM *vm, void *)
 {
+    g_vm.store(vm);
+    if (pthread_key_create(&g_callback_thread_key, detach_callback_thread) == 0)
+        g_callback_thread_key_created.store(true);
     return JNI_VERSION_1_6;
 }

@@ -24,8 +24,12 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/serviceproto"
 )
 
-// ServeContext runs the privileged helper service on the loopback endpoint in
-// the root-owned config file. It is used by the Windows service wrapper, the
+// maxServiceConnections caps concurrent (including unauthenticated)
+// connections to the privileged service.
+const maxServiceConnections = 8
+
+// ServeContext runs the privileged helper service on the endpoint in the
+// root-owned config file. It is used by the Windows service wrapper, the
 // macOS launchd daemon, and `openvpn-desktop-helper serve`.
 func ServeContext(ctx context.Context, configPath string) error {
 	cfg, err := serviceproto.Load(configPath)
@@ -36,14 +40,7 @@ func ServeContext(ctx context.Context, configPath string) error {
 	if err := ensureStateDir(); err == nil {
 		restoreStaleDNS()
 	}
-	host, _, err := net.SplitHostPort(cfg.Addr)
-	if err != nil {
-		return err
-	}
-	if host != "127.0.0.1" && host != "localhost" && host != "::1" {
-		return errors.New("the helper service must listen on loopback")
-	}
-	ln, err := net.Listen("tcp", cfg.Addr)
+	ln, err := serviceproto.Listen(cfg)
 	if err != nil {
 		return err
 	}
@@ -52,22 +49,57 @@ func ServeContext(ctx context.Context, configPath string) error {
 		<-ctx.Done()
 		_ = ln.Close()
 	}()
+	sem := make(chan struct{}, maxServiceConnections)
+	var wg sync.WaitGroup
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			select {
 			case <-ctx.Done():
+				if !waitGroupTimeout(&wg, 15*time.Second) {
+					return errors.New("timed out waiting for active helper jobs to stop")
+				}
 				return nil
 			default:
 				return err
 			}
 		}
-		go handleServiceConn(ctx, conn, cfg.Token)
+		select {
+		case sem <- struct{}{}:
+		default:
+			// More than maxServiceConnections are already connected or
+			// waiting to authenticate; drop the extra connection.
+			_ = conn.Close()
+			continue
+		}
+		wg.Add(1)
+		go func(c net.Conn) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			handleServiceConn(ctx, c, cfg.Token)
+		}(conn)
+	}
+}
+
+func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+		return true
+	case <-time.After(timeout):
+		return false
 	}
 }
 
 func handleServiceConn(ctx context.Context, conn net.Conn, token string) {
 	defer conn.Close()
+	if err := serviceproto.ServerHandshake(conn, token); err != nil {
+		return
+	}
 	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
 	dec := json.NewDecoder(io.LimitReader(conn, serviceproto.MaxJobBytes))
 	var job serviceproto.Job
@@ -112,6 +144,7 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	}
 	args := []string{
 		"run",
+		"--exit-on-stdin-eof",
 		"--config", configPath,
 		"--management", job.ManagementAddr,
 		"--management-password-file", mgmtPass,
@@ -152,6 +185,11 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	}
 	cmd := exec.Command(self, args...)
 	configureServiceChild(cmd)
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
+		return
+	}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
@@ -166,53 +204,80 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
 		return
 	}
+	if err := afterServiceChildStart(cmd); err != nil {
+		_ = cmd.Process.Kill()
+		_, _ = cmd.Process.Wait()
+		_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
+		return
+	}
 
 	var sendMu sync.Mutex
+	var tailMu sync.Mutex
+	var tail []string
 	sendLog := func(line string) {
 		if line == "" {
 			return
 		}
+		clean := security.Sanitize(line)
+		tailMu.Lock()
+		tail = append(tail, clean)
+		if len(tail) > 5 {
+			tail = tail[len(tail)-5:]
+		}
+		tailMu.Unlock()
 		sendMu.Lock()
 		defer sendMu.Unlock()
-		_ = sendService(conn, serviceproto.Message{Type: "log", Line: security.Sanitize(line)})
+		_ = sendService(conn, serviceproto.Message{Type: "log", Line: clean})
 	}
 	var wg sync.WaitGroup
 	wg.Add(2)
 	go streamServiceOutput(stdout, sendLog, &wg)
 	go streamServiceOutput(stderr, sendLog, &wg)
 
-	stop := make(chan struct{})
+	childDone := make(chan struct{})
+	waitCh := make(chan error, 1)
+	go func() {
+		err := cmd.Wait()
+		close(childDone)
+		waitCh <- err
+	}()
+
+	stopCh := make(chan struct{})
+	var stopOnce sync.Once
+	stopChild := func() {
+		stopOnce.Do(func() {
+			close(stopCh)
+			_ = terminateServiceChild(cmd, stdin.Close, childDone)
+		})
+	}
 	go func() {
 		for {
 			var m serviceproto.Message
 			if err := dec.Decode(&m); err != nil {
-				select {
-				case <-stop:
-				default:
-					close(stop)
-					_ = terminateServiceChild(cmd)
-				}
+				stopChild()
 				return
 			}
 			if m.Type == "stop" {
-				select {
-				case <-stop:
-				default:
-					close(stop)
-					_ = terminateServiceChild(cmd)
-				}
+				stopChild()
 				return
 			}
 		}
 	}()
+
+	var waitErr error
 	select {
+	case waitErr = <-waitCh:
 	case <-ctx.Done():
-		_ = terminateServiceChild(cmd)
-	case <-stop:
+		stopChild()
+		waitErr = <-waitCh
+	case <-stopCh:
+		waitErr = <-waitCh
 	}
 
-	waitErr := cmd.Wait()
-	wg.Wait()
+	if !waitGroupTimeout(&wg, 5*time.Second) {
+		// The child exited but a descendant kept its stdout/stderr pipe open.
+		// Do not block the service; finish the job with what we have.
+	}
 	exitCode := 0
 	errText := ""
 	if waitErr != nil {
@@ -222,7 +287,10 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 			exitCode = exit.ExitCode()
 		}
 	}
-	_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: exitCode, Error: errText})
+	tailMu.Lock()
+	tailText := strings.Join(tail, "\n")
+	tailMu.Unlock()
+	_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: exitCode, Error: errText, Tail: tailText})
 }
 
 func streamServiceOutput(r io.Reader, send func(string), wg *sync.WaitGroup) {

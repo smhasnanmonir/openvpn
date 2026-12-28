@@ -13,6 +13,11 @@ func TestSanitizeRedactsSecrets(t *testing.T) {
 		"TLS Auth Error: auth-token mismatch",
 		"Inline profile: proxy-password secret",
 		"static challenge response: 123456",
+		"Proxy-Authorization: Basic dXNlcjpwYXNz",
+		"CRV1:abc123:user:otp",
+		"web_auth token=abc",
+		"open_url https://portal.example/?token=abc",
+		"-----BEGIN OpenVPN Static key V1-----",
 	} {
 		if got := Sanitize(line); got != Redacted {
 			t.Fatalf("Sanitize(%q) = %q, want redacted", line, got)

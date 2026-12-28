@@ -3,6 +3,7 @@ package ovpn
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -13,6 +14,8 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/model"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/security"
 )
+
+var errManagementAuth = errors.New("management authentication failed")
 
 // ManagementEvent is one parsed line from OpenVPN's management interface.
 type ManagementEvent struct {
@@ -60,6 +63,9 @@ func DialManagement(ctx context.Context, addr, password string, timeout time.Dur
 				return c, nil
 			}
 			conn.Close()
+			if errors.Is(err, errManagementAuth) {
+				return nil, fmt.Errorf("could not authenticate to the OpenVPN management interface at %s: %w", addr, err)
+			}
 			lastErr = err
 		} else {
 			lastErr = err
@@ -85,23 +91,7 @@ func newManagementClient(conn net.Conn, password string) (*ManagementClient, err
 	}
 	reader := bufio.NewReader(conn)
 	if password != "" {
-		// The server prompts with "ENTER PASSWORD:" (no newline). Read until the
-		// prompt or a banner, then send the password.
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil && line == "" {
-				break
-			}
-			if strings.Contains(line, "ENTER PASSWORD:") {
-				break
-			}
-			if strings.HasPrefix(line, ">") {
-				break
-			}
-		}
-		_ = conn.SetReadDeadline(time.Time{})
-		if err := c.send(password); err != nil {
+		if err := c.authenticate(reader, password); err != nil {
 			return nil, err
 		}
 	}
@@ -120,6 +110,56 @@ func newManagementClient(conn net.Conn, password string) (*ManagementClient, err
 	go c.readLoop(reader)
 	go c.pollState()
 	return c, nil
+}
+
+// authenticate sends the management password and waits for OpenVPN's verdict
+// (D45). A rejected password must fail the connection instead of silently
+// leaving the UI waiting for state notifications forever.
+func (c *ManagementClient) authenticate(reader *bufio.Reader, password string) error {
+	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	defer c.conn.SetReadDeadline(time.Time{})
+	// Real OpenVPN sends "ENTER PASSWORD:" without a newline (P9). Read bytes
+	// until the prompt suffix appears instead of waiting for '\n' and burning
+	// the whole deadline.
+	const prompt = "ENTER PASSWORD:"
+	var banner []byte
+	for {
+		b, err := reader.ReadByte()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return fmt.Errorf("timed out waiting for the management password prompt")
+			}
+			return fmt.Errorf("management connection closed before the password prompt: %w", err)
+		}
+		banner = append(banner, b)
+		if len(banner) > 64<<10 {
+			return fmt.Errorf("management banner is too long")
+		}
+		if strings.HasSuffix(string(banner), prompt) {
+			break
+		}
+	}
+	if err := c.send(password); err != nil {
+		return err
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		line, err := reader.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "ERROR") {
+			return fmt.Errorf("%w: %s", errManagementAuth, trimmed)
+		}
+		if strings.HasPrefix(upper, "SUCCESS") && strings.Contains(strings.ToLower(trimmed), "password is correct") {
+			return nil
+		}
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return fmt.Errorf("timed out waiting for the management password response")
+			}
+			return fmt.Errorf("management connection closed while checking the password: %w", err)
+		}
+	}
 }
 
 func (c *ManagementClient) pollState() {
