@@ -11,28 +11,31 @@ go vet ./...
 go build ./...
 ```
 
-Current result: **102 test functions in 15 packages, all passing** on Linux
-(2026-11-17). The Windows-only autostart test also runs in the Windows CI job;
-the live-tunnel integration tests are separate and root-only.
+Current verification state (2026-12-28): on Windows, not elevated,
+`go test ./... -count=1` passes except `internal/serviceinstall`
+`TestWindowsTokenACLs`, which needs elevation. On Linux and darwin only
+`go vet ./...` and `go build ./...` were run (cross-compilation; the tests were
+not run on those targets from this host). The live-tunnel integration tests are
+separate and root-only.
 
 | Package | What is covered |
 |---|---|
 | `internal/profile` | Trust anchor decisions, `remote-cert-tls server`, CA fingerprint stability, legacy cipher findings, AEAD-only transform/validation, strict compression, MTU override, dangerous-directive sanitization, external-file inlining, metadata parsing, runtime config build, split-tunnel routes, warnings. |
 | `internal/dnspolicy` | Literal-only resolver validation, octal/loopback/link-local rejection, fallback parsing, pushed/fallback/refusal decisions, address-family filtering, `foreign_option` parsing. |
-| `internal/vault` | Create/open round-trip, `0600` mode, wrong password, missing vault, duplicate create, password change, lock, profile deletion removes credentials, short-password rejection. |
+| `internal/vault` | Create/open round-trip, `0600` mode, wrong password, missing store, duplicate create, password change atomicity, lock/wipe, `OpenOrCreate` reuse and legacy backup, missing boolean defaults, failed-save key preservation, profile deletion removes credentials, short-password rejection, Windows DPAPI/DACL helpers. |
 | `internal/ovpn` | Management state/bytecount/log parsing (including the bare `state` CSV line), state mapping, retry backoff/jitter/budget, SCRV1 credentials, log classification. |
-| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, managed `setenv` stripping, trusted-binary lookup, per-app nft rule generation, default-route parsing. |
+| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, tokenizer-based managed-`setenv` stripping, trusted-binary lookup with parent-directory checks, owner-checked reads, DNS refusal marker/kill-parent injection, session file lock + cleanup uid rule, stale temp-tree pruning, peer-uid rule, per-app nft rule generation, default-route parsing. |
 | `internal/perapp` | Executable matching with ` (deleted)` normalization, `/proc` scanning of the test binary. |
 | `internal/security` | Credential/key log redaction and truncation. |
 | `internal/app` | Import, dedupe, trust rejection, companion inlining, delete, synchronous policy errors, settings validation, fatal-error classification, captive-portal probe/detection/pause behaviour. |
 | `internal/captiveportal` | URL validation, 204 internet, redirect/portal URL resolution, 200 portal page, offline, unsafe probe/portal URL rejection. |
-| `internal/autostart` | Linux XDG entry generation/remove/quoting; Windows per-user `Run` key install/remove (Windows CI); macOS LaunchAgent install/remove (macOS CI). |
+| `internal/autostart` | Linux XDG entry generation/remove/quoting; Windows per-user `Run` key install/remove and target-path check using an isolated test value (Windows CI); macOS LaunchAgent install/remove (macOS CI). |
 | `internal/serviceinstall` | Helper option normalization, protected copy mode, token reuse across upgrades, repair of an invalid system config. |
 | `internal/serviceproto` | Service config validation/round-trip, Unix file mode, token/loopback checks. |
 | `internal/ovpn` service client | Service endpoint discovery, missing config, env endpoint, no local command for service mode, bundled-helper discovery, install refusal without pkexec. |
 | `internal/settings` | Defaults/normalization, portal URL validation, CIDR parsing/validation. |
-| `internal/appui` | Unlock screen, vault creation through the view, tabs, profile rendering, wrong password, warnings, and **viewport layout** (Home/Settings/Logs content inside the window with non-zero size). |
-| root | Data-directory override. |
+| `internal/appui` | Startup without a password prompt, tabs, profile rendering, warnings, **viewport layout** (Home/Settings/Logs content inside the window with non-zero size), async helper-install state, captured service for import, tray status, autostart install/remove, pending auto-connect and quit confirmation policy. |
+| `root` | Data-directory override, hidden/auto-connect startup helper, testenv-gated environment flags ignored in release builds. |
 
 `TestContentIsInsideTheViewport` is important: MyGo's flex layout treats
 `Fill()` on a nested row/card as “consume all remaining height”, which pushed
@@ -55,8 +58,9 @@ Requirements: Linux, root (CAP_NET_ADMIN + `/dev/net/tun`), `openvpn`,
    (`192.168.123.1` server, `192.168.123.2` client) and runs the OpenVPN server
    in the server namespace, so the host firewall cannot interfere;
 3. builds the privileged helper;
-4. invokes `dns-up` with no pushed resolver and asserts that the fail-closed
-   policy refuses the connection with an explanatory message;
+4. writes a `policy.json` with `requireDns: true`, invokes `dns-up --policy
+   <path>` in a subshell with no pushed resolver, and asserts a non-zero exit,
+   the explanatory message and the `dns-refused` marker;
 5. runs `TestLiveTunnel` inside the client namespace with `-tags integration`.
 
 The test imports the generated client profile, sets `Require tunnel DNS` off
@@ -143,7 +147,7 @@ $ go tool mygo build -platform linux/amd64
 
 $ MYGO_UPDATER_PRIVATE_KEY=... go tool mygo build -platform linux/amd64
   ✓ Built OpenVPN Desktop 1.0.0
-  update-linux-amd64.json 2009 bytes (signed manifest)
+  update-linux-amd64.json 2009 bytes (manifest; archive digest signed)
 ```
 
 The NSIS installer includes `packaging/installer.nsh` with a UAC `runas` call
@@ -233,8 +237,8 @@ and continues.
 
 Run on a real desktop with a real provider (or the local live-test server):
 
-- [ ] First launch: create vault; reject a short/mismatched password.
-- [ ] Unlock with the correct password; wrong password shows an error.
+- [ ] First launch: the app opens directly to Home with an automatically
+      opened local data store; no unlock or lock screen.
 - [ ] Import a provider `.ovpn` with inline material and one with companion
       files; verify the profile metadata, warnings and encrypted storage.
 - [ ] Import a profile with no CA and one with only `peer-fingerprint`; both are
@@ -265,8 +269,9 @@ Run on a real desktop with a real provider (or the local live-test server):
 - [ ] Per-app + kill switch: bypassed packets are allowed by the mark rule;
       non-selected packets are still dropped.
 - [ ] Kill switch: enable, connect, disconnect; verify no non-tunnel traffic
-      escapes and the table is removed. `kill -9` the app, verify traffic is
-      blocked, then `sudo openvpn-desktop-helper cleanup` restores it.
+      escapes and the table is removed by the GUI's `run --cleanup`. `kill -9`
+      the app, verify traffic is blocked, then
+      `sudo openvpn-desktop-helper run --cleanup` restores it.
 - [ ] Public IP check with and without the tunnel; verify the address changes.
 - [ ] Captive portal: connect, check network, pause, open the sign-in page in a
       browser, sign in, press **I signed in — reconnect**; verify the tunnel
@@ -276,11 +281,13 @@ Run on a real desktop with a real provider (or the local live-test server):
       running in the tray and left-click restores the window; status,
       Show/Connect/Disconnect/Check Public IP/Quit work; without a tray host
       the window closes normally instead of disappearing.
-- [ ] Disconnect: verify the app stays open, returns to Not connected, and
-      does not crash or quit.
 - [ ] Start at login: install, log out/in, verify the app opens directly to
-      Home; enable auto-connect, verify the selected profile connects. Remove
-      the entry and verify it no longer starts.
+      Home; enable auto-connect, verify the selected profile connects. With
+      `--autoconnect`/`--hidden` and a tray host, verify it starts minimized to
+      the tray. Remove the entry and verify it no longer starts, and that
+      uninstalling on Windows removes the Run value.
+- [ ] Quit while connected: verify the app asks for confirmation, disconnects
+      and closes the service. Without a session, Quit exits without a prompt.
 - [ ] Delete a profile; verify its credentials are gone.
 - [ ] Copy logs; verify credential/key lines are redacted.
 - [ ] Light/dark/system theme; window resize; min size.
@@ -303,9 +310,10 @@ Run on a real desktop with a real provider (or the local live-test server):
   runs in a namespace and exercises cgroup/nft/policy routing, not every
   desktop resolver), Wi-Fi↔cellular changes, and apps with several child
   processes/wrapper scripts.
-- Real Windows and macOS tunnels, DNS behavior, upgrade/reboot behavior,
-  code signing/notarization. The service installers themselves were
-  smoke-tested on hosted runners. Use the checklists in
+- Real Windows and macOS tunnels, DNS behavior (Windows `--block-outside-dns`
+  does not cover DoH/DoT, LLMNR or mDNS), upgrade/reboot behavior, code
+  signing/notarization. The service installers themselves were smoke-tested on
+  hosted runners. Use the checklists in
   [`windows-macos.md`](windows-macos.md); the shared service core and packaging
   are verified on Linux but the platform wrappers have not run on those devices
   from this host.

@@ -19,7 +19,18 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.evalConfig(content))
+            val requestBytes = content.toByteArray(Charsets.UTF_8)
+            val responseBytes = try {
+                OpenVpnNative.evalConfig(requestBytes)
+            } finally {
+                requestBytes.fill(0.toByte())
+            }
+            val responseText = try {
+                String(responseBytes, Charsets.UTF_8)
+            } finally {
+                responseBytes.fill(0.toByte())
+            }
+            val json = JSONObject(responseText)
             NativeEvalResult(
                 error = json.optBoolean("error"),
                 message = json.optString("message"),
@@ -58,7 +69,18 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.mergeConfig(path))
+            val requestBytes = path.toByteArray(Charsets.UTF_8)
+            val responseBytes = try {
+                OpenVpnNative.mergeConfig(requestBytes)
+            } finally {
+                requestBytes.fill(0.toByte())
+            }
+            val responseText = try {
+                String(responseBytes, Charsets.UTF_8)
+            } finally {
+                responseBytes.fill(0.toByte())
+            }
+            val json = JSONObject(responseText)
             val status = json.optString("status")
             val success = status == "MERGE_SUCCESS"
             MergeResult(
@@ -124,7 +146,7 @@ object NativeEngine {
             return mapOf("coreVersion" to "unavailable", "platform" to "unknown", "copyright" to "")
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.engineInfo())
+            val json = JSONObject(String(OpenVpnNative.engineInfo(), Charsets.UTF_8))
             mapOf(
                 "coreVersion" to json.optString("coreVersion"),
                 "platform" to json.optString("platform"),
@@ -139,7 +161,7 @@ object NativeEngine {
             return Result.failure(IllegalStateException("Native engine is unavailable."))
         }
         return runCatching {
-            val json = JSONObject(OpenVpnNative.selfTest())
+            val json = JSONObject(String(OpenVpnNative.selfTest(), Charsets.UTF_8))
             val ok = json.optBoolean("ok")
             val message = LogSanitizer.sanitize(json.optString("message"))
             if (ok) "OpenVPN Core crypto self-test passed." else message.take(500).ifBlank { "Crypto self-test failed." }

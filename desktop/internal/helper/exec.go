@@ -28,15 +28,22 @@ func findTrusted(name string) (string, error) {
 			return p, nil
 		}
 	}
-	if p, err := exec.LookPath(name); err == nil {
-		if err := checkTrusted(p); err == nil {
-			return p, nil
-		}
-	}
+	// Never fall back to PATH: under sudo/pkexec/setuid it may include
+	// user-controlled directories (for example /usr/local on Intel macOS).
 	return "", fmt.Errorf("%s not found as a root-owned, non-writable executable", name)
 }
 
+// checkTrusted requires an absolute path whose every parent directory is
+// root-owned and not group/other writable, and whose file is root-owned,
+// regular and not group/other writable. Checking all parents closes the
+// stat-then-exec swap race: an unprivileged user cannot replace the binary.
 func checkTrusted(path string) error {
+	if !filepath.IsAbs(path) {
+		return fmt.Errorf("%s is not an absolute path", path)
+	}
+	if err := checkSecureParents(path); err != nil {
+		return err
+	}
 	st, err := os.Stat(path)
 	if err != nil {
 		return err
@@ -51,6 +58,30 @@ func checkTrusted(path string) error {
 		return fmt.Errorf("%s is not owned by root", path)
 	}
 	return nil
+}
+
+func checkSecureParents(path string) error {
+	dir := filepath.Dir(filepath.Clean(path))
+	for {
+		st, err := os.Stat(dir)
+		if err != nil {
+			return err
+		}
+		if !st.IsDir() {
+			return fmt.Errorf("%s is not a directory", dir)
+		}
+		if st.Mode().Perm()&0o022 != 0 {
+			return fmt.Errorf("%s is writable by group or other users", dir)
+		}
+		if !ownershipOK(st) {
+			return fmt.Errorf("%s is not owned by root", dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return nil
+		}
+		dir = parent
+	}
 }
 
 func runTrusted(path string, args ...string) error {

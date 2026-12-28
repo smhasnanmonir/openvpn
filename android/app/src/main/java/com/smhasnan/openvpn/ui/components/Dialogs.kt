@@ -83,7 +83,9 @@ fun CredentialsDialog(
     var password by remember(prompt.profileId) { mutableStateOf("") }
     var response by remember(prompt.profileId) { mutableStateOf("") }
     var keyPassword by remember(prompt.profileId) { mutableStateOf("") }
-    var remember by remember(prompt.profileId) { mutableStateOf(prompt.allowPasswordSave) }
+    // Credential saving is opt-in and only possible when the profile does not
+    // set auth-nocache (allowPasswordSave).
+    var remember by remember(prompt.profileId) { mutableStateOf(false) }
     var revealPassword by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
 
@@ -184,27 +186,35 @@ fun CredentialsDialog(
                     )
                 }
                 if (prompt.needsUsername || prompt.needsPassword || prompt.needsPrivateKeyPassword) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clip(RoundedCornerShape(12.dp))
-                            .clickable { remember = !remember }
-                            .padding(vertical = 4.dp),
-                    ) {
-                        Checkbox(checked = remember, onCheckedChange = { remember = it })
-                        Spacer(Modifier.width(4.dp))
+                    if (prompt.allowPasswordSave) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { remember = !remember }
+                                .padding(vertical = 4.dp),
+                        ) {
+                            Checkbox(checked = remember, onCheckedChange = { remember = it })
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "Remember credentials on this device",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
                         Text(
-                            "Remember credentials on this device",
+                            "Stored in encrypted app-private storage using Android Keystore. Challenge responses are never saved.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    } else {
+                        Text(
+                            "This profile disables credential saving (auth-nocache). Credentials are used for this connection only.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    Text(
-                        "Stored in encrypted app-private storage using Android Keystore. Challenge responses are never saved.",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
                 }
                 if (error != null) {
                     Text(
@@ -235,7 +245,7 @@ fun CredentialsDialog(
                                 password = password.takeIf { prompt.needsPassword },
                                 response = response.takeIf { prompt.needsResponse },
                                 privateKeyPassword = keyPassword.takeIf { prompt.needsPrivateKeyPassword },
-                                remember = remember,
+                                remember = remember && prompt.allowPasswordSave,
                             ),
                         )
                     }

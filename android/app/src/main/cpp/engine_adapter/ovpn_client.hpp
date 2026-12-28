@@ -122,6 +122,7 @@ class AndroidTunBuilder : public openvpn::TunBuilderBase {
 class OvpnClient : public openvpn::ClientAPI::OpenVPNClient {
   public:
     explicit OvpnClient(EngineCallbacks *callbacks);
+    ~OvpnClient() override;
 
     bool socket_protect(openvpn_io::detail::socket_type socket,
                         std::string remote,
@@ -192,6 +193,9 @@ class OvpnClient : public openvpn::ClientAPI::OpenVPNClient {
     {
         return dynamic_challenge_cookie_;
     }
+
+    /** Volatile-wipes and clears the CRV1 dynamic-challenge cookie. */
+    void clear_dynamic_challenge_cookie();
 
   private:
     EngineCallbacks *callbacks_;

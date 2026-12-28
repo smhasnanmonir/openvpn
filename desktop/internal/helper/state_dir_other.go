@@ -2,4 +2,5 @@
 
 package helper
 
-func stateDir() string { return "/tmp/openvpn-desktop" }
+// Unsupported platform: refuse to run rather than using /tmp.
+func stateDir() string { return "" }

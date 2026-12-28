@@ -23,13 +23,16 @@
 9. If the profile pins only legacy TLS 1.2 cipher suites in a `tls-cipher`
    directive, that pin is dropped so the TLS library can negotiate modern
    defaults (see below), and the profile is validated again.
-10. The server-trust policy is applied: the profile must carry a CA, a
-    `peer-fingerprint`, or a legacy `tls-remote` directive. A profile with no
-    trust material is rejected with an actionable message; a same-name
-    re-import whose CA material differs returns an explicit CA-change warning.
-    Data-cipher directives that pin only non-AEAD ciphers are surfaced as an
-    import warning (the `AEAD-only` policy will refuse them at connect time).
-    See "Server trust policy" and ADR-009.
+10. The server-trust policy is applied: the profile must carry a CA (`ca`
+    directive or inline `<ca>`). `tls-remote` is not a trust anchor (a
+    `tls-remote`-only profile is rejected); a CA profile with a leftover
+    `tls-remote` line is allowed with a warning because Core still checks it
+    against the server certificate. A profile with no trust material is
+    rejected with an actionable message; a same-name re-import whose CA
+    material differs returns an explicit CA-change warning. Data-cipher
+    directives that pin only non-AEAD ciphers are surfaced as an import
+    warning (the `AEAD-only` policy will refuse them at connect time). See
+    "Server trust policy" and ADR-009.
 11. The result is encrypted and saved. The temp directory is recursively deleted.
 
 Nothing is copied into shared storage and the raw profile is never logged.
@@ -117,19 +120,26 @@ OpenVPN Core verifies what the profile tells it to verify. A profile with no
 server-trust anchor cannot be validated meaningfully, so the importer enforces a
 strict policy (`ProfileTrustPolicy`, ADR-009):
 
-- accepted trust anchors: a CA (`ca` directive, inline `<ca>`, or a merged
-  external CA reference), a `peer-fingerprint` (line or inline
-  `<peer-fingerprint>` block), or the legacy `tls-remote` directive;
-- a profile with none of these is rejected at import with a message explaining
-  that a CA or peer fingerprint is required and how to re-export the profile
-  from the provider;
+- accepted trust anchor: a CA (`ca` directive, inline `<ca>`, or a merged
+  external CA reference). `tls-remote` is **not** an anchor: a profile relying
+  on it alone is rejected; a CA profile with a leftover `tls-remote` line is
+  allowed with an import warning (Core still checks that line against the
+  server certificate; a mismatch can still fail the connection);
+- a `peer-fingerprint` is recorded and warned about but is not accepted as an
+  anchor (the pinned mbedTLS backend does not enforce pins);
+- a profile with no CA is rejected at import with a message explaining that a
+  CA certificate is required and how to re-export the profile from the
+  provider;
 - the same policy is re-checked at connect time, so profiles stored by older
   app versions are refused instead of silently used;
 - when a profile with the same display name is re-imported and its CA material
   differs, the import succeeds but returns an explicit CA-change warning shown
   in the UI (a silent trust-anchor replacement is a downgrade path);
-- `remote-cert-tls server` is still appended for CA-based profiles without an
-  explicit server-usage policy (PR #5); the strict policy is additive.
+- `remote-cert-tls server` is always enforced for CA-based profiles: any
+  profile-supplied `remote-cert-tls`/`remote-cert-ku`/`remote-cert-eku` line is
+  replaced by the canonical directive; an empty `verify-x509-name` is rejected.
+  `ignore-unknown-option`, `capath`, `setenv FORWARD_COMPATIBLE` and
+  `http-proxy` with an authfile argument are rejected with a clear message.
 
 Revocation is not a client feature: the pinned core/client has no CRL/OCSP
 integration, and revocation is enforced by the VPN server/PKI (ADR-009). The
@@ -143,9 +153,10 @@ Examples of rejected input:
 - An empty, malformed, or oversized profile.
 - A missing external certificate/key.
 - A profile rejected by `eval_config`.
-- A profile with **no server-trust material** (no CA, no `peer-fingerprint`, no
-  legacy `tls-remote`) — rejected by the strict trust policy with an actionable
-  message (ADR-009).
+- A profile with **no server-trust material** (no CA; `tls-remote` alone and
+  `peer-fingerprint` alone are not accepted) — rejected by the strict trust
+  policy with an actionable message (ADR-009). A CA profile with a leftover
+  `tls-remote` line is accepted with a warning.
 - A profile that explicitly requests external PKI (`EXTERNAL_PKI` or
   `setenv opt EXTERNAL_PKI`).
 - A certificate-less profile with no username/password sign-in.
@@ -155,7 +166,9 @@ Examples of rejected input:
 - Companion names containing path separators, control characters, `.` or `..`.
 
 Duplicate content (SHA-256 of the merged profile) is detected. The existing
-profile is selected instead of creating a second copy.
+profile is selected instead of creating a second copy; for imports opened from
+another app's intent (`autoSelect=false`) the existing duplicate is reported but
+the current selection is left unchanged.
 
 ## Cipher/compression warnings and policy at connect
 

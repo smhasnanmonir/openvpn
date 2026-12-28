@@ -1,6 +1,29 @@
 package settings
 
-import "testing"
+import (
+	"encoding/json"
+	"testing"
+)
+
+func TestUnmarshalJSONKeepsSafeDefaults(t *testing.T) {
+	var s Settings
+	if err := json.Unmarshal([]byte(`{"fallbackDns":"1.1.1.1"}`), &s); err != nil {
+		t.Fatal(err)
+	}
+	if !s.RequireTunnelDNS {
+		t.Fatalf("missing requireTunnelDns must default to true (fail-closed): %+v", s)
+	}
+	if !s.AutoPortalDetect || s.MtuMode != MtuAuto || s.PortalProbeURL == "" {
+		t.Fatalf("missing defaults were not filled: %+v", s)
+	}
+	var explicit Settings
+	if err := json.Unmarshal([]byte(`{"requireTunnelDns":false,"autoPortalDetect":false,"mtuMode":"1400"}`), &explicit); err != nil {
+		t.Fatal(err)
+	}
+	if explicit.RequireTunnelDNS || explicit.AutoPortalDetect || explicit.MtuMode != Mtu1400 {
+		t.Fatalf("explicit values were not respected: %+v", explicit)
+	}
+}
 
 func TestDefaultsAndNormalize(t *testing.T) {
 	d := Default()

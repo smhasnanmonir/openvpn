@@ -13,10 +13,19 @@ object LogSanitizer {
         "private key",
         "begin certificate",
         "begin rsa private",
+        // Any PEM/OpenVPN key block header, including "BEGIN OpenVPN Static key V1".
+        "-----begin",
+        "static key",
+        "tls-crypt-v2",
+        "<tls-auth>",
+        "<tls-crypt>",
+        "<key>",
         "auth-token",
         "auth_token",
         "session_id",
         "session token",
+        // Dynamic challenge (CRV1) payloads carry a challenge secret.
+        "crv1",
         // Providers sometimes inline credentials directly after these directives,
         // and merge/eval errors quote profile text verbatim.
         "auth-user-pass",

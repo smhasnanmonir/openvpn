@@ -157,14 +157,23 @@ mkdir -p bin
 go build -trimpath -o bin/openvpn-desktop-helper ./cmd/openvpn-desktop-helper
 
 echo "==> checking the fail-closed DNS refusal"
-if env -i OPENVPN_DESKTOP_REQUIRE_DNS=1 dev=test0 \
-    "${ROOT}/bin/openvpn-desktop-helper" dns-up >/tmp/openvpn-desktop-dns.out 2>/tmp/openvpn-desktop-dns.err; then
+DNS_POLICY="${TMP}/dns-policy.json"
+printf '%s\n' '{"version":1,"requireDns":true,"fullDns":true}' > "${DNS_POLICY}"
+# Run under a wrapper sh: on refusal dns-up SIGTERMs its parent (OpenVPN in a
+# real session), so the parent here is the wrapper shell, not this test script.
+if sh -c 'env -i dev=test0 "$0" dns-up --policy "$1"; status=$?; exit "$status"' \
+    "${ROOT}/bin/openvpn-desktop-helper" "${DNS_POLICY}" \
+    >/tmp/openvpn-desktop-dns.out 2>/tmp/openvpn-desktop-dns.err; then
   echo "dns-up unexpectedly accepted a connection with no resolver" >&2
   exit 1
 fi
 if ! grep -q "Require tunnel DNS" /tmp/openvpn-desktop-dns.err; then
   echo "dns-up refusal did not explain the policy:" >&2
   cat /tmp/openvpn-desktop-dns.err >&2
+  exit 1
+fi
+if [[ ! -s "${TMP}/dns-refused" ]]; then
+  echo "dns-up refusal did not write the dns-refused marker next to policy.json" >&2
   exit 1
 fi
 echo "    refused as expected"

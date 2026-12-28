@@ -3,6 +3,8 @@ package ovpn
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -13,6 +15,8 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/model"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/security"
 )
+
+var errManagementAuth = errors.New("management authentication failed")
 
 // ManagementEvent is one parsed line from OpenVPN's management interface.
 type ManagementEvent struct {
@@ -30,10 +34,19 @@ type ManagementEvent struct {
 	Message     string
 }
 
+// AuthCredentials are the user/password/static-challenge response supplied to
+// OpenVPN when --management-query-passwords is used.
+type AuthCredentials struct {
+	Username string
+	Password string
+	Response string
+}
+
 // ManagementClient speaks the OpenVPN 2.x management protocol over TCP.
 type ManagementClient struct {
 	conn      net.Conn
 	password  string
+	auth      *AuthCredentials
 	events    chan ManagementEvent
 	done      chan struct{}
 	gotState  chan struct{}
@@ -45,7 +58,7 @@ type ManagementClient struct {
 // DialManagement connects to a management endpoint, authenticates, enables
 // state and bytecount notifications, and returns a client whose Events channel
 // receives parsed lines.
-func DialManagement(ctx context.Context, addr, password string, timeout time.Duration) (*ManagementClient, error) {
+func DialManagement(ctx context.Context, addr, password string, timeout time.Duration, auth ...AuthCredentials) (*ManagementClient, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -55,11 +68,14 @@ func DialManagement(ctx context.Context, addr, password string, timeout time.Dur
 		d := net.Dialer{Timeout: 2 * time.Second}
 		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err == nil {
-			c, err := newManagementClient(conn, password)
+			c, err := newManagementClient(conn, password, auth...)
 			if err == nil {
 				return c, nil
 			}
 			conn.Close()
+			if errors.Is(err, errManagementAuth) {
+				return nil, fmt.Errorf("could not authenticate to the OpenVPN management interface at %s: %w", addr, err)
+			}
 			lastErr = err
 		} else {
 			lastErr = err
@@ -75,7 +91,7 @@ func DialManagement(ctx context.Context, addr, password string, timeout time.Dur
 	}
 }
 
-func newManagementClient(conn net.Conn, password string) (*ManagementClient, error) {
+func newManagementClient(conn net.Conn, password string, auth ...AuthCredentials) (*ManagementClient, error) {
 	c := &ManagementClient{
 		conn:     conn,
 		password: password,
@@ -83,25 +99,13 @@ func newManagementClient(conn net.Conn, password string) (*ManagementClient, err
 		done:     make(chan struct{}),
 		gotState: make(chan struct{}),
 	}
+	if len(auth) > 0 {
+		a := auth[0]
+		c.auth = &a
+	}
 	reader := bufio.NewReader(conn)
 	if password != "" {
-		// The server prompts with "ENTER PASSWORD:" (no newline). Read until the
-		// prompt or a banner, then send the password.
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
-		for {
-			line, err := reader.ReadString('\n')
-			if err != nil && line == "" {
-				break
-			}
-			if strings.Contains(line, "ENTER PASSWORD:") {
-				break
-			}
-			if strings.HasPrefix(line, ">") {
-				break
-			}
-		}
-		_ = conn.SetReadDeadline(time.Time{})
-		if err := c.send(password); err != nil {
+		if err := c.authenticate(reader, password); err != nil {
 			return nil, err
 		}
 	}
@@ -120,6 +124,56 @@ func newManagementClient(conn net.Conn, password string) (*ManagementClient, err
 	go c.readLoop(reader)
 	go c.pollState()
 	return c, nil
+}
+
+// authenticate sends the management password and waits for OpenVPN's verdict
+// (D45). A rejected password must fail the connection instead of silently
+// leaving the UI waiting for state notifications forever.
+func (c *ManagementClient) authenticate(reader *bufio.Reader, password string) error {
+	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	defer c.conn.SetReadDeadline(time.Time{})
+	// Real OpenVPN sends "ENTER PASSWORD:" without a newline (P9). Read bytes
+	// until the prompt suffix appears instead of waiting for '\n' and burning
+	// the whole deadline.
+	const prompt = "ENTER PASSWORD:"
+	var banner []byte
+	for {
+		b, err := reader.ReadByte()
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return fmt.Errorf("timed out waiting for the management password prompt")
+			}
+			return fmt.Errorf("management connection closed before the password prompt: %w", err)
+		}
+		banner = append(banner, b)
+		if len(banner) > 64<<10 {
+			return fmt.Errorf("management banner is too long")
+		}
+		if strings.HasSuffix(string(banner), prompt) {
+			break
+		}
+	}
+	if err := c.send(password); err != nil {
+		return err
+	}
+	_ = c.conn.SetReadDeadline(time.Now().Add(5 * time.Second))
+	for {
+		line, err := reader.ReadString('\n')
+		trimmed := strings.TrimSpace(line)
+		upper := strings.ToUpper(trimmed)
+		if strings.HasPrefix(upper, "ERROR") {
+			return fmt.Errorf("%w: %s", errManagementAuth, trimmed)
+		}
+		if strings.HasPrefix(upper, "SUCCESS") && strings.Contains(strings.ToLower(trimmed), "password is correct") {
+			return nil
+		}
+		if err != nil {
+			if ne, ok := err.(net.Error); ok && ne.Timeout() {
+				return fmt.Errorf("timed out waiting for the management password response")
+			}
+			return fmt.Errorf("management connection closed while checking the password: %w", err)
+		}
+	}
 }
 
 func (c *ManagementClient) pollState() {
@@ -180,6 +234,10 @@ func (c *ManagementClient) readLoop(reader *bufio.Reader) {
 		if line == "" {
 			continue
 		}
+		if strings.HasPrefix(line, ">PASSWORD:") {
+			c.handlePasswordLine(line)
+			continue
+		}
 		ev, ok := ParseManagementLine(line)
 		if ok && ev.Kind == "state" {
 			c.stateOnce.Do(func() { close(c.gotState) })
@@ -203,6 +261,51 @@ func (c *ManagementClient) readLoop(reader *bufio.Reader) {
 			return
 		}
 	}
+}
+
+// handlePasswordLine answers OpenVPN's >PASSWORD:Need 'Auth' query when
+// --management-query-passwords is enabled. For a static challenge, OpenVPN
+// does not wrap the password itself in the management path, so this client
+// sends SCRV1:<base64(password)>:<base64(response)> (or password||response
+// when the SC flags carry the concat bit, value 2).
+func (c *ManagementClient) handlePasswordLine(line string) {
+	if c.auth == nil || !strings.HasPrefix(line, ">PASSWORD:Need ") {
+		return
+	}
+	rest := strings.TrimPrefix(line, ">PASSWORD:Need ")
+	if !strings.HasPrefix(rest, "'") {
+		return
+	}
+	end := strings.Index(rest[1:], "'")
+	if end < 0 {
+		return
+	}
+	typeName := rest[1 : 1+end]
+	if typeName != "Auth" {
+		return
+	}
+	password := c.auth.Password
+	if idx := strings.Index(line, " SC:"); idx >= 0 {
+		flagsText := line[idx+4:]
+		if comma := strings.IndexByte(flagsText, ','); comma >= 0 {
+			flagsText = flagsText[:comma]
+		}
+		flags, _ := strconv.Atoi(strings.TrimSpace(flagsText))
+		if flags&2 != 0 {
+			password += c.auth.Response
+		} else if c.auth.Response != "" {
+			password = "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(c.auth.Password)) +
+				":" + base64.StdEncoding.EncodeToString([]byte(c.auth.Response))
+		}
+	}
+	_ = c.send("username " + quoteManagementArg(typeName) + " " + quoteManagementArg(c.auth.Username))
+	_ = c.send("password " + quoteManagementArg(typeName) + " " + quoteManagementArg(password))
+}
+
+func quoteManagementArg(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
 }
 
 // ParseManagementLine parses a ">STATE:", ">BYTECOUNT:" or ">LOG:" line.

@@ -31,11 +31,16 @@ class NativeEngineInstrumentedTest {
     @Test
     fun sessionCanBeCreatedAndDestroyed() {
         val callbacks = object : NativeCallbacks {
-            override fun onEngineEvent(name: String, info: String, error: Boolean, fatal: Boolean) = Unit
-            override fun onEngineLog(line: String) = Unit
-            override fun onTunEstablish(configJson: String): Int = -1
+            override fun onEngineEvent(name: ByteArray, info: ByteArray, error: Boolean, fatal: Boolean) = Unit
+            override fun onEngineLog(line: ByteArray) = Unit
+            override fun onTunEstablish(configJson: ByteArray): Int = -1
             override fun onProtectSocket(fd: Int): Boolean = false
-            override fun onChallenge(challenge: String, echo: Boolean, responseRequired: Boolean, stateId: String) = Unit
+            override fun onChallenge(
+                challenge: ByteArray,
+                echo: Boolean,
+                responseRequired: Boolean,
+                stateId: ByteArray,
+            ) = Unit
         }
         val session = NativeSession(callbacks)
         assertFalse(session.isRunning())

@@ -39,8 +39,8 @@ class ImportWarningTest {
         // The importer returns exactly this user-facing message as a failure.
         val message = (decision as ImportDecision.Rejected).message
         assertTrue(message.isNotBlank())
-        assertTrue(message.contains("CA", ignoreCase = true))
-        assertTrue(message.contains("pin", ignoreCase = true))
+        assertTrue(message.contains("no CA certificate", ignoreCase = true))
+        assertTrue(message.contains("<ca>"))
     }
 
     @Test

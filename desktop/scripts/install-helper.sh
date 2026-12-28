@@ -104,7 +104,7 @@ case "$MODE" in
     <defaults>
       <allow_any>auth_admin</allow_any>
       <allow_inactive>auth_admin</allow_inactive>
-      <allow_active>auth_admin_keep</allow_active>
+      <allow_active>auth_admin</allow_active>
     </defaults>
     <annotate key="org.freedesktop.policykit.exec.path">${HELPER}</annotate>
     <annotate key="org.freedesktop.policykit.exec.allow_gui">true</annotate>
@@ -119,9 +119,11 @@ EOF
     need visudo
     echo "==> installing the sudoers rule ${SUDOERS_FILE}"
     cat > "$SUDOERS_FILE" <<EOF
-# OpenVPN Desktop privileged helper. Only this root-owned binary may run as root.
-# The helper sanitizes the profile and builds OpenVPN's argv itself.
-ALL ALL=(root) NOPASSWD: ${HELPER}
+# OpenVPN Desktop privileged helper. Only this root-owned binary's run
+# subcommand may run as root without a password. This file replaces any older
+# broad rule that allowed arbitrary helper arguments (for example install
+# --helper or cleanup).
+ALL ALL=(root) NOPASSWD: ${HELPER} run *
 EOF
     chmod 0440 "$SUDOERS_FILE"
     visudo -cf "$SUDOERS_FILE" >/dev/null

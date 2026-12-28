@@ -20,6 +20,8 @@ BASE="https://swupdate.openvpn.net/community/releases/OpenVPN-${VERSION}"
 sha256_for() {
   case "$1" in
     amd64) echo "821415899fda40063b2740fa239c557435965c5c9df5a6260cc6f684f02e65b8" ;;
+    # Kept in sync with the helper's compiled-in pin table; Windows packages
+    # ship amd64 only, so arm64 is not fetched below.
     arm64) echo "039191156e49c964ed9250c0a191177a15ef963f2d5553bb94038ca711771ae7" ;;
     *) return 1 ;;
   esac
@@ -28,7 +30,7 @@ sha256_for() {
 check_only=0
 [[ ${1:-} == "--check" ]] && check_only=1
 
-for arch in amd64 arm64; do
+for arch in amd64; do
   out="resources/windows-${arch}/openvpn-installer.msi"
   want="$(sha256_for "$arch")"
   if [[ -f "$out" ]]; then

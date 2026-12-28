@@ -36,6 +36,17 @@ func (a *App) View(c *ui.Context) {
 		a.connect()
 	}
 	a.viewMain(c)
+	if a.quitConfirm {
+		open := true
+		res := ui.AlertDialog(c, &open, "Quit while connected?",
+			"Quitting disconnects the VPN and stops the active session.", "Cancel", "Quit")
+		if res == 1 {
+			a.quitConfirm = false
+			a.Quit()
+		} else if res != -1 {
+			a.quitConfirm = false
+		}
+	}
 	c.After(750 * time.Millisecond)
 }
 
@@ -519,12 +530,21 @@ func (a *App) warningsCard(c *ui.Context) {
 		})
 		if (!a.helper.Available && a.helper.InstallAvailable) || (a.helper.VersionMismatch && a.helper.InstallAvailable) {
 			ui.Row(c).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
-				if ui.PrimaryButton(c, "Install privileged helper").Padding(8, 14).Radius(8).Clicked() {
+				if a.helperInstalling {
+					ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
+				} else if ui.PrimaryButton(c, "Install privileged helper").Padding(8, 14).Radius(8).Clicked() {
 					a.InstallHelper()
 				}
 				ui.Text(c, "One administrator prompt; the app rechecks without restarting.").
 					FontSize(11).TextColor(t.TextMuted)
 			})
+			if a.helperInstalling {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Spinner(c)
+					ui.Text(c, "Installing helper… approve the administrator prompt to continue.").
+						FontSize(11.5).TextColor(t.TextMuted).Wrap()
+				})
+			}
 		}
 		if a.helperError != "" {
 			ui.Text(c, a.helperError).FontSize(11.5).TextColor(t.Danger).Wrap()
@@ -886,7 +906,7 @@ func (a *App) settings(c *ui.Context) {
 	a.settingsCard(c, "Kill switch and public IP", func() {
 		if runtime.GOOS == "linux" {
 			a.switchRow(c, &a.killSwitch, "Kill switch (nftables)",
-				"Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `openvpn-desktop-helper cleanup` to restore networking.")
+				"Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `sudo openvpn-desktop-helper run --cleanup` to restore networking.")
 		} else {
 			ui.Text(c, "The nftables kill switch is implemented for Linux only.").FontSize(12).TextColor(t.TextMuted).Wrap()
 		}
@@ -1005,7 +1025,8 @@ func (a *App) settings(c *ui.Context) {
 			if ui.Button(c, "Check for updates").Padding(8, 13).Radius(8).Clicked() {
 				updater.CheckForUpdates()
 			}
-			ui.Text(c, "Updates are signed and installed from desktop-v* releases.").FontSize(11.5).TextColor(t.TextMuted)
+			ui.Text(c, "Update archives are Ed25519-signed and installed from desktop-v* releases; the manifest metadata itself is not signed.").
+				FontSize(11.5).TextColor(t.TextMuted).Wrap()
 		})
 	})
 
@@ -1015,7 +1036,9 @@ func (a *App) settings(c *ui.Context) {
 		ui.Text(c, app.HelperHint(a.helper)).FontSize(12.5).TextColor(t.Text).Wrap()
 		ui.Text(c, "Engine: "+ovpn.EngineLabel()+".").FontSize(11.5).TextColor(t.TextMuted).Wrap()
 		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-			if a.helper.InstallAvailable {
+			if a.helperInstalling {
+				ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
+			} else if a.helper.InstallAvailable {
 				label := "Install privileged helper"
 				if a.helper.VersionMismatch {
 					label = "Update privileged helper"
@@ -1042,6 +1065,13 @@ func (a *App) settings(c *ui.Context) {
 		if a.helper.InstalledVersion != "" {
 			ui.Text(c, fmt.Sprintf("Installed helper version: %s. App version: %s.",
 				a.helper.InstalledVersion, mygo.App.Version())).FontSize(11.5).TextColor(t.TextMuted)
+		}
+		if a.helperInstalling {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, "Installing helper… approve the administrator prompt to continue.").
+					FontSize(11.5).TextColor(t.TextMuted).Wrap().Grow(1)
+			})
 		}
 		if a.helper.InstallAvailable {
 			ui.Text(c, "Installing asks for administrator approval once, then the helper starts connections for this user. The helper binary is installed in a privileged location and the GUI never runs as root.").
