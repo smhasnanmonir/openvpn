@@ -2,6 +2,7 @@ package app
 
 import (
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -18,8 +19,14 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	if len(os.Args) > 1 && os.Args[1] == "run" && os.Getenv("OVPN_TEST_FAKE_HELPER") == "1" {
-		os.Exit(fakeovpn.Main(os.Args[2:]))
+	if len(os.Args) > 1 && os.Getenv("OVPN_TEST_FAKE_HELPER") == "1" {
+		switch os.Args[1] {
+		case "run":
+			os.Exit(fakeovpn.Main(os.Args[2:]))
+		case "version", "--version":
+			fmt.Println("dev")
+			os.Exit(0)
+		}
 	}
 	os.Exit(m.Run())
 }
@@ -97,8 +104,25 @@ func shortRetryPolicy(max int) func() {
 	return func() { retryPolicy = old }
 }
 
+func enableOverlapCheck(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "overlap.marker")
+	t.Setenv("FAKE_HELPER_LOCKFILE", filepath.Join(dir, "fake.lock"))
+	t.Setenv("FAKE_HELPER_OVERLAP_MARKER", marker)
+	return marker
+}
+
+func assertNoOverlap(t *testing.T, marker string) {
+	t.Helper()
+	if data, err := os.ReadFile(marker); err == nil {
+		t.Fatalf("two fake OpenVPN sessions overlapped: %s", data)
+	}
+}
+
 func TestConnectDisconnectConnectRace(t *testing.T) {
 	t.Setenv("FAKE_HELPER_MODE", "stop")
+	marker := enableOverlapCheck(t)
 	svc, id, creds := newFakeService(t, "")
 	if err := svc.SetCredentials(id, creds); err != nil {
 		t.Fatal(err)
@@ -126,15 +150,24 @@ func TestConnectDisconnectConnectRace(t *testing.T) {
 	waitFakeState(t, svc, model.StateConnected, 5*time.Second)
 	svc.Disconnect()
 	waitFakeState(t, svc, model.StateDisconnected, 5*time.Second)
+	assertNoOverlap(t, marker)
 }
 
 func TestDisconnectDuringLaunch(t *testing.T) {
 	t.Setenv("FAKE_HELPER_MODE", "stop")
+	marker := enableOverlapCheck(t)
 	svc, id, creds := newFakeService(t, "")
 	for i := 0; i < 3; i++ {
 		if err := svc.Connect(id, creds); err != nil {
 			t.Fatal(err)
 		}
+		svc.Disconnect()
+		// Immediately start another Connect while the first launch/session may
+		// still be shutting down (P3/P14).
+		if err := svc.Connect(id, creds); err != nil {
+			t.Fatalf("Connect right after disconnect during launch: %v", err)
+		}
+		waitFakeState(t, svc, model.StateConnected, 5*time.Second)
 		svc.Disconnect()
 		waitFakeState(t, svc, model.StateDisconnected, 5*time.Second)
 	}
@@ -144,6 +177,7 @@ func TestDisconnectDuringLaunch(t *testing.T) {
 	waitFakeState(t, svc, model.StateConnected, 5*time.Second)
 	svc.Disconnect()
 	waitFakeState(t, svc, model.StateDisconnected, 5*time.Second)
+	assertNoOverlap(t, marker)
 }
 
 func TestFatalLogClassification(t *testing.T) {
@@ -154,9 +188,12 @@ func TestFatalLogClassification(t *testing.T) {
 		{"TLS Error: TLS key negotiation failed to occur within 60 seconds (check your network connectivity)", false},
 		{"TLS Error: TLS handshake failed", false},
 		{"VERIFY ERROR: depth=0, CN=bad", true},
-		{"TLS Error: certificate verify failed", true},
-		{"VERIFY KU check failed", true},
+		{"VERIFY X509NAME ERROR: bad, must be good", true},
+		{"VERIFY KU ERROR", true},
 		{"VERIFY EKU ERROR", true},
+		{"TLS Error: certificate verify failed", true},
+		{"TLS Error: --tls-verify/--peer-fingerprint certificate hash verification failed", true},
+		{"VERIFY CRL: certificate 1234 is revoked", true},
 		{"AUTH_FAILED", true},
 		{"Options error: --up script failed", false},
 	}

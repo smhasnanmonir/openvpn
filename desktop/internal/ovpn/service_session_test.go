@@ -45,7 +45,7 @@ func serveTestMgmt(addr, password string) (net.Listener, error) {
 			go func(c net.Conn) {
 				defer c.Close()
 				reader := bufio.NewReader(c)
-				_, _ = c.Write([]byte("ENTER PASSWORD:\n"))
+				_, _ = c.Write([]byte("ENTER PASSWORD:"))
 				line, err := reader.ReadString('\n')
 				if err != nil {
 					return
@@ -241,6 +241,51 @@ func TestServiceStopTimeoutSurfacesError(t *testing.T) {
 		case <-deadline:
 			t.Fatal("timed out waiting for stop timeout")
 		}
+	}
+}
+
+func TestServiceStartCancelWaitsForStop(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+	stopSeen := make(chan struct{}, 1)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		dec := json.NewDecoder(conn)
+		var job serviceproto.Job
+		if err := dec.Decode(&job); err != nil {
+			return
+		}
+		var msg serviceproto.Message
+		if err := dec.Decode(&msg); err == nil && msg.Type == "stop" {
+			stopSeen <- struct{}{}
+		}
+		time.Sleep(150 * time.Millisecond)
+		_ = json.NewEncoder(conn).Encode(serviceproto.Message{Type: "exit", ExitCode: 0})
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+	defer cancel()
+	start := time.Now()
+	s, err := Start(ctx, serviceSpec(ln.Addr().String()))
+	if err == nil {
+		s.Stop()
+		t.Fatal("expected a context error")
+	}
+	elapsed := time.Since(start)
+	select {
+	case <-stopSeen:
+	case <-time.After(2 * time.Second):
+		t.Fatal("service did not receive a stop message")
+	}
+	if elapsed < 150*time.Millisecond {
+		t.Fatalf("startService returned after %v without waiting for the service exit", elapsed)
 	}
 }
 

@@ -162,9 +162,11 @@ func Open(path, password string) (*Vault, error) {
 		data.Credentials = map[string]model.Credentials{}
 	}
 	data.Settings = data.Settings.Normalize()
-	// Tighten the DACL on existing vaults too (D69).
-	_ = protectPrivateDir(filepath.Dir(path))
-	_ = protectPrivateFile(path)
+	// Tighten the file DACL on existing vaults too (D69). The directory is
+	// only protected when the app owns/created it (P1).
+	if err := protectPrivateFile(path); err != nil && !aclUnsupported(err) {
+		_ = err // best effort: reading the vault must still work
+	}
 	return &Vault{path: path, key: key, salt: salt, data: data}, nil
 }
 
@@ -214,11 +216,18 @@ func (v *Vault) saveWith(key, salt []byte) error {
 
 func writeAtomic(path string, data []byte, perm os.FileMode) error {
 	dir := filepath.Dir(path)
+	_, statErr := os.Stat(dir)
+	created := os.IsNotExist(statErr)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	if err := protectPrivateDir(dir); err != nil {
-		return err
+	// P1: only protect a directory the app created or its default app dir;
+	// never rewrite the ACL of an arbitrary/current directory. Failure is best
+	// effort (FAT/exFAT have no ACLs).
+	if created || isDefaultAppDir(dir) {
+		if err := protectPrivateDir(dir); err != nil && !aclUnsupported(err) {
+			// best effort
+		}
 	}
 	tmp, err := os.CreateTemp(dir, ".vault-*")
 	if err != nil {
@@ -230,7 +239,7 @@ func writeAtomic(path string, data []byte, perm os.FileMode) error {
 		tmp.Close()
 		return err
 	}
-	if err := protectPrivateFile(tmpName); err != nil {
+	if err := protectPrivateFile(tmpName); err != nil && !aclUnsupported(err) {
 		tmp.Close()
 		return err
 	}
@@ -259,6 +268,21 @@ func zeroBytes(b []byte) {
 	for i := range b {
 		b[i] = 0
 	}
+}
+
+// isDefaultAppDir reports whether dir is the default per-user app directory.
+func isDefaultAppDir(dir string) bool {
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return false
+	}
+	want := filepath.Join(base, "openvpn-desktop")
+	a, errA := filepath.Abs(dir)
+	b, errB := filepath.Abs(want)
+	if errA != nil || errB != nil {
+		return filepath.Clean(dir) == filepath.Clean(want)
+	}
+	return filepath.Clean(a) == filepath.Clean(b)
 }
 
 // Save writes changes atomically.

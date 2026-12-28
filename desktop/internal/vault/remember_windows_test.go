@@ -48,4 +48,18 @@ func TestLoadRememberedLegacyWithoutEntropy(t *testing.T) {
 	if got := LoadRemembered(vaultPath); got != "legacy-pass" {
 		t.Fatalf("legacy blob did not load: %q", got)
 	}
+	migrated, err := os.ReadFile(RememberPath(vaultPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inBlob2 := windows.DataBlob{Size: uint32(len(migrated)), Data: &migrated[0]}
+	entropyBlob2 := windows.DataBlob{Size: uint32(len(rememberEntropy)), Data: &rememberEntropy[0]}
+	var out2 windows.DataBlob
+	if err := windows.CryptUnprotectData(&inBlob2, nil, &entropyBlob2, 0, nil, 0, &out2); err != nil {
+		t.Fatalf("legacy blob was not migrated to the entropy format: %v", err)
+	}
+	defer windows.LocalFree(windows.Handle(unsafe.Pointer(out2.Data)))
+	if got := string(unsafe.Slice(out2.Data, out2.Size)); got != "legacy-pass" {
+		t.Fatalf("migrated blob decrypts to %q", got)
+	}
 }

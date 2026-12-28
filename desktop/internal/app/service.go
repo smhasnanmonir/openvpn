@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync"
@@ -369,36 +370,19 @@ func (s *Service) Connect(profileID string, creds model.Credentials) error {
 	}
 
 	s.ctlMu.Lock()
-	defer s.ctlMu.Unlock()
 	s.mu.Lock()
 	if s.closed {
 		s.mu.Unlock()
+		s.ctlMu.Unlock()
 		return errors.New("the application is closing")
 	}
 	if s.desired {
 		s.mu.Unlock()
+		s.ctlMu.Unlock()
 		return errors.New("a connection is already active")
 	}
 	prevDone := s.loopDone
-	s.mu.Unlock()
-	if prevDone != nil {
-		// Wait for the previous run loop (for example after Disconnect or
-		// Reconnect) instead of racing it with a sleep (D16).
-		<-prevDone
-	}
-
 	ctx, cancel := context.WithCancel(context.Background())
-	s.mu.Lock()
-	if s.closed {
-		s.mu.Unlock()
-		cancel()
-		return errors.New("the application is closing")
-	}
-	if s.desired || s.session != nil {
-		s.mu.Unlock()
-		cancel()
-		return errors.New("a connection is already active")
-	}
 	s.gen++
 	gen := s.gen
 	done := make(chan struct{})
@@ -422,10 +406,25 @@ func (s *Service) Connect(profileID string, creds model.Credentials) error {
 	s.snap.Details.Protocol = stored.Summary.Metadata.ProtocolLabel()
 	s.snap.Details.MTU = profile.EffectiveMTULabel(cfg)
 	s.mu.Unlock()
+	s.ctlMu.Unlock()
 
 	s.addLog(model.LogInfo, fmt.Sprintf("Connecting to %s using %s.", stored.Summary.Metadata.DisplayServer(), stored.Summary.Name))
 	go func() {
 		defer close(done)
+		// P5: wait for the previous run loop off the UI thread, then re-check
+		// cancellation before starting any process.
+		if prevDone != nil {
+			select {
+			case <-prevDone:
+			case <-ctx.Done():
+				s.setStateIfCurrent(gen, model.StateDisconnected, "")
+				return
+			}
+		}
+		if ctx.Err() != nil || !s.isDesiredGen(gen) {
+			s.setStateIfCurrent(gen, model.StateDisconnected, "")
+			return
+		}
 		s.runLoop(ctx, gen, stored, creds, runtimeConfig, fallback, cfg)
 	}()
 	return nil
@@ -474,25 +473,32 @@ func (s *Service) runLoop(ctx context.Context, gen uint64, stored model.StoredPr
 			}
 			continue
 		}
-		// D16: a Disconnect between DialManagement and setSession must stop
-		// the freshly started session instead of leaving OpenVPN running.
+		// D16/P3: a Disconnect between DialManagement and setSession must stop
+		// the freshly started session and wait for it to exit before returning
+		// so a new Connect cannot overlap its OpenVPN process.
 		if ctx.Err() != nil || !s.isDesiredGen(gen) {
-			session.Stop()
+			s.stopSessionAndWait(session)
 			s.setStateIfCurrent(gen, model.StateDisconnected, "")
 			return
 		}
 		if !s.setSessionIfCurrent(gen, session) {
+			s.stopSessionAndWait(session)
 			s.setStateIfCurrent(gen, model.StateDisconnected, "")
 			return
 		}
 		if ctx.Err() != nil || !s.isDesiredGen(gen) {
 			s.setSessionIfCurrent(gen, nil)
-			session.Stop()
+			s.stopSessionAndWait(session)
 			s.setStateIfCurrent(gen, model.StateDisconnected, "")
 			return
 		}
 		exitErr, fatal, connected := s.consume(ctx, gen, session)
+		stopped := s.stopSessionAndWait(session)
 		s.setSessionIfCurrent(gen, nil)
+		if !stopped {
+			s.setStateIfCurrent(gen, model.StateError, ovpn.ErrStopTimeout.Error()+": OpenVPN did not exit after disconnect.")
+			return
+		}
 		if connected {
 			attempts = 0
 		}
@@ -549,6 +555,7 @@ func (s *Service) launch(ctx context.Context, gen uint64, stored model.StoredPro
 func (s *Service) consume(ctx context.Context, gen uint64, session *ovpn.Session) (string, bool, bool) {
 	lastErr := ""
 	fatal := false
+	stopRequested := false
 	wasConnected := false
 	events := session.Events()
 	ctxDone := ctx.Done()
@@ -597,6 +604,7 @@ func (s *Service) consume(ctx context.Context, gen uint64, session *ovpn.Session
 				fatal = true
 				lastErr = authFailedMessage
 				s.setStateIfCurrent(gen, model.StateAuthFailed, lastErr)
+				session.Stop()
 			default:
 				s.setStateIfCurrent(gen, ev.State, ev.Error)
 			}
@@ -608,6 +616,12 @@ func (s *Service) consume(ctx context.Context, gen uint64, session *ovpn.Session
 			if reason, isFatal := fatalLogReason(ev.Log.Message); isFatal {
 				fatal = true
 				lastErr = reason
+				// Stop OpenVPN so it does not keep retrying internally, which
+				// matches the "connection was stopped" message (P7).
+				if !stopRequested {
+					stopRequested = true
+					session.Stop()
+				}
 			}
 		case ovpn.EventStats:
 			s.mu.Lock()
@@ -802,14 +816,21 @@ func (s *Service) setSessionIfCurrent(gen uint64, session *ovpn.Session) bool {
 	s.mu.Lock()
 	if s.gen != gen {
 		s.mu.Unlock()
-		if session != nil {
-			session.Stop()
-		}
 		return false
 	}
 	s.session = session
 	s.mu.Unlock()
 	return true
+}
+
+// stopSessionAndWait stops s and waits (bounded by closeLoopWait) for it to
+// fully exit before returning (P3).
+func (s *Service) stopSessionAndWait(session *ovpn.Session) bool {
+	if session == nil {
+		return true
+	}
+	session.Stop()
+	return waitClosed(session.Done(), time.Now().Add(closeLoopWait))
 }
 
 func (s *Service) failIfCurrent(gen uint64, state model.VPNState, message string) bool {
@@ -872,20 +893,23 @@ func (s *Service) close(forget bool) {
 	}
 }
 
-func waitClosed(ch <-chan struct{}, deadline time.Time) {
+func waitClosed(ch <-chan struct{}, deadline time.Time) bool {
 	remaining := time.Until(deadline)
 	if remaining <= 0 {
 		select {
 		case <-ch:
+			return true
 		default:
+			return false
 		}
-		return
 	}
 	t := time.NewTimer(remaining)
 	defer t.Stop()
 	select {
 	case <-ch:
+		return true
 	case <-t.C:
+		return false
 	}
 }
 
@@ -906,19 +930,23 @@ func fatalLogReason(line string) (string, bool) {
 	return "", false
 }
 
-// certificateVerifyFailed matches only actual certificate verification
-// failures. Generic TLS negotiation errors (server down, Wi-Fi drop) must stay
-// retryable (D15).
+var verifyErrorRE = regexp.MustCompile(`(?i)verify [a-z0-9 ]*error`)
+
+// certificateVerifyFailed matches actual certificate verification failures.
+// Generic TLS negotiation errors (server down, Wi-Fi drop) must stay
+// retryable (D15/P7).
 func certificateVerifyFailed(lower string) bool {
-	for _, marker := range []string{
-		"verify error",
-		"certificate verify failed",
-		"verify ku",
-		"eku error",
-	} {
-		if strings.Contains(lower, marker) {
-			return true
-		}
+	if verifyErrorRE.MatchString(lower) {
+		return true
+	}
+	if strings.Contains(lower, "certificate verify failed") {
+		return true
+	}
+	if strings.Contains(lower, "peer-fingerprint") && strings.Contains(lower, "verification failed") {
+		return true
+	}
+	if strings.Contains(lower, " is revoked") {
+		return true
 	}
 	return false
 }
@@ -1003,5 +1031,10 @@ func EnsureDataDir(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	return os.Chmod(dir, 0o700)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return err
+	}
+	// P1: only the app-created data directory gets the private DACL.
+	_ = vault.ProtectDataDir(dir)
+	return nil
 }

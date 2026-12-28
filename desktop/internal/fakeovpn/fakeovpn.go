@@ -57,9 +57,29 @@ func Main(args []string) int {
 			}
 		}
 	}
+	if os.Getenv("FAKE_HELPER_OLD") == "1" && hasStdinFlag {
+		fmt.Fprintln(os.Stderr, `fake helper: unknown option "--exit-on-stdin-eof"`)
+		return 2
+	}
 	if os.Getenv("FAKE_HELPER_REQUIRE_STDIN_FLAG") == "1" && !hasStdinFlag {
 		fmt.Fprintln(os.Stderr, "fake helper: missing --exit-on-stdin-eof")
 		return 3
+	}
+	if mgmtAddr == "" || mgmtPassFile == "" {
+		fmt.Fprintln(os.Stderr, "fake helper: --config is required")
+		return 2
+	}
+	if lockPath := os.Getenv("FAKE_HELPER_LOCKFILE"); lockPath != "" {
+		f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+		if err != nil {
+			if marker := os.Getenv("FAKE_HELPER_OVERLAP_MARKER"); marker != "" {
+				_ = os.WriteFile(marker, []byte("overlap\n"), 0o600)
+			}
+			fmt.Fprintln(os.Stderr, "fake helper: another session is already running")
+			return 9
+		}
+		_ = f.Close()
+		defer os.Remove(lockPath)
 	}
 	if record := os.Getenv("FAKE_HELPER_RECORD"); record != "" {
 		creds := ""
@@ -89,7 +109,7 @@ func Main(args []string) int {
 	var exitOnce sync.Once
 	exit := func() { exitOnce.Do(func() { close(exitCh) }) }
 
-	if mode != "ignore-all" {
+	if hasStdinFlag && mode != "ignore-all" {
 		go func() {
 			_, _ = io.Copy(io.Discard, os.Stdin)
 			exit()
@@ -142,7 +162,7 @@ func Main(args []string) int {
 func handleMgmt(conn net.Conn, password, mode, mgmtLog string, exit func()) {
 	defer conn.Close()
 	reader := bufio.NewReader(conn)
-	_, _ = conn.Write([]byte("ENTER PASSWORD:\n"))
+	_, _ = conn.Write([]byte("ENTER PASSWORD:"))
 	line, err := reader.ReadString('\n')
 	if err != nil {
 		return

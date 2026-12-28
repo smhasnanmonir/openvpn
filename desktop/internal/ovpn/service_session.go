@@ -73,27 +73,40 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 
 	mgmtCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	defer cancel()
-	dialCh := make(chan struct {
-		mgmt *ManagementClient
-		err  error
-	}, 1)
+	dialCh := make(chan mgmtDialResult, 1)
 	go func() {
 		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second)
-		dialCh <- struct {
-			mgmt *ManagementClient
-			err  error
-		}{mgmt: mgmt, err: err}
+		dialCh <- mgmtDialResult{mgmt: mgmt, err: err}
 	}()
+	// P10: if we leave before consuming dialCh, close a concurrently
+	// successful management client instead of leaking it.
+	drainDial := func() {
+		go func() {
+			if res := <-dialCh; res.mgmt != nil {
+				res.mgmt.Close()
+			}
+		}()
+	}
 
 	select {
 	case <-ctx.Done():
+		drainDial()
 		s.sendServiceStop()
-		s.finishService(ctx.Err().Error())
+		// P3: wait for the service to confirm the child exited before
+		// finishing the session; do not let a second OpenVPN start while the
+		// first is still shutting down.
+		if !waitClosedUntil(s.done, time.Now().Add(serviceStopWait)) {
+			s.mu.Lock()
+			s.stopFailed = true
+			s.mu.Unlock()
+			s.finishService(ErrStopTimeout.Error() + ": the helper service did not confirm that OpenVPN exited.")
+		}
 		return nil, ctx.Err()
 	case <-s.done:
 		// D17: the service reported an error or exited before the management
 		// interface came up. Return its actual error text so the app can
 		// classify it instead of retrying a 20s management timeout.
+		drainDial()
 		s.mu.Lock()
 		errText := s.finishErr
 		s.mu.Unlock()

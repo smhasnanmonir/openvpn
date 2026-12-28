@@ -118,16 +118,25 @@ func newManagementClient(conn net.Conn, password string) (*ManagementClient, err
 func (c *ManagementClient) authenticate(reader *bufio.Reader, password string) error {
 	_ = c.conn.SetReadDeadline(time.Now().Add(3 * time.Second))
 	defer c.conn.SetReadDeadline(time.Time{})
+	// Real OpenVPN sends "ENTER PASSWORD:" without a newline (P9). Read bytes
+	// until the prompt suffix appears instead of waiting for '\n' and burning
+	// the whole deadline.
+	const prompt = "ENTER PASSWORD:"
+	var banner []byte
 	for {
-		line, err := reader.ReadString('\n')
-		if strings.Contains(line, "ENTER PASSWORD:") {
-			break
-		}
+		b, err := reader.ReadByte()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Timeout() {
 				return fmt.Errorf("timed out waiting for the management password prompt")
 			}
 			return fmt.Errorf("management connection closed before the password prompt: %w", err)
+		}
+		banner = append(banner, b)
+		if len(banner) > 64<<10 {
+			return fmt.Errorf("management banner is too long")
+		}
+		if strings.HasSuffix(string(banner), prompt) {
+			break
 		}
 	}
 	if err := c.send(password); err != nil {

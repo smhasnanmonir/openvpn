@@ -9,11 +9,15 @@ import (
 	"golang.org/x/sys/windows"
 )
 
+// rememberEntropy is a public constant. It only stops casual CryptUnprotectData
+// calls from other apps; it does not protect against malware running as the
+// same user (P12).
 var rememberEntropy = []byte("openvpn-desktop.vault.remember.v1")
 
 // RememberSupported reports whether the master password can be stored. Windows
 // uses DPAPI: the blob is encrypted with the logged-in user's profile key, so
-// another account (or a copied disk) cannot read it.
+// another account (or a copied disk) cannot read it. The entropy is a public
+// constant and is not a secret.
 func RememberSupported() bool { return true }
 
 // SaveRemembered stores the master password for this user. The write is atomic
@@ -43,15 +47,21 @@ func LoadRemembered(vaultPath string) string {
 		return ""
 	}
 	data, ok := unprotectRemembered(blob, true)
+	legacy := false
 	if !ok {
 		// Backward compatibility for blobs written before the entropy was added.
 		data, ok = unprotectRemembered(blob, false)
+		legacy = ok
 	}
 	if !ok {
 		return ""
 	}
 	pass := string(data)
 	zeroBytes(data)
+	if legacy {
+		// Migrate legacy blobs to the entropy-bound format (P12).
+		_ = SaveRemembered(vaultPath, pass)
+	}
 	return pass
 }
 

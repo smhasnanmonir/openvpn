@@ -81,10 +81,12 @@ type Session struct {
 	spec        Spec
 	ctx         context.Context
 	cmd         *exec.Cmd
+	lock        io.Closer
 	stdinW      *os.File
 	stdinOnce   sync.Once
 	outR        io.ReadCloser
 	errR        io.ReadCloser
+	outClose    sync.Once
 	mgmt        *ManagementClient
 	mgmtWG      sync.WaitGroup
 	events      chan Event
@@ -99,6 +101,11 @@ type Session struct {
 	exited      bool
 	exitedCh    chan struct{}
 	connected   bool
+	connectedAt time.Time
+	lastSignal  time.Time
+	tunName     string
+	vpnIPs      []string
+	exitErr     string
 	stopFailed  bool
 	finishErr   string
 	logMu       sync.Mutex
@@ -122,6 +129,52 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 	if spec.DataDir == "" {
 		return nil, errors.New("no data directory for session files")
 	}
+	// P2: only pass --exit-on-stdin-eof to a helper that understands it.
+	useStdinEOF := helperSupportsStdinEOF(ctx, spec.Helper)
+	s, err := startLocal(ctx, spec, useStdinEOF)
+	if err != nil && useStdinEOF && helperRejectedStdinFlag(err) {
+		// The probe might have been wrong or cached; retry once with the old
+		// helper invocation (no flag, no live stdin pipe).
+		return startLocal(ctx, spec, false)
+	}
+	return s, err
+}
+
+func localHelperArgs(spec Spec, configPath, mgmtAddr, mgmtPassPath, credsPath, keyPassPath string, useStdinEOF bool) []string {
+	args := []string{
+		"run",
+		"--config", configPath,
+		"--management", mgmtAddr,
+		"--management-password-file", mgmtPassPath,
+		"--require-dns", boolArg(spec.Settings.RequireTunnelDNS),
+		"--kill-switch", boolArg(spec.Settings.KillSwitch),
+		"--verb", strconv.Itoa(spec.Verb),
+	}
+	if len(spec.FallbackDNS) > 0 {
+		args = append(args, "--fallback-dns", strings.Join(spec.FallbackDNS, ","))
+	}
+	if spec.PerAppMode != "" && spec.PerAppMode != "off" {
+		args = append(args, "--per-app-mode", spec.PerAppMode)
+		for _, exe := range spec.PerAppExecutables {
+			args = append(args, "--per-app-exec", exe)
+		}
+	}
+	if credsPath != "" {
+		args = append(args, "--credentials", credsPath)
+	}
+	if keyPassPath != "" {
+		args = append(args, "--key-password-file", keyPassPath)
+	}
+	if useStdinEOF {
+		// The helper terminates OpenVPN when its stdin reaches EOF. Keeping
+		// the write end open lets Stop signal the helper even when management
+		// is dead and kill fails with EPERM (D38/D39).
+		args = append(args, "--exit-on-stdin-eof")
+	}
+	return args
+}
+
+func startLocal(ctx context.Context, spec Spec, useStdinEOF bool) (*Session, error) {
 	if spec.Verb <= 0 {
 		spec.Verb = 3
 	}
@@ -134,6 +187,11 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 		return nil, err
 	}
 	_ = os.Chmod(tempDir, 0o700)
+	lock, err := lockSessionDir(tempDir)
+	if err != nil {
+		_ = os.RemoveAll(tempDir)
+		return nil, err
+	}
 
 	s := &Session{
 		spec:     spec,
@@ -143,6 +201,7 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 		tempDir:  tempDir,
 		stopped:  make(chan struct{}),
 		exitedCh: make(chan struct{}),
+		lock:     lock,
 	}
 
 	configPath := filepath.Join(tempDir, "profile.ovpn")
@@ -165,46 +224,24 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 	}
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	args := []string{
-		"run",
-		"--config", configPath,
-		"--management", mgmtAddr,
-		"--management-password-file", mgmtPassPath,
-		"--require-dns", boolArg(spec.Settings.RequireTunnelDNS),
-		"--kill-switch", boolArg(spec.Settings.KillSwitch),
-		"--verb", strconv.Itoa(spec.Verb),
-	}
-	if len(spec.FallbackDNS) > 0 {
-		args = append(args, "--fallback-dns", strings.Join(spec.FallbackDNS, ","))
-	}
-	if spec.PerAppMode != "" && spec.PerAppMode != "off" {
-		args = append(args, "--per-app-mode", spec.PerAppMode)
-		for _, exe := range spec.PerAppExecutables {
-			args = append(args, "--per-app-exec", exe)
-		}
-	}
-
+	credsPath := ""
 	if spec.Credentials.Username != "" || spec.Credentials.Password != "" || spec.Credentials.Response != "" {
-		credsPath := filepath.Join(tempDir, "credentials")
+		credsPath = filepath.Join(tempDir, "credentials")
 		if err := writePrivate(credsPath, credentialsFile(spec.Credentials, spec.StaticChallenge)); err != nil {
 			s.cleanup()
 			return nil, err
 		}
-		args = append(args, "--credentials", credsPath)
 	}
+	keyPassPath := ""
 	if spec.Credentials.PrivateKeyPassword != "" {
-		keyPassPath := filepath.Join(tempDir, "key.pass")
+		keyPassPath = filepath.Join(tempDir, "key.pass")
 		if err := writePrivate(keyPassPath, spec.Credentials.PrivateKeyPassword+"\n"); err != nil {
 			s.cleanup()
 			return nil, err
 		}
-		args = append(args, "--key-password-file", keyPassPath)
 	}
-	// The helper terminates OpenVPN when its stdin reaches EOF. Keeping the
-	// write end open for the session lifetime lets Stop signal the helper even
-	// when the management interface is dead and kill fails with EPERM (D38/D39).
-	args = append(args, "--exit-on-stdin-eof")
 
+	args := localHelperArgs(spec, configPath, mgmtAddr, mgmtPassPath, credsPath, keyPassPath, useStdinEOF)
 	cmd, err := spec.Helper.Command(args)
 	if err != nil {
 		s.cleanup()
@@ -212,116 +249,244 @@ func Start(ctx context.Context, spec Spec) (*Session, error) {
 	}
 	s.cmd = cmd
 
-	stdinR, stdinW, err := os.Pipe()
-	if err != nil {
-		s.cleanup()
-		return nil, err
+	var stdinR *os.File
+	if useStdinEOF {
+		r, w, err := os.Pipe()
+		if err != nil {
+			s.cleanup()
+			return nil, err
+		}
+		stdinR = r
+		s.stdinW = w
+		cmd.Stdin = stdinR
+	} else {
+		// Old helpers: no live stdin pipe, so OpenVPN cannot block on a
+		// console password prompt (P2).
+		cmd.Stdin = nil
 	}
-	s.stdinW = stdinW
-	cmd.Stdin = stdinR
 
-	stdout, err := cmd.StdoutPipe()
+	outR, outW, err := os.Pipe()
 	if err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
+		closeFile(stdinR)
 		s.cleanup()
 		return nil, err
 	}
-	stderr, err := cmd.StderrPipe()
+	errR, errW, err := os.Pipe()
 	if err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
+		closeFile(stdinR)
+		_ = outR.Close()
+		_ = outW.Close()
 		s.cleanup()
 		return nil, err
 	}
-	s.outR = stdout
-	s.errR = stderr
+	s.outR = outR
+	s.errR = errR
+	cmd.Stdout = outW
+	cmd.Stderr = errW
 	configureProcessGroup(cmd)
 	if err := cmd.Start(); err != nil {
-		_ = stdinR.Close()
-		_ = stdinW.Close()
+		closeFile(stdinR)
+		_ = outW.Close()
+		_ = errW.Close()
+		_ = outR.Close()
+		_ = errR.Close()
 		s.cleanup()
 		return nil, fmt.Errorf("could not start OpenVPN: %w", err)
 	}
-	// The child owns its copy of the read end.
-	_ = stdinR.Close()
+	// The child owns its copies; close the parent's write ends so the readers
+	// see EOF when the process (and any descendants) exit (P8).
+	_ = outW.Close()
+	_ = errW.Close()
+	closeFile(stdinR)
 
+	readersDone := make(chan struct{})
 	var outWG sync.WaitGroup
 	outWG.Add(2)
 	go func() {
 		defer outWG.Done()
-		s.readProcessOutput(stdout)
+		s.readProcessOutput(outR)
 	}()
 	go func() {
 		defer outWG.Done()
-		s.readProcessOutput(stderr)
+		s.readProcessOutput(errR)
 	}()
+	go func() {
+		outWG.Wait()
+		close(readersDone)
+	}()
+	// P11: start the lifecycle goroutine before attaching management so an
+	// early process exit is observed during the dial.
+	go s.waitLocal(cmd, readersDone)
 
 	mgmtCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
-	mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second)
-	cancel()
-	if err != nil {
-		// D40: stop and reap the child and wait for the pipe readers so a
-		// failed start does not leak zombies, goroutines or session files.
-		s.stopOnce.Do(func() { close(s.stopped) })
-		s.closeStdin()
-		killProcessFn(cmd)
-		go s.waitLocal(cmd, &outWG)
-		select {
-		case <-s.done:
-		case <-time.After(5 * time.Second):
-		}
-		if detail := s.recentOutput(); detail != "" {
-			return nil, fmt.Errorf("%w\nOpenVPN output:\n%s", err, detail)
-		}
-		return nil, err
-	}
-
-	// Start the management reader before exposing the client so the lifecycle
-	// goroutine can wait for it before closing the events channel (D2).
-	if !s.attachMgmt(mgmt) {
-		mgmt.Close()
-		select {
-		case <-s.done:
-		case <-time.After(5 * time.Second):
-		}
-		return nil, errors.New("OpenVPN exited during startup")
-	}
+	dialCh := make(chan mgmtDialResult, 1)
 	go func() {
-		defer s.mgmtWG.Done()
-		s.readManagement(mgmt)
+		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second)
+		dialCh <- mgmtDialResult{mgmt: mgmt, err: err}
 	}()
+	select {
+	case res := <-dialCh:
+		cancel()
+		if res.err != nil {
+			// D40: stop and reap the child, bounded; surface ErrStopTimeout
+			// if it is still alive.
+			return nil, s.abortLocal(res.err)
+		}
+		if !s.attachMgmt(res.mgmt) {
+			res.mgmt.Close()
+			_ = waitClosedUntil(s.done, time.Now().Add(stopGracePeriod+killWaitPeriod))
+			return nil, s.startupError(nil)
+		}
+		go func() {
+			defer s.mgmtWG.Done()
+			s.readManagement(res.mgmt)
+		}()
+		s.startNetworkWatcher()
+		return s, nil
+	case <-s.exitedCh:
+		cancel()
+		_ = waitClosedUntil(s.done, time.Now().Add(stopGracePeriod+killWaitPeriod))
+		// A concurrently successful dial must not leak its client.
+		select {
+		case res := <-dialCh:
+			if res.mgmt != nil {
+				res.mgmt.Close()
+			}
+		case <-time.After(time.Second):
+			go func() {
+				if res := <-dialCh; res.mgmt != nil {
+					res.mgmt.Close()
+				}
+			}()
+		}
+		return nil, s.startupError(nil)
+	case <-ctx.Done():
+		cancel()
+		return nil, s.abortLocal(ctx.Err())
+	}
+}
 
-	go s.waitLocal(cmd, &outWG)
-	s.startNetworkWatcher()
-	return s, nil
+type mgmtDialResult struct {
+	mgmt *ManagementClient
+	err  error
+}
+
+// abortLocal stops and reaps a child whose startup failed (D40/P3).
+func (s *Session) abortLocal(cause error) error {
+	s.stopOnce.Do(func() { close(s.stopped) })
+	s.closeStdin()
+	s.mu.Lock()
+	cmd := s.cmd
+	s.mu.Unlock()
+	if cmd != nil && cmd.Process != nil {
+		killProcessFn(cmd)
+	}
+	if !waitClosedUntil(s.done, time.Now().Add(stopGracePeriod+killWaitPeriod)) {
+		if cmd != nil && cmd.Process != nil {
+			killProcessFn(cmd)
+		}
+		base := fmt.Errorf("%w: %v", ErrStopTimeout, cause)
+		if detail := s.recentOutput(); detail != "" {
+			return fmt.Errorf("%w\nOpenVPN output:\n%s", base, detail)
+		}
+		return base
+	}
+	return s.startupError(cause)
+}
+
+func (s *Session) startupError(cause error) error {
+	s.mu.Lock()
+	exitErr := s.exitErr
+	s.mu.Unlock()
+	detail := s.recentOutput()
+	if cause == nil {
+		if exitErr != "" {
+			cause = errors.New(exitErr)
+		} else {
+			cause = errors.New("OpenVPN exited during startup")
+		}
+	}
+	if detail != "" {
+		return fmt.Errorf("%w\nOpenVPN output:\n%s", cause, detail)
+	}
+	return cause
+}
+
+func waitClosedUntil(ch <-chan struct{}, deadline time.Time) bool {
+	remaining := time.Until(deadline)
+	if remaining <= 0 {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+	t := time.NewTimer(remaining)
+	defer t.Stop()
+	select {
+	case <-ch:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
+func closeFile(f *os.File) {
+	if f != nil {
+		_ = f.Close()
+	}
 }
 
 // waitLocal reaps the local helper/OpenVPN process and closes the session once
 // all output and management readers have finished.
-func (s *Session) waitLocal(cmd *exec.Cmd, outWG *sync.WaitGroup) {
-	// The pipes must be drained before Wait is called, otherwise the last
-	// lines (for example AUTH_FAILED) are lost (D41).
-	outWG.Wait()
+func (s *Session) waitLocal(cmd *exec.Cmd, readersDone <-chan struct{}) {
 	waitErr := cmd.Wait()
+	s.mu.Lock()
+	if waitErr != nil {
+		s.exitErr = waitErr.Error()
+	}
+	s.mu.Unlock()
 	s.markExited()
 	mgmt := s.currentMgmt()
 	if mgmt != nil {
 		mgmt.Close()
 	}
+	// P8: wait a bounded time for the readers so normal exits still deliver
+	// their last lines (D41), then close the read ends if a descendant is
+	// holding the pipe open.
+	select {
+	case <-readersDone:
+	case <-time.After(2 * time.Second):
+		s.closeOutputReaders()
+		select {
+		case <-readersDone:
+		case <-time.After(2 * time.Second):
+		}
+	}
 	s.mgmtWG.Wait()
 	s.closeStdin()
 	s.cleanup()
-	errText := ""
-	if waitErr != nil {
-		errText = waitErr.Error()
-	}
+	s.mu.Lock()
+	errText := s.exitErr
+	s.mu.Unlock()
 	if s.isStopped() {
 		errText = ""
 	}
 	s.finish.Do(func() {
 		s.emit(Event{Kind: EventExited, Error: errText})
 		s.closeEvents()
+	})
+}
+
+func (s *Session) closeOutputReaders() {
+	s.outClose.Do(func() {
+		if s.outR != nil {
+			_ = s.outR.Close()
+		}
+		if s.errR != nil {
+			_ = s.errR.Close()
+		}
 	})
 }
 
@@ -447,12 +612,7 @@ func (s *Session) stopLocal(cmd *exec.Cmd) {
 	if mgmt := s.currentMgmt(); mgmt != nil {
 		mgmt.Close()
 	}
-	if s.outR != nil {
-		_ = s.outR.Close()
-	}
-	if s.errR != nil {
-		_ = s.errR.Close()
-	}
+	s.closeOutputReaders()
 	s.cleanup()
 	s.finish.Do(func() {
 		s.emit(Event{Kind: EventExited, Error: msg})
@@ -563,7 +723,21 @@ func (s *Session) readManagement(mgmt *ManagementClient) {
 				continue
 			}
 			s.mu.Lock()
+			wasConnected := s.connected
 			s.connected = state == model.StateConnected
+			if state == model.StateConnected {
+				if !wasConnected {
+					s.connectedAt = time.Now()
+				}
+				if ev.TunName != "" {
+					s.tunName = ev.TunName
+				}
+				var ips []string
+				if ev.LocalIP != "" {
+					ips = append(ips, ev.LocalIP)
+				}
+				s.vpnIPs = ips
+			}
 			s.mu.Unlock()
 			var errText string
 			if state == model.StateAuthFailed {
@@ -732,10 +906,12 @@ func SweepSessions(dataDir string) error {
 	}
 	for _, e := range entries {
 		p := filepath.Join(dir, e.Name())
-		overwriteTree(p)
-		if err := os.RemoveAll(p); err != nil {
-			return err
+		if e.IsDir() && sessionDirLocked(p) {
+			// A live instance owns this session directory (P6).
+			continue
 		}
+		overwriteTree(p)
+		_ = os.RemoveAll(p)
 	}
 	return nil
 }
@@ -766,7 +942,7 @@ func overwriteFile(path string) {
 	if err != nil || !st.Mode().IsRegular() || st.Size() <= 0 || st.Size() > 1<<20 {
 		return
 	}
-	f, err := os.OpenFile(path, os.O_WRONLY, 0o600)
+	f, err := openForOverwrite(path, st)
 	if err != nil {
 		return
 	}
@@ -778,20 +954,28 @@ func overwriteFile(path string) {
 
 func (s *Session) cleanup() {
 	s.cleanupOnce.Do(func() {
+		if s.lock != nil {
+			_ = s.lock.Close()
+			s.lock = nil
+		}
 		if s.tempDir == "" {
 			return
 		}
 		// Best-effort overwrite of the credential files before unlinking them.
 		for _, name := range []string{"credentials", "key.pass", "management.pass"} {
 			p := filepath.Join(s.tempDir, name)
-			if st, err := os.Stat(p); err == nil && st.Mode().IsRegular() {
-				if f, err := os.OpenFile(p, os.O_WRONLY, 0o600); err == nil {
-					zeros := make([]byte, st.Size())
-					_, _ = f.Write(zeros)
-					_ = f.Sync()
-					f.Close()
-				}
+			st, err := os.Lstat(p)
+			if err != nil || !st.Mode().IsRegular() {
+				continue
 			}
+			f, err := openForOverwrite(p, st)
+			if err != nil {
+				continue
+			}
+			zeros := make([]byte, st.Size())
+			_, _ = f.Write(zeros)
+			_ = f.Sync()
+			_ = f.Close()
 		}
 		_ = os.RemoveAll(s.tempDir)
 	})
