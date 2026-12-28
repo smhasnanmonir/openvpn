@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"sort"
@@ -122,6 +123,7 @@ func (s *Service) importOne(path string, companions map[string][]byte, index int
 		return fail(err.Error())
 	}
 	clean = profile.WithServerCertificateUsage(clean)
+	clean = profile.WithoutCredentialDirectives(clean)
 	if !profile.ValidateTrust(clean).Allowed {
 		return fail("This profile does not retain a usable CA or tls-remote trust anchor after sanitization.")
 	}
@@ -198,7 +200,12 @@ func (s *Service) importOne(path string, companions map[string][]byte, index int
 }
 
 func readBounded(path string, max int64) ([]byte, error) {
-	st, err := os.Stat(path)
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	st, err := f.Stat()
 	if err != nil {
 		return nil, err
 	}
@@ -208,7 +215,14 @@ func readBounded(path string, max int64) ([]byte, error) {
 	if st.Size() > max {
 		return nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), max)
 	}
-	return os.ReadFile(path)
+	data, err := io.ReadAll(io.LimitReader(f, max+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > max {
+		return nil, fmt.Errorf("%s is larger than %d bytes", filepath.Base(path), max)
+	}
+	return data, nil
 }
 
 func displayName(fileName string) string {

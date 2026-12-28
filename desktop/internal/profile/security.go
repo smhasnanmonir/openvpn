@@ -32,11 +32,16 @@ var cipherDirectives = map[string]bool{
 // data-ciphers or data-ciphers-fallback directive.
 func LegacyCipherFindings(config string) []LegacyFinding {
 	var out []LegacyFinding
-	for _, line := range strings.Split(config, "\n") {
-		name, value, ok := directive(line)
-		if !ok || !cipherDirectives[name] || value == "" {
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind != entryLine || len(e.args) < 2 {
 			continue
 		}
+		name := strings.ToLower(e.args[0])
+		if !cipherDirectives[name] {
+			continue
+		}
+		value := strings.Join(e.args[1:], " ")
 		for _, entry := range strings.Split(value, ":") {
 			cipher := strings.TrimSpace(entry)
 			if cipher == "" {
@@ -48,6 +53,32 @@ func LegacyCipherFindings(config string) []LegacyFinding {
 		}
 	}
 	return out
+}
+
+// ValidateNoDisabledCrypto refuses cipher none, data-ciphers none and auth
+// none unconditionally: they disable the data-channel protection regardless of
+// the user's cipher policy.
+func ValidateNoDisabledCrypto(config string) error {
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind != entryLine || len(e.args) < 2 {
+			continue
+		}
+		name := strings.ToLower(e.args[0])
+		switch name {
+		case "cipher", "data-ciphers", "data-ciphers-fallback", "auth":
+		default:
+			continue
+		}
+		for _, token := range e.args[1:] {
+			for _, entry := range strings.Split(token, ":") {
+				if strings.EqualFold(strings.TrimSpace(entry), "none") {
+					return fmt.Errorf("this profile sets %s to none, which disables data-channel protection; the desktop client refuses it", name)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 // ValidateAEADOnly returns an actionable error when the profile pins a
@@ -141,22 +172,19 @@ func removePullFilters(config string, predicate func(name string) bool) string {
 }
 
 func pullFilterMatchDirective(line string) (string, bool) {
-	name, value, ok := directive(line)
-	if !ok || name != "pull-filter" {
+	args, err := TokenizeLine(line)
+	if err != nil || len(args) < 3 || strings.ToLower(args[0]) != "pull-filter" {
 		return "", false
 	}
-	parts := fields(value)
-	if len(parts) < 2 {
-		return "", false
-	}
-	match := strings.TrimSpace(strings.TrimPrefix(value, parts[0]))
-	if len(match) >= 2 && strings.HasPrefix(match, `"`) && strings.HasSuffix(match, `"`) {
-		match = strings.Trim(match, `"`)
-	}
+	match := strings.TrimSpace(args[2])
 	if match == "" {
 		return "", false
 	}
-	return strings.ToLower(fields(match)[0]), true
+	parts := fields(match)
+	if len(parts) == 0 {
+		return "", false
+	}
+	return strings.ToLower(parts[0]), true
 }
 
 // ParseCipherPolicy converts a persisted string to a policy.

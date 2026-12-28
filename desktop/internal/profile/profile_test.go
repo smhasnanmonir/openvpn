@@ -37,13 +37,27 @@ func TestWithServerCertificateUsage(t *testing.T) {
 	if again := WithServerCertificateUsage(got); again != got {
 		t.Fatal("transform is not idempotent")
 	}
-	explicit := baseProfile() + "remote-cert-tls client\n"
-	if out := WithServerCertificateUsage(explicit); out != explicit {
-		t.Fatal("an explicit remote-cert directive must not be changed")
+	explicit := baseProfile() + "remote-cert-tls client\nremote-cert-ku 80\nremote-cert-eku clientAuth\n"
+	out := WithServerCertificateUsage(explicit)
+	if strings.Contains(out, "remote-cert-tls client") || strings.Contains(out, "remote-cert-ku") ||
+		strings.Contains(out, "remote-cert-eku") {
+		t.Fatalf("profile-supplied certificate constraints survived:\n%s", out)
+	}
+	if strings.Count(out, "remote-cert-tls server") != 1 {
+		t.Fatalf("expected exactly one remote-cert-tls server:\n%s", out)
+	}
+	withName := baseProfile() + "verify-x509-name vpn.example name\n"
+	out = WithServerCertificateUsage(withName)
+	if !strings.Contains(out, "verify-x509-name vpn.example name") || !strings.Contains(out, "remote-cert-tls server") {
+		t.Fatalf("a non-empty verify-x509-name must be kept:\n%s", out)
 	}
 	pinned := baseProfile() + "<peer-fingerprint>\nAA:BB\n</peer-fingerprint>\n"
-	if out := WithServerCertificateUsage(pinned); out != pinned {
-		t.Fatal("a peer-fingerprint profile must not get a second policy")
+	out = WithServerCertificateUsage(pinned)
+	if !strings.Contains(out, "remote-cert-tls server") {
+		t.Fatalf("peer-fingerprint profile did not get remote-cert-tls server:\n%s", out)
+	}
+	if again := WithServerCertificateUsage(out); again != out {
+		t.Fatal("transform is not idempotent")
 	}
 }
 
@@ -60,8 +74,11 @@ func TestTrustPolicy(t *testing.T) {
 		t.Fatalf("expected fingerprint-only rejection, got %+v", d)
 	}
 	tlsRemote := "client\ndev tun\nremote vpn.example.com 1194\nauth-user-pass\ntls-remote vpn.example.com\n"
-	if d := ValidateTrust(tlsRemote); !d.Allowed {
-		t.Fatalf("tls-remote profile rejected: %s", d.Message)
+	if d := ValidateTrust(tlsRemote); d.Allowed || !strings.Contains(d.Message, "tls-remote") {
+		t.Fatalf("tls-remote-only profile must be rejected with a clear message, got %+v", d)
+	}
+	if d := ValidateTrust("client\ndev tun\nremote vpn.example.com 1194\n<CA>\nAA\n</CA>\n"); d.Allowed {
+		t.Fatal("inline tags must be matched case-sensitively; <CA> is not a CA")
 	}
 	if !HasIgnoredPeerFingerprint(baseProfile() + "<peer-fingerprint>\nAA\n</peer-fingerprint>\n") {
 		t.Fatal("expected peer-fingerprint to be detected")
@@ -183,14 +200,53 @@ func TestInlineExternalFiles(t *testing.T) {
 	if !strings.Contains(out, "<ca>") || !strings.Contains(out, "<cert>") || !strings.Contains(out, "<key>") {
 		t.Fatalf("inline blocks missing:\n%s", out)
 	}
-	if strings.Contains(out, "auth-user-pass") {
+	if strings.Contains(out, "creds.txt") {
 		t.Fatal("auth-user-pass file reference should be removed")
+	}
+	if !strings.Contains(out, "\nauth-user-pass\n") && !strings.HasPrefix(out, "auth-user-pass\n") {
+		t.Fatalf("the bare auth-user-pass directive must be kept for Parse:\n%s", out)
 	}
 	if len(warnings) == 0 {
 		t.Fatal("expected inlining warnings")
 	}
 	if _, _, err := InlineExternalFiles(cfg, map[string][]byte{}); err == nil {
 		t.Fatal("missing companion file must fail")
+	}
+}
+
+func TestInlineExternalFilesPreservesAuthFlags(t *testing.T) {
+	cfg := "client\ndev tun\nremote x 1194\nca ca.crt\nauth-user-pass creds.txt\naskpass key.pass\n"
+	files := map[string][]byte{"ca.crt": []byte(pemBlock("CERTIFICATE", "ca"))}
+	out, _, err := InlineExternalFiles(cfg, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Parse(out, "p.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Metadata.NeedsPassword || !res.Metadata.PrivateKeyNeed {
+		t.Fatalf("flags lost: %+v", res.Metadata)
+	}
+	if strings.Contains(out, "creds.txt") || strings.Contains(out, "key.pass") {
+		t.Fatalf("file references survived:\n%s", out)
+	}
+}
+
+func TestInlineExternalFilesTLSKeyArguments(t *testing.T) {
+	files := map[string][]byte{
+		"ta.key":  []byte(pemBlock("OpenVPN Static key V1", "ta")),
+		"tc2.key": []byte(pemBlock("OpenVPN Static key V1", "tc2")),
+	}
+	out, _, err := InlineExternalFiles("client\ntls-auth ta.key 1\ntls-crypt-v2 tc2.key force-cookie\n", files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "<tls-auth>") || !strings.Contains(out, "key-direction 1") {
+		t.Fatalf("tls-auth direction lost:\n%s", out)
+	}
+	if !strings.Contains(out, "<tls-crypt-v2>") || strings.Contains(out, "tls-crypt-v2 tc2.key") {
+		t.Fatalf("tls-crypt-v2 was not inlined from its first token:\n%s", out)
 	}
 }
 
@@ -233,6 +289,12 @@ static-challenge "Enter token" 1
 	}
 	if _, err := Parse("client\ndev tap\nremote x 1194\n", "tap.ovpn"); err == nil {
 		t.Fatal("TAP must be rejected")
+	}
+	if _, err := Parse("client\ndev-type tap\nremote x 1194\n", "tap.ovpn"); err == nil {
+		t.Fatal("dev-type tap must be rejected")
+	}
+	if _, err := Parse("client\ndev tun\nremote x 1194\nverify-x509-name \"\" name\n", "x.ovpn"); err == nil {
+		t.Fatal("an empty verify-x509-name must be rejected")
 	}
 	if _, err := Parse("client\ndev tun\nconfig /tmp/x\n", "x.ovpn"); err == nil {
 		t.Fatal("config includes must be rejected")
@@ -277,11 +339,16 @@ func TestBuildRuntimeConfig(t *testing.T) {
 	}
 	for _, want := range []string{
 		"tun-mtu 1400", `pull-filter reject "cipher"`, "data-ciphers AES-256-GCM",
-		"setenv OPENVPN_DESKTOP_REQUIRE_DNS 1", "setenv OPENVPN_DESKTOP_FALLBACK_DNS 1.1.1.1",
+		`pull-filter ignore "setenv-safe DESKTOP_"`, "tls-version-min 1.2",
 		"auth-nocache", "connect-retry-max 6", "remote-cert-tls server",
 	} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("expected %q in runtime config:\n%s", want, out)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		if strings.HasPrefix(line, "setenv") && strings.Contains(strings.ToUpper(line), "OPENVPN_DESKTOP_") {
+			t.Fatalf("DNS policy must not be passed through setenv: %q", line)
 		}
 	}
 	if strings.Contains(out, "up /tmp/evil.sh") {
@@ -353,5 +420,311 @@ func TestRuntimeWarnings(t *testing.T) {
 	s.KillSwitch = false
 	if len(RuntimeWarnings(s)) != 0 {
 		t.Fatalf("expected no warnings, got %v", RuntimeWarnings(s))
+	}
+}
+
+func TestTokenizeLineMatchesOpenVPN(t *testing.T) {
+	tests := []struct {
+		line string
+		want []string
+	}{
+		{"up /tmp/x", []string{"up", "/tmp/x"}},
+		{"--up /tmp/x", []string{"up", "/tmp/x"}},
+		{"--up", []string{"up"}},
+		{"--", []string{"--"}},
+		{`"up" /tmp/x`, []string{"up", "/tmp/x"}},
+		{`'up' '/tmp/x'`, []string{"up", "/tmp/x"}},
+		{"up\vx", []string{"up", "x"}},
+		{"up\fx", []string{"up", "x"}},
+		{"up\rx", []string{"up", "x"}},
+		{"up\tx", []string{"up", "x"}},
+		{"  up   x  ", []string{"up", "x"}},
+		{`"foo"bar`, []string{"foo", "bar"}},
+		{`foo"bar"`, []string{`foo"bar"`}},
+		{`"a\"b"`, []string{`a"b`}},
+		{`a\\b`, []string{`a\b`}},
+		{`foo\ bar baz`, []string{"foo bar", "baz"}},
+		{`'a\b'`, []string{`a\b`}},
+		{"foo # comment", []string{"foo"}},
+		{"foo#bar", []string{"foo#bar"}},
+		{`"a#b" c`, []string{"a#b", "c"}},
+		{"# comment", nil},
+		{"; comment", nil},
+		{`\# not an escape`, nil},
+		{`"" x`, []string{"", "x"}},
+		{"", nil},
+	}
+	for _, tc := range tests {
+		got, err := TokenizeLine(tc.line)
+		if err != nil {
+			t.Fatalf("TokenizeLine(%q) error: %v", tc.line, err)
+		}
+		if len(got) != len(tc.want) {
+			t.Fatalf("TokenizeLine(%q) = %q, want %q", tc.line, got, tc.want)
+		}
+		for i := range got {
+			if got[i] != tc.want[i] {
+				t.Fatalf("TokenizeLine(%q) = %q, want %q", tc.line, got, tc.want)
+			}
+		}
+	}
+	bad := []string{
+		`"unterminated`,
+		`'unterminated`,
+		`foo\`,
+		`\`,
+		`u\p x`,
+		`foo\q`,
+		`foo\#bar`,
+		"foo\x00bar",
+	}
+	for _, line := range bad {
+		if got, err := TokenizeLine(line); err == nil {
+			t.Fatalf("TokenizeLine(%q) accepted as %q", line, got)
+		}
+	}
+}
+
+func FuzzTokenize(f *testing.F) {
+	seeds := []string{
+		"client", "--up /tmp/x", `"up" x`, `u\p x`, "up\vx", `'a b' c`,
+		"foo # comment", "<ca>", "setenv opt\tup x", "a\\\\b", `"a\"b"`,
+	}
+	for _, s := range seeds {
+		f.Add(s)
+	}
+	f.Fuzz(func(t *testing.T, line string) {
+		args, err := TokenizeLine(line)
+		if err != nil {
+			return
+		}
+		for _, arg := range args {
+			if strings.ContainsRune(arg, 0) {
+				t.Fatalf("token contains NUL for %q: %q", line, args)
+			}
+		}
+		if len(args) > 0 && len(args[0]) >= 3 && strings.HasPrefix(args[0], "--") {
+			t.Fatalf("leading -- was not stripped for %q: %q", line, args)
+		}
+	})
+}
+
+func TestSanitizeConfigRejectsBypassesAndFiles(t *testing.T) {
+	dangerous := []string{
+		// D3 tokenizer bypasses.
+		`--up /tmp/evil`,
+		`"up" /tmp/evil`,
+		`'up' /tmp/evil`,
+		`u\p /tmp/evil`,
+		"up\v/tmp/evil",
+		"up\f/tmp/evil",
+		"up\r/tmp/evil",
+		`--script-security 2`,
+		`--config /tmp/evil`,
+		`--log /etc/shadow`,
+		`--pull-filter accept redirect-gateway`,
+		"setenv opt\tup /tmp/evil",
+		"setenv opt block-outside-dns",
+		`setenv-safe DESKTOP_REQUIRE_DNS 0`,
+		`setenv-safe OPENVPN_DESKTOP_REQUIRE_DNS 1`,
+		`setenv "DESKTOP_FULL_DNS" 0`,
+		`setenv FOO bar`,
+		`setenv FORWARD_COMPATIBLE 1`,
+		// D4 missing script/plugin hooks.
+		`ipchange /tmp/evil`,
+		`client-crresponse /tmp/evil`,
+		`tls-crypt-v2-verify /tmp/evil`,
+		`dns-updown /tmp/evil`,
+		`win-sys /tmp/evil`,
+		`ignore-unknown-option capath`,
+		// D7 file-path options.
+		`http-proxy proxy.example 8080 /etc/passwd`,
+		`http-proxy proxy.example 8080 auto`,
+		`http-proxy proxy.example 8080 stdin`,
+		`socks-proxy proxy.example 1080 /etc/passwd`,
+		`http-proxy-user-pass /tmp/up`,
+		`replay-persist /tmp/replay`,
+		`capath /etc/ssl/certs`,
+		`pkcs12 /tmp/cert.p12`,
+		`extra-certs /tmp/extra.pem`,
+		`crl-verify /tmp/crl.pem`,
+		`dh /tmp/dh.pem`,
+		`secret /tmp/secret.key`,
+		`tmp-dir /tmp`,
+		`dev-node /dev/net/tun`,
+		`auth-gen-token-secret /tmp/token`,
+		`ifconfig-pool-persist /tmp/ipp.txt`,
+		`route-method /tmp/x`,
+		`ip-win32 /tmp/x`,
+		`service /tmp/x`,
+		`msg-channel /tmp/x`,
+		`ca /etc/ssl/ca.crt`,
+		`cert client.crt`,
+		`key client.key`,
+		`tls-auth ta.key`,
+		`tls-crypt ta.key`,
+		`tls-crypt-v2 key`,
+		// D50 / D48 / D84 / D49.
+		`route-noexec`,
+		`ifconfig-noexec`,
+		`tls-remote vpn.example.com`,
+		`dev-type tap`,
+		`dev tap0`,
+		`cipher none`,
+		`data-ciphers AES-256-GCM:none`,
+		`auth none`,
+		`verify-x509-name "" name`,
+		"up\t/tmp/evil",
+		"up\x00x",
+		`up "unterminated`,
+	}
+	for _, line := range dangerous {
+		out, removed := SanitizeConfig("client\ndev tun\nremote x 1194\n" + line + "\n")
+		if strings.Contains(out, line) {
+			t.Fatalf("line %q survived sanitization:\n%s", line, out)
+		}
+		if len(removed) == 0 {
+			t.Fatalf("line %q was not reported as removed:\n%s", line, out)
+		}
+	}
+	// A malformed line must not make the following directive disappear.
+	out, _ := SanitizeConfig("client\ndev tun\nup \"unterminated\nremote x 1194\n")
+	if !strings.Contains(out, "remote x 1194") {
+		t.Fatalf("valid line after an invalid line was lost:\n%s", out)
+	}
+}
+
+func TestSanitizeConfigAllowsSafeClientDirectives(t *testing.T) {
+	allowed := []string{
+		"client", "tls-client", "dev tun", "dev-type tun", "proto udp",
+		"remote vpn.example.com 1194", "remote-random", "resolv-retry infinite",
+		"nobind", "persist-key", "persist-tun", "key-direction 1",
+		"tls-client", "cipher AES-256-GCM", "data-ciphers AES-256-GCM:CHACHA20-POLY1305",
+		"data-ciphers-fallback AES-256-GCM", "auth SHA256", "auth-user-pass",
+		"auth-nocache", "auth-retry none", "remote-cert-tls server",
+		"verify-x509-name vpn.example name", "tls-version-min 1.2",
+		"tls-version-max 1.3", "tls-cipher TLS-ECDHE-RSA-WITH-AES-256-GCM-SHA384",
+		"tls-ciphersuites TLS_AES_256_GCM_SHA384", "tls-groups X25519",
+		"compress lz4", "allow-compression no", "mute 20", "mute-replay-warnings",
+		"verb 4", "reneg-sec 3600", "keepalive 10 120", "ping 10", "ping-restart 60",
+		"ping-exit 30", "connect-retry 5 60", "connect-retry-max 6",
+		"server-poll-timeout 10", "hand-window 60", "float", "fragment 1300",
+		"mssfix 1400", "tun-mtu 1400", "sndbuf 0", "rcvbuf 0",
+		"explicit-exit-notify 3", "redirect-gateway def1", "route 10.0.0.0 255.0.0.0",
+		"route-ipv6 2001:db8::/32", "route-nopull", "block-ipv6", "pull",
+		"dhcp-option DNS 10.0.0.1", "block-outside-dns", "register-dns",
+		"static-challenge \"Enter token\" 1", "setenv CLIENT_CERT 0",
+		"setenv UV_USER 1", "push-peer-info", "peer-fingerprint AA:BB",
+		"http-proxy proxy.example 8080", "socks-proxy proxy.example 1080",
+		"http-proxy-option VERSION 1.1", "allow-recursive-routing",
+		"ifconfig-nowarn", "topology subnet", "inactive 600", "tun-ipv6",
+		"allow-pull-fqdn", "machine-readable-output", "askpass",
+	}
+	for _, line := range allowed {
+		out, removed := SanitizeConfig("client\ndev tun\nremote x 1194\n" + line + "\n")
+		if !strings.Contains(out, line) {
+			t.Fatalf("safe line %q was removed (removed=%v):\n%s", line, removed, out)
+		}
+	}
+	// Inline PKI blocks are kept verbatim; unknown/uppercase tags are removed.
+	cfg := "client\ndev tun\nremote x 1194\n<ca>\nPEM-BODY\n</ca>\n<CA>\nBAD\n</CA>\n<auth-user-pass>\nu\np\n</auth-user-pass>\n"
+	out, _ := SanitizeConfig(cfg)
+	if !strings.Contains(out, "PEM-BODY") {
+		t.Fatalf("inline CA was removed:\n%s", out)
+	}
+	if strings.Contains(out, "BAD") || strings.Contains(out, "auth-user-pass") {
+		t.Fatalf("disallowed inline block survived:\n%s", out)
+	}
+}
+
+func TestBuildTLSVersionFloor(t *testing.T) {
+	for _, cfg := range []string{
+		"client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n",
+		"client\ndev tun\nremote x 1194\ntls-version-min 1.0\n" + caBlock("ca") + "\n",
+		"client\ndev tun\nremote x 1194\ntls-version-min 1.1 or-highest\n" + caBlock("ca") + "\n",
+	} {
+		out, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: settings.Default()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(out, "tls-version-min 1.0") || strings.Contains(out, "tls-version-min 1.1") {
+			t.Fatalf("weaker TLS version survived:\n%s", out)
+		}
+		if strings.Count(out, "tls-version-min") != 1 || !strings.Contains(out, "tls-version-min 1.2") {
+			t.Fatalf("TLS 1.2 floor missing:\n%s", out)
+		}
+	}
+	for _, version := range []string{"1.2", "1.3"} {
+		cfg := "client\ndev tun\nremote x 1194\ntls-version-min " + version + "\n" + caBlock("ca") + "\n"
+		out, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: settings.Default()})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(out, "tls-version-min") != 1 || !strings.Contains(out, "tls-version-min "+version) {
+			t.Fatalf("profile TLS %s was changed:\n%s", version, out)
+		}
+	}
+}
+
+func TestParseAuthFlagsFromFileDirectives(t *testing.T) {
+	cfg := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\nauth-user-pass creds.txt\naskpass key.pass\n"
+	in, _, err := InlineExternalFiles(cfg, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	res, err := Parse(in, "p.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Metadata.NeedsPassword || !res.Metadata.PrivateKeyNeed {
+		t.Fatalf("flags = %+v", res.Metadata)
+	}
+}
+
+func TestParseRouteNopullWarning(t *testing.T) {
+	cfg := "client\ndev tun\nremote x 1194\nroute-nopull\n" + caBlock("ca") + "\n"
+	res, err := Parse(cfg, "p.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, w := range res.Warnings {
+		if strings.Contains(w, "route-nopull") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("route-nopull warning missing: %v", res.Warnings)
+	}
+}
+
+func TestParseInlineAuthUserPassRemovedAndFlagged(t *testing.T) {
+	cfg := "client\ndev tun\nremote x 1194\n<auth-user-pass>\nuser\npass\n</auth-user-pass>\n" + caBlock("ca") + "\n"
+	res, err := Parse(cfg, "p.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Metadata.NeedsPassword {
+		t.Fatalf("inline auth-user-pass did not set NeedsPassword: %+v", res.Metadata)
+	}
+	clean, _ := SanitizeConfig(cfg)
+	if strings.Contains(clean, "auth-user-pass") || strings.Contains(clean, "pass") {
+		t.Fatalf("inline credentials survived sanitization:\n%s", clean)
+	}
+	if _, err := BuildRuntimeConfig("client\ndev-type tap\nremote x 1194\n"+caBlock("ca")+"\n",
+		BuildOptions{Settings: settings.Default()}); err == nil {
+		t.Fatal("BuildRuntimeConfig accepted dev-type tap")
+	}
+}
+
+func TestParseRejectsDisabledCrypto(t *testing.T) {
+	for _, line := range []string{"cipher none", "data-ciphers none", "auth none", "data-ciphers AES-256-GCM:none"} {
+		cfg := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n" + line + "\n"
+		if _, err := Parse(cfg, "x.ovpn"); err == nil {
+			t.Fatalf("Parse accepted %q", line)
+		}
+		if _, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: settings.Default()}); err == nil {
+			t.Fatalf("BuildRuntimeConfig accepted %q", line)
+		}
 	}
 }

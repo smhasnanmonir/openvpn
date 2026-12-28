@@ -8,31 +8,44 @@ import "strings"
 // by the Android client and is harmless.
 const ClientCertDisabledDirective = "setenv CLIENT_CERT 0"
 
-var serverCertificateDirectives = []string{
-	"remote-cert-tls",
-	"remote-cert-eku",
-	"remote-cert-ku",
-	"tls-remote",
-	"verify-x509-name",
+// WithServerCertificateUsage removes any profile-supplied remote-cert-tls,
+// remote-cert-ku and remote-cert-eku constraints (including a client constraint
+// or an empty list) and always appends `remote-cert-tls server`. A certificate
+// signed by the configured CA would otherwise be accepted even if it is a
+// client certificate, which is a server-impersonation risk. A non-empty
+// verify-x509-name is kept as an additional pin; malformed lines are dropped.
+func WithServerCertificateUsage(config string) string {
+	cleaned := removeDirectives(config, "remote-cert-tls", "remote-cert-ku", "remote-cert-eku")
+	cleaned = removeInvalidVerifyX509NameLines(cleaned)
+	return appendLines(cleaned, "remote-cert-tls server")
 }
 
-// WithServerCertificateUsage appends `remote-cert-tls server` when the profile
-// uses a CA but does not already constrain the server certificate usage. A
-// certificate signed by the configured CA would otherwise be accepted even if
-// it is a client certificate, which is a server-impersonation risk.
-func WithServerCertificateUsage(config string) string {
-	if hasDirective(config, serverCertificateDirectives...) {
+func removeInvalidVerifyX509NameLines(config string) string {
+	entries, trailing := scanConfig(config)
+	out := make([]string, 0, len(entries))
+	changed := false
+	for _, entry := range entries {
+		if entry.kind == entryLine && len(entry.args) > 0 &&
+			strings.EqualFold(entry.args[0], "verify-x509-name") {
+			if !validVerifyX509NameArgs(entry.args) {
+				changed = true
+				continue
+			}
+		}
+		out = append(out, entry.raw...)
+	}
+	if !changed {
 		return config
 	}
-	if hasDirective(config, "peer-fingerprint") || hasInlineBlock(config, "peer-fingerprint") {
-		return config
-	}
-	if !hasDirective(config, "ca") && !hasInlineBlock(config, "ca") {
-		return config
-	}
-	lines, trailing := splitConfig(config)
-	lines = append(lines, "remote-cert-tls server")
-	return joinConfig(lines, trailing)
+	return joinConfig(out, trailing)
+}
+
+// WithoutCredentialDirectives removes the bare auth-user-pass and askpass
+// directives from a stored profile. The import metadata (NeedsPassword /
+// PrivateKeyNeed) records that they were present; at connect time the
+// privileged helper receives the credentials from the encrypted vault.
+func WithoutCredentialDirectives(config string) string {
+	return removeDirectives(config, "auth-user-pass", "askpass")
 }
 
 // DeclaresUserPasswordAuth reports a real auth-user-pass directive or inline
@@ -47,15 +60,17 @@ func DeclaresUserPasswordAuth(config string) bool {
 // DeclaresExternalPki reports an explicit EXTERNAL_PKI request, which this
 // client cannot satisfy.
 func DeclaresExternalPki(config string) bool {
-	for _, line := range strings.Split(config, "\n") {
-		name, value, ok := directive(line)
-		if !ok {
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind != entryLine || len(e.args) == 0 {
 			continue
 		}
+		name := strings.ToLower(e.args[0])
 		if name == "external_pki" {
 			return true
 		}
-		if name == "setenv" && strings.HasPrefix(strings.ToLower(value), "opt external_pki") {
+		if name == "setenv" && len(e.args) >= 3 &&
+			strings.EqualFold(e.args[1], "opt") && strings.EqualFold(e.args[2], "external_pki") {
 			return true
 		}
 	}
@@ -65,9 +80,14 @@ func DeclaresExternalPki(config string) bool {
 // WithoutClientCertificate appends the marker used by profiles that sign in
 // with a username/password and have no client certificate.
 func WithoutClientCertificate(config string) string {
-	for _, line := range strings.Split(config, "\n") {
-		name, value, ok := directive(line)
-		if ok && name == "setenv" && strings.EqualFold(strings.TrimSpace(value), "CLIENT_CERT 0") {
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind != entryLine || len(e.args) < 3 {
+			continue
+		}
+		if strings.EqualFold(e.args[0], "setenv") &&
+			strings.EqualFold(e.args[1], "CLIENT_CERT") &&
+			strings.TrimSpace(e.args[2]) == "0" {
 			return config
 		}
 	}
@@ -78,20 +98,20 @@ func WithoutClientCertificate(config string) string {
 // suites (no ECDHE suite). Such a pin makes a TLS 1.3-only provider stall until
 // the connection timeout. Pins that still contain an ECDHE suite are kept.
 func NegotiableTLSCiphers(config string) string {
-	lines, trailing := splitConfig(config)
-	out := make([]string, 0, len(lines))
+	entries, trailing := scanConfig(config)
+	out := make([]string, 0, len(entries))
 	changed := false
-	for _, line := range lines {
-		name, value, ok := directive(line)
-		if !ok || name != "tls-cipher" {
-			out = append(out, line)
+	for _, entry := range entries {
+		if entry.kind != entryLine || len(entry.args) < 2 || !strings.EqualFold(entry.args[0], "tls-cipher") {
+			out = append(out, entry.raw...)
 			continue
 		}
+		value := strings.Join(entry.args[1:], ":")
 		suites := strings.FieldsFunc(value, func(r rune) bool {
 			return r == ':' || r == ' ' || r == '\t'
 		})
 		if len(suites) == 0 {
-			out = append(out, line)
+			out = append(out, entry.raw...)
 			continue
 		}
 		hasECDHE := false
@@ -102,7 +122,7 @@ func NegotiableTLSCiphers(config string) string {
 			}
 		}
 		if hasECDHE {
-			out = append(out, line)
+			out = append(out, entry.raw...)
 		} else {
 			changed = true
 		}
@@ -113,11 +133,11 @@ func NegotiableTLSCiphers(config string) string {
 	return joinConfig(out, trailing)
 }
 
-// hasInlineBlock reports whether <tag> ... </tag> is present (case-insensitive).
+// hasInlineBlock reports whether an exact-case <tag> ... </tag> block is present.
 func hasInlineBlock(config, tag string) bool {
-	open := "<" + strings.ToLower(tag) + ">"
-	for _, line := range strings.Split(config, "\n") {
-		if strings.ToLower(strings.TrimSpace(line)) == open {
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind == entryBlock && e.closed && e.tag == tag {
 			return true
 		}
 	}
@@ -125,23 +145,16 @@ func hasInlineBlock(config, tag string) bool {
 }
 
 // InlineBlock returns the body of the first <tag> block, without the tags.
+// Tags are matched case-sensitively as OpenVPN does.
 func InlineBlock(config, tag string) (string, bool) {
-	open := "<" + strings.ToLower(tag) + ">"
-	close := "</" + strings.ToLower(tag) + ">"
-	var body []string
-	inside := false
-	for _, line := range strings.Split(config, "\n") {
-		t := strings.ToLower(strings.TrimSpace(line))
-		if !inside {
-			if t == open {
-				inside = true
+	entries, _ := scanConfig(config)
+	for _, e := range entries {
+		if e.kind == entryBlock && e.closed && e.tag == tag {
+			if len(e.raw) < 2 {
+				return "", true
 			}
-			continue
+			return strings.Join(e.raw[1:len(e.raw)-1], "\n"), true
 		}
-		if t == close {
-			return strings.Join(body, "\n"), true
-		}
-		body = append(body, line)
 	}
 	return "", false
 }
