@@ -24,7 +24,7 @@ separate and root-only.
 | `internal/dnspolicy` | Literal-only resolver validation, octal/loopback/link-local rejection, fallback parsing, pushed/fallback/refusal decisions, address-family filtering, `foreign_option` parsing. |
 | `internal/vault` | Create/open round-trip, `0600` mode, wrong password, missing vault, duplicate create, password change, lock, profile deletion removes credentials, short-password rejection. |
 | `internal/ovpn` | Management state/bytecount/log parsing (including the bare `state` CSV line), state mapping, retry backoff/jitter/budget, SCRV1 credentials, log classification. |
-| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, managed `setenv` stripping, trusted-binary lookup, per-app nft rule generation, default-route parsing. |
+| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, tokenizer-based managed-`setenv` stripping, trusted-binary lookup with parent-directory checks, owner-checked reads, DNS refusal marker/kill-parent injection, session file lock + cleanup uid rule, stale temp-tree pruning, peer-uid rule, per-app nft rule generation, default-route parsing. |
 | `internal/perapp` | Executable matching with ` (deleted)` normalization, `/proc` scanning of the test binary. |
 | `internal/security` | Credential/key log redaction and truncation. |
 | `internal/app` | Import, dedupe, trust rejection, companion inlining, delete, synchronous policy errors, settings validation, fatal-error classification, captive-portal probe/detection/pause behaviour. |
@@ -58,8 +58,9 @@ Requirements: Linux, root (CAP_NET_ADMIN + `/dev/net/tun`), `openvpn`,
    (`192.168.123.1` server, `192.168.123.2` client) and runs the OpenVPN server
    in the server namespace, so the host firewall cannot interfere;
 3. builds the privileged helper;
-4. invokes `dns-up` with no pushed resolver and asserts that the fail-closed
-   policy refuses the connection with an explanatory message;
+4. writes a `policy.json` with `requireDns: true`, invokes `dns-up --policy
+   <path>` in a subshell with no pushed resolver, and asserts a non-zero exit,
+   the explanatory message and the `dns-refused` marker;
 5. runs `TestLiveTunnel` inside the client namespace with `-tags integration`.
 
 The test imports the generated client profile, sets `Require tunnel DNS` off
@@ -268,8 +269,9 @@ Run on a real desktop with a real provider (or the local live-test server):
 - [ ] Per-app + kill switch: bypassed packets are allowed by the mark rule;
       non-selected packets are still dropped.
 - [ ] Kill switch: enable, connect, disconnect; verify no non-tunnel traffic
-      escapes and the table is removed. `kill -9` the app, verify traffic is
-      blocked, then `sudo openvpn-desktop-helper cleanup` restores it.
+      escapes and the table is removed by the GUI's `run --cleanup`. `kill -9`
+      the app, verify traffic is blocked, then
+      `sudo openvpn-desktop-helper run --cleanup` restores it.
 - [ ] Public IP check with and without the tunnel; verify the address changes.
 - [ ] Captive portal: connect, check network, pause, open the sign-in page in a
       browser, sign in, press **I signed in — reconnect**; verify the tunnel
@@ -286,8 +288,9 @@ Run on a real desktop with a real provider (or the local live-test server):
       and closes the service. Without a session, Quit exits without a prompt.
 - [ ] Lock vault; verify the UI returns to unlock, credentials are cleared in
       the form, and connections stop.
-- [ ] Remember on this device: off by default; opting in stores the password
-      and **Forget saved password** removes it.
+- [ ] Remember on this device: off by default; opting in stores the password,
+      **Forget saved password** removes it, **Lock vault** forgets it, and
+      **Quit** keeps it.
 - [ ] Delete a profile; verify its credentials are gone.
 - [ ] Copy logs; verify credential/key lines are redacted.
 - [ ] Light/dark/system theme; window resize; min size.
@@ -311,7 +314,7 @@ Run on a real desktop with a real provider (or the local live-test server):
   desktop resolver), Wi-Fi↔cellular changes, and apps with several child
   processes/wrapper scripts.
 - Real Windows and macOS tunnels, DNS behavior (Windows `--block-outside-dns`
-  does not cover DoH, LLMNR or mDNS), upgrade/reboot behavior, code
+  does not cover DoH/DoT, LLMNR or mDNS), upgrade/reboot behavior, code
   signing/notarization. The service installers themselves were smoke-tested on
   hosted runners. Use the checklists in
   [`windows-macos.md`](windows-macos.md); the shared service core and packaging

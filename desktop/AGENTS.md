@@ -4,19 +4,19 @@
 > in [`../android/AGENTS.md`](../android/AGENTS.md); the monorepo overview is in
 > [`../AGENTS.md`](../AGENTS.md).
 
-## Status snapshot (2026-11-17)
+## Status snapshot (2026-12-28)
 
 | Item | Value |
 |---|---|
 | Product | Production-minded Linux/Windows/macOS OpenVPN client in Go + MyGo native UI |
 | Version | 1.0.0 (`mygo.json`) |
 | Branch | `feat/desktop-production` (PR #37; android/desktop restructure + desktop app) |
-| Unit tests | **102 test functions / 15 packages / 0 failures** (`go test ./... -count=1`) |
+| Unit tests | **All packages pass** (`go test ./... -count=1`); `TestWindowsTokenACLs` skips without elevation; round-2 gates include `-count=10` and `TestFatalFlagsResetOnConnected -count=50` |
 | Vet/build | `go vet ./...`, `go build ./...` clean |
 | Packaging | `./scripts/build-helpers.sh && go tool mygo build` → Linux binary + `.deb`/`.rpm`/tarball (helper included), Windows NSIS setup (helper included), macOS app/dmg (helper in `Contents/Resources`) |
 | Cross-compile | `GOOS=windows/amd64`, `GOOS=darwin/arm64`, `GOOS=linux/arm64` all build clean; helpers for linux/windows/darwin amd64+arm64 are built by `scripts/build-helpers.sh` |
 | Live tunnel | **PASS**: local OpenVPN 2.7 server in a server netns, client in a client netns; TLS 1.3, cert auth, `CONNECTED`, IP `10.8.0.2`, ping through tunnel, counters, redacted logs, clean disconnect (`scripts/test-live-tunnel.sh`) |
-| Parity additions | System tray + minimize-to-tray, captive-portal probe/pause/sign-in/reconnect, start-at-login (XDG/Run key/LaunchAgent) + auto-connect after unlock (no stored password), Linux per-app split tunneling (cgroup v2 + nftables/policy routing, include/exclude, new-process monitor, DNS resolver pinning), Windows service + macOS launchd helper with token-authenticated loopback jobs, one-click helper install, signed `desktop-v*` updates |
+| Parity additions | System tray + minimize-to-tray, captive-portal probe/pause/sign-in/reconnect, start-at-login (XDG/Run key/LaunchAgent) + auto-connect after unlock (no stored password), Linux per-app split tunneling (cgroup v2 + nftables/policy routing, include/exclude, new-process monitor, DNS resolver pinning), Windows service (named pipe) + macOS launchd helper (Unix socket) with mutual HMAC challenge-response (token never on the wire), one-click helper install, signed `desktop-v*` updates; service protocol v3, profile allowlist + TLS 1.2 floor, static challenge over management, Linux kill-switch lifecycle via `run --cleanup` |
 | Headless launch | Xvfb + openbox creates the 1120×800 `"OpenVPN Desktop"` window; MyGo's GL surface makes raw screenshots unreliable, so the viewport test is authoritative |
 | Not done | Independent pen test/audit; real Windows/macOS tunnel and DNS, reboot/upgrade tests; SignPath Foundation application/certificate and live production signing (workflow and post-build injection are implemented) |
 | Next action | Apply to SignPath Foundation, configure the SignPath project/secrets (`docs/signpath.md`), run `docs/windows-macos.md` on real Windows/macOS, publish `desktop-v1.0.0` draft, then external audit (`docs/release.md`) |
@@ -43,9 +43,10 @@
    execute a user-writable binary.
 8. Update manifests/archives are signed with the Ed25519 key whose public half
    is in `mygo.json`; never commit the private key or ship an unsigned tag.
-9. The kill switch is opt-in, removed on normal exit, and recoverable with
-   `openvpn-desktop-helper cleanup`. Do not claim system-wide protection when it
-   is off.
+9. The kill switch is opt-in, kept across in-session retries, and removed by
+   the GUI's `helper run --cleanup` on the final stop and at Service start;
+   manual recovery is `sudo openvpn-desktop-helper run --cleanup`. Do not claim
+   system-wide protection when it is off.
 10. Split tunneling/compression/cipher opt-ins must stay explicit and warned.
 11. No analytics, telemetry, crash reporter, account or backend. The only
    optional request is the public-IP check to the configured URL.
@@ -129,14 +130,18 @@ mutate view state from a background goroutine directly.
   only allow that. It runs the server in its own netns so host firewall rules
   cannot drop tunnel ICMP.
 - **Helper logout:** the helper execs/forwards signals to OpenVPN; a SIGKILL can
-  leave the kill switch table behind. `cleanup` is the recovery path.
+  leave the kill switch table behind. `sudo openvpn-desktop-helper run --cleanup`
+  (or `cleanup` from a root shell) is the recovery path.
 - **DNS in namespaces:** `resolvectl`/`resolvconf` may not apply inside a test
   netns, so the live test disables “Require tunnel DNS”. Do not read that as the
   fail-closed path being untested; `internal/dnspolicy` unit tests cover it.
 - **Credentials temp files:** they live only for the session; overwrite and
   delete them together with the session directory.
-- **OpenVPN option blacklist:** add newly discovered code-loading/script options
-  to `internal/profile/sanitize.go`. Polkit/sudo is safer than setuid.
+- **Profile allowlist:** `internal/profile/sanitize.go` is an allowlist using
+  the OpenVPN-compatible tokenizer; it rejects NUL/254+-byte lines and drops
+  `<connection>` blocks, file-path PKI options and anything script/plugin/
+  management-related. Add new safe client options deliberately. Polkit/sudo is
+  safer than setuid.
 - **Per-app split:** the helper creates a private cgroup v2 tree, marks with
   nftables, and adds fwmark 0x1 policy rules/table 51820. Keep the VPN process
   in the `vpn` cgroup (include mode), keep the system resolver on the VPN path,
@@ -144,13 +149,19 @@ mutate view state from a background goroutine directly.
   New processes are matched by `/proc/PID/exe` with a one-second monitor;
   wrapper scripts match the interpreter. The kill switch allows mark 0x1 only
   when per-app split is active.
-- **Windows/macOS service:** the GUI sends a token-authenticated job to the
-  service; the service runs `helper run` as a child. Never log the token or
-  credentials, keep the root config SYSTEM/Administrators or root 0600, keep the
-  Windows temp DACL and macOS `0700` dirs, and use `--block-outside-dns` on
-  Windows / `networksetup` on macOS. Kill switch/per-app are Linux-only and must
-  stay hidden/rejected elsewhere. Real-device tests and signing are still
-  required.
+- **Windows/macOS service:** the GUI and service complete a mutual HMAC
+  handshake over a Windows named pipe (SYSTEM + installing-user DACL) or a
+  macOS Unix socket in a root-owned 0755 dir (peer uid check); the token is
+  never sent on the wire and the job carries no token. The service runs
+  `helper run` as a child in a Job Object (Windows, created suspended then
+  resumed) or process group. Keep the root config SYSTEM/Administrators or root
+  0600 with the installing identity, keep the Windows temp DACL and macOS
+  `0700` dirs, use `--disable-dco` + `--block-outside-dns` + `--pull-filter
+  ignore "block-outside-dns"` on Windows / `networksetup` on macOS. Persistent
+  DNS state: `/var/lib/openvpn-desktop`, `/Library/Application Support/OpenVPN
+  Desktop/state`, `%ProgramData%\OpenVPN Desktop`. Kill switch/per-app are
+  Linux-only and must stay hidden/rejected elsewhere. Real-device tests and
+  signing are still required.
 - **Captive portal:** the probe treats a redirect or 200 as a portal; keep
   `--dns-updown disable` so OpenVPN cannot apply DNS behind the policy. Never
   open a portal URL without `captiveportal.ValidatePortalURL`.
@@ -175,3 +186,5 @@ mutate view state from a background goroutine directly.
   checklist in `docs/testing.md` (StatusNotifier host, real portal, logout/login).
 - If a security policy changed: update `SECURITY.md`, `docs/architecture.md`,
   `docs/testing.md`, `docs/parity.md` and the relevant unit tests.
+- Round-2 test gates: `go test ./internal/ovpn ./internal/app ./internal/helper ./internal/serviceproto -count=10` and
+  `go test ./internal/app -run TestFatalFlagsResetOnConnected -count=50`.

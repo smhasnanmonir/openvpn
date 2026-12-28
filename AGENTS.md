@@ -9,13 +9,13 @@
 >
 > This file only describes the monorepo layout and cross-cutting rules.
 
-## Status snapshot (2026-11-17)
+## Status snapshot (2026-12-28)
 
 | Item | Value |
 |---|---|
-| Branch | `feat/desktop-production` (PR #37; restructure + desktop client) |
+| Branch | `fix/integration` (round-2 integration of desktop/session/profile/helper/UI and Android fix branches) |
 | Android | Moved to `android/`; Gradle project root is now `android/`; native submodule is `android/third_party/openvpn3`; Android CI uses `working-directory: android` |
-| Desktop | `desktop/` Go + MyGo client, 1.0.0; 102 tests / 15 packages; live tunnel PASS; Linux/Windows/macOS packages with bundled helper; signed update feed configured |
+| Desktop | `desktop/` Go + MyGo client, 1.0.0; all unit tests pass on Windows (service tests need real-device verification); live tunnel PASS on Linux; Linux/Windows/macOS packages with bundled helper; service protocol v3 (named pipe/Unix socket + mutual HMAC), DNS policy file, profile allowlist + TLS 1.2 floor, kill-switch `run --cleanup` lifecycle, static challenge over management; signed update feed configured |
 | Shared CI | `.github/workflows/android.yml`, `.github/workflows/desktop.yml`, `.github/workflows/desktop-release.yml`, `.github/workflows/security.yml` (Android SBOM), Dependabot for Gradle/Go/Actions |
 | Root docs | `README.md` (overview), this file, `LICENSE`; detailed docs live in each client |
 
@@ -48,6 +48,10 @@ desktop/
   header patches in `android/app/src/main/cpp/CMakeLists.txt`.
 - The desktop GUI stays unprivileged; only `desktop/cmd/openvpn-desktop-helper`
   runs as root, and it must re-sanitize profiles and control OpenVPN's argv.
+  The Linux kill switch is removed by `helper run --cleanup` (kept across
+  retries); service tokens are never sent on the wire; Windows uses
+  `--disable-dco` (TAP-Windows6) and both clients must not claim device testing
+  that has not happened.
 - No secrets, credentials, private keys or profiles in logs, commits or CI.
 - No analytics/backend in either client.
 - Do not push, merge, edit issues/PRs or add closing references unless the user

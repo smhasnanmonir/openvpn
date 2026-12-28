@@ -2,7 +2,61 @@
 
 ## Unreleased
 
-<!-- integration: add entries from other fix branches after merge -->
+### Security (helper/service round 2)
+
+- DNS fail-closed hook no longer relies on OpenVPN's ignored route-up exit
+  code: a refusal writes `dns-refused` next to the root-owned `policy.json`,
+  SIGTERMs the OpenVPN parent, and `helper run` returns distinct exit code 78
+  which the GUI treats as a fatal DNS policy error without retrying.
+- Input files opened by the helper require `O_NOFOLLOW`/no-reparse and the exact
+  invoking uid (root-owned files such as `/etc/shadow` are refused for a
+  non-root caller); setuid sessions switch to real uid 0 before OpenVPN so the
+  re-executed DNS hooks keep working, with commands restricted to `run`/`doctor`
+  in setuid mode. sudo relies on the sudoers `run *` rule and pkexec on polkit
+  `auth_admin`; the install script rewrites older broad sudoers rules.
+- The session lock uses an OS file lock (`flock`/`LockFileEx`) instead of a
+  reused pid; `run --cleanup` takes the lock and allows cleanup only for the
+  same invoking uid. Managed `setenv`/`setenv-safe` stripping now uses the
+  OpenVPN-compatible tokenizer and drops `SUDO_*`, `PKEXEC_*`, `LD_*`, `PATH`
+  and `HOME`; hooks require `getuid()==0`.
+- Service protocol version 3: Windows named pipe (`SYSTEM` + installing-user
+  DACL, `FILE_FLAG_FIRST_PIPE_INSTANCE`, remote clients rejected, client SQOS
+  identification, `0x12019b` user rights), macOS Unix socket with peer-uid
+  check, mutual HMAC-SHA256 challenge-response with the token never sent on the
+  wire and removed from Job JSON; pre-auth deadline, 8-connection cap, pre-v2
+  configs refused with "reinstall the helper".
+- Windows: reparse-point-free config writes and final-path verification on
+  handles; explicit ProgramData owner/SD; `--user-sid` identity validation
+  against the installing SID's `ProfileList` directory; Windows driver
+  corrected to `--disable-dco` + `--block-outside-dns` + `--register-dns` +
+  `--pull-filter ignore "block-outside-dns"` (OpenVPN 2.7 ignores
+  `--windows-driver`; the bundled 2.7.1 MSI installs TAP-Windows6 by default);
+  MSI staged in protected ProgramData with a no-write-share handle and system
+  `msiexec.exe`, with its log kept; recovery actions on non-crash failures;
+  child created suspended and assigned to a `KILL_ON_JOB_CLOSE` Job Object
+  before resume; Windows stop uses OpenVPN `--service` event instead of
+  management login (taskkill remains the 5 s fallback); uninstall schedules
+  running image/version/dir with `MOVEFILE_DELAY_UNTIL_REBOOT` and reports it.
+- macOS: Developer ID signature/Team ID verification with `-R` or SHA-256
+  equality for unsigned/adhoc builds; `/usr/lib` and `/System/Library` dyld
+  shared-cache deps trusted without stat; user token written with `Setgroups`
+  plus dropped euid/gid; `/bin/launchctl`.
+- Profile: allowlist keeps numeric `port`/`rport`/`lport` and `fast-io`;
+  `<connection>` blocks dropped; 254+-byte/NUL rejection and TLS 1.2 floor
+  documented.
+- Static-challenge profiles now authenticate over management
+  (`--management-query-passwords`) with SCRV1 or concatenated password instead
+  of an auth file (fixes double SCRV1 wrapping).
+- Kill switch: table is atomic (one nft transaction), allows only the profile
+  server protocol/port and broadcast/multicast DHCP, and is kept across retries;
+  the GUI calls `run --cleanup` on final stop (Disconnect, fatal/retries,
+  Close/Lock) and at Service start; docs recommend
+  `sudo openvpn-desktop-helper run --cleanup`.
+- Per-app split filters by invoking uid (UID 0 matches all), restores original
+  cgroups; stale session/temp trees (`run-*`, `svc-*`, `tmp-*`) are overwritten
+  before removal in persistent state directories.
+- Reliable `internal/ovpn` service tests over the production transport and a
+  deterministic fatal-verify-error test (no retry after P7 stop).
 
 ### Added
 
@@ -24,9 +78,9 @@
   steps, and refuse to modify an already published release. Unsigned macOS
   assets are not shipped. Update manifests themselves are not signed by MyGo
   0.9.x; only archive/delta digests are verified, which is a known limitation.
-- Windows **Require tunnel DNS** relies on `block-outside-dns` with the driver
-  selected by the helper (see `internal/helper/platform_windows.go`); it does
-  not cover DoH, LLMNR or mDNS.
+- Windows **Require tunnel DNS** relies on `block-outside-dns` with
+  `--disable-dco` selecting TAP-Windows6 (installed by default by the bundled
+  2.7.1 MSI); it does not cover DoH/DoT, LLMNR or mDNS.
 
 ### Reliability
 
@@ -67,7 +121,7 @@
 - Privileged helper separation: unprivileged GUI, sanitized OpenVPN argv,
   trusted binary paths and process-group cleanup.
 - Windows `OpenVPNDesktopHelper` LocalSystem service and macOS launchd daemon,
-  with a token-authenticated loopback protocol and protected token files.
+  with a token-authenticated local service protocol and protected token files.
 - One-click helper install from the GUI (UAC/polkit/osascript), bundled helper
   binaries in every platform package, and Windows/macOS start-at-login.
 - Bundled Windows OpenVPN 2.7.1 installer with digest verification and clearer
@@ -82,6 +136,6 @@
 - Windows/macOS real-device tunnel tests, code signing/notarization and an
   independent security audit remain release gates.
 - Kill switch and per-app split tunneling are Linux-only.
-- Windows DNS relies on `--block-outside-dns` with the driver selected by the
-  helper (see `internal/helper/platform_windows.go`); it does not cover DoH,
-  LLMNR or mDNS.
+- Windows DNS relies on `--block-outside-dns` with `--disable-dco`
+  (TAP-Windows6, installed by default by the bundled MSI); it does not cover
+  DoH/DoT, LLMNR or mDNS.

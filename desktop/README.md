@@ -28,7 +28,7 @@ where OpenVPN runs as a privileged system process.
 | Credentials | Username/password, private-key password, and static-challenge response. The static-challenge response is used for one connection and never written to the vault. |
 | Storage | One password-encrypted vault: Argon2id key derivation + AES-256-GCM, atomic writes, `0600` file in a `0700` directory. Profiles, credentials and settings are all inside the ciphertext. |
 | Connection | System OpenVPN 2.7+ (`openvpn`), controlled over its management interface with state, byte counters, logs and bounded automatic reconnects. |
-| DNS | Fail-closed: if the server pushes no usable resolver and **Require tunnel DNS** is on, the connection is stopped. Optional validated IPv4/IPv6 fallback resolvers. Linux applies them through `resolvectl`, `resolvconf` or `/etc/resolv.conf`; macOS uses `networksetup`; Windows relies on OpenVPN's `--block-outside-dns` with the driver selected by the helper (see `internal/helper/platform_windows.go`), which does not cover DoH, LLMNR or mDNS. |
+| DNS | Fail-closed: if the server pushes no usable resolver and **Require tunnel DNS** is on, the connection is stopped. The DNS policy travels in a root-owned `policy.json` passed to the helper hook with `--policy`; a refusal writes `dns-refused` and SIGTERMs the OpenVPN parent because OpenVPN ignores the route-up exit code. Optional validated IPv4/IPv6 fallback resolvers. Linux applies them through `resolvectl`, `resolvconf` or `/etc/resolv.conf`; macOS uses `networksetup`; Windows uses `--disable-dco` (TAP-Windows6) and `--block-outside-dns`, which does not cover DoH/DoT, LLMNR or mDNS. |
 | MTU | Automatic or 1500 / 1400 / 1280, with `pull-filter ignore tun-mtu` so the server cannot override it. |
 | Compression | Compatibility (`allow-compression asym`) or Strict (`allow-compression no` + server-push rejection). |
 | Ciphers | Profile default or AEAD-only (AES-GCM / ChaCha20-Poly1305), with a server-push rejection filter. |
@@ -36,7 +36,7 @@ where OpenVPN runs as a privileged system process.
 | Kill switch | **Linux only:** opt-in nftables output policy that allows only loopback, the tunnel, DHCP, IPv6 neighbour discovery and the VPN server. A recovery command removes a stale table. |
 | Captive portal | Explicit connectivity probe (204 = internet, redirect/200 = portal); **Pause VPN and sign in**, opens a validated http(s) sign-in page, then **I signed in — reconnect** checks the network and reconnects. The tunnel is never shown as protected while paused. |
 | Tray and startup | System tray with Show/Connect/Disconnect/Quit that reflects connection state, optional minimize-to-tray (on by default on Windows/macOS when a tray exists), start-at-login on Linux (XDG), Windows (Run key) and macOS (LaunchAgent), starts minimized to the tray when available, and auto-connect after the vault is unlocked. The master password is not stored unless you opt in to **Remember on this device**. |
-| Windows/macOS | Privileged helper **service**: Windows `OpenVPNDesktopHelper` (LocalSystem) and a macOS launchd daemon; token-authenticated loopback jobs, shared sanitization, OpenVPN management and log streaming. The helper is bundled with each installer and installed from the GUI with one administrator prompt. Windows DNS uses `--block-outside-dns` with the driver selected by the helper (see `internal/helper/platform_windows.go`; it does not cover DoH, LLMNR or mDNS); macOS DNS uses `networksetup`. |
+| Windows/macOS | Privileged helper **service**: Windows `OpenVPNDesktopHelper` (LocalSystem) and a macOS launchd daemon. The service uses a Windows named pipe (SYSTEM + installing-user DACL) or a macOS Unix socket in a root-owned directory, with a mutual HMAC-SHA256 challenge-response (the token is never sent on the wire), shared sanitization, OpenVPN management and log streaming. The helper is bundled with each installer and installed from the GUI with one administrator prompt. Windows selects TAP-Windows6 with `--disable-dco` and uses `--block-outside-dns` (no DoH/DoT/LLMNR/mDNS coverage); macOS DNS uses `networksetup`. |
 | Privacy | No analytics, crash reporter, account or backend. The only network request besides the VPN is the optional public-IP check (`https://api.ipify.org` by default). |
 | Logs | In-memory 500-line ring buffer, credential/key lines redacted, copy/clear from the UI. Nothing is written to disk. |
 | UI | Native MyGo UI: Home, Profiles, Logs, Settings; desktop notifications; tray icon; menu shortcuts; light/dark/system theme; auto-updates from `desktop-v*` releases (archives are Ed25519-signed; manifest metadata is not signed). |
@@ -78,13 +78,13 @@ where OpenVPN runs as a privileged system process.
 - **Linux:** production target; per-app split tunneling, nftables kill switch,
   XDG start-at-login, root helper, live-tunnel verified. Packages include the
   helper and can install it through the GUI's polkit prompt.
-- **Windows:** LocalSystem helper service, bundled OpenVPN 2.7.1 with
-  the driver selected by the helper (see `internal/helper/platform_windows.go`;
-  installed during helper setup), start at login, tray/captive portal/public
-  IP, route-based split; per-app/kill switch are Linux-only. Windows **Require
-  tunnel DNS** relies on `--block-outside-dns`, which does not cover DoH, LLMNR
-  or mDNS. The NSIS installer includes the helper and starts the service with
-  UAC; the GUI offers the same install if it was skipped. Real-device tunnel
+- **Windows:** LocalSystem helper service, bundled OpenVPN 2.7.1 installer
+  (which installs TAP-Windows6 by default; OpenVPN is forced to it with
+  `--disable-dco`), start at login, tray/captive portal/public IP, route-based
+  split; per-app/kill switch are Linux-only. Windows **Require tunnel DNS**
+  relies on `--block-outside-dns`, which does not cover DoH/DoT, LLMNR or mDNS.
+  The NSIS installer includes the helper and starts the service with UAC; the
+  GUI offers the same install if it was skipped. Real-device tunnel
   verification remains.
 - **macOS:** launchd privileged helper, root-owned OpenVPN copy,
   `networksetup` DNS, start at login, tray/captive portal/public IP, route-based
@@ -102,10 +102,11 @@ Windows/macOS details, requirements and verification checklists:
 - Linux, Windows 10/11 or macOS 13+.
 - **OpenVPN 2.7+.** Linux: root-owned and not group/world writable. Windows:
   none needed up front. The helper install runs the bundled official OpenVPN
-  2.7.1 installer, which installs the OpenVPN driver selected by the helper
-  (see `internal/helper/platform_windows.go`); an existing
+  2.7.1 installer (TAP-Windows6 is the default driver feature; the helper
+  passes `--disable-dco` to select it); an existing
   `C:\Program Files\OpenVPN` installation is reused. macOS: Homebrew or
-  official; the installer copies it into a root-owned location.
+  official; the installer copies it and its non-system dylibs into a root-owned
+  location.
 - Go 1.27+ to build from source; the release installers do not need Go.
 - Linux: `nft` for the kill switch (optional), `resolvectl` or `resolvconf` for
   DNS (or a writable `/etc/resolv.conf`), and `pkexec` (polkit) or `sudo`.
@@ -146,9 +147,12 @@ version next to the installed binary; after an app update, Settings shows
 **Update privileged helper** if the service is stale.
 
 - **Linux:** the `.deb`/`.rpm` place the root-owned helper in
-  `/opt/openvpn-desktop/`; the GUI uses `pkexec` to install a polkit action.
-  The portable tarball's helper is user-owned, so the GUI refuses to elevate it;
-  run `sudo ./scripts/install-helper.sh` once for that layout.
+  `/opt/openvpn-desktop/`; the GUI uses `pkexec` (polkit `auth_admin`, so a
+  password prompt is shown on each privileged action) to install a polkit
+  action. The sudo fallback writes only `${HELPER} run *` to sudoers; setuid is
+  restricted to `run`/`doctor`/`version`. The portable tarball's helper is
+  user-owned, so the GUI refuses to elevate it; run
+  `sudo ./scripts/install-helper.sh` once for that layout.
 - **Windows:** the NSIS installer starts the LocalSystem service with UAC; if it
   is skipped, the GUI runs the bundled helper with `runas`.
 - **macOS:** the GUI runs the bundled helper with `osascript` administrator
@@ -282,12 +286,17 @@ location/fingerprint; lock vault.
 
 ## Security in one page
 
-- The profile is untrusted. The importer and the helper both remove `up`,
-  `down`, `route-up`, `plugin`, `config`, `management`, `script-security`,
-  `auth-user-pass`, `askpass`, `engine`, `providers`, PKCS#11 providers,
-  `tls-verify`, `client-connect`, `iproute`, and every `pull-filter` before
-  OpenVPN sees the profile. The helper builds the argv (management endpoint,
-  route-up/down scripts, `auth-nocache`, credentials path) itself.
+- The profile is untrusted. `internal/profile` uses an allowlist of client
+  directives (scripts, plugins, `config`, `management`, `ignore-unknown-option`,
+  arbitrary pull-filters, file-writing/file-reading options and
+  `<connection>` blocks are dropped or rejected), rejects any profile with a
+  NUL byte or a raw line of 254+ bytes, inlines PKI only from `<ca>`,
+  `<cert>`, `<key>`, `<tls-auth>`, `<tls-crypt>`, `<tls-crypt-v2>` and
+  `<peer-fingerprint>` blocks, and enforces a TLS 1.2 floor. The helper
+  re-sanitizes the profile and builds the argv (management endpoint,
+  route-up/down scripts with `--policy`, `auth-nocache`, credentials path)
+  itself. `static-challenge` profiles answer credentials over the management
+  interface rather than an auth file.
 - The helper resolves binaries only from fixed root-owned locations and runs
   them with a minimal environment; it never uses a user `PATH`.
 - Credentials are written to `0600` files for the life of a connection,
@@ -297,15 +306,22 @@ location/fingerprint; lock vault.
   at import and again at connect; `remote-cert-tls server` is always enforced.
 - DNS is fail-closed by default; resolvers of an address family the tunnel does
   not carry are dropped instead of unblocking that family.
-- The Linux kill switch is opt-in, drops everything except the
-  tunnel/server/DHCP/NDP, and is removed on exit. If the app is force-killed,
-  run `openvpn-desktop-helper cleanup`. Windows and macOS have no app kill
-  switch.
+- The Linux kill switch is opt-in and drops everything except the tunnel,
+  the profile's server protocol/port, broadcast DHCP/NDP and (with per-app
+  split) marked bypass traffic. It stays installed across in-session retries
+  and the GUI removes it with `helper run --cleanup` on the final stop and once
+  at startup to recover a crash. Manual recovery:
+  `sudo openvpn-desktop-helper run --cleanup`. Windows and macOS have no app
+  kill switch.
 - Update archives are signed with the built-in Ed25519 key; the update manifest
   metadata (version/URL) is not signed, so preserving the release feed's
   integrity is still required.
-- **Remember on this device** is off by default and is the only way the master
-  password is stored; everything else stays in the encrypted vault.
+- **Remember on this device** is opt-in/off by default and is the only way
+  the master password is stored. **Lock vault** forgets the remembered
+  password; **Quit** keeps it. Everything else stays in the encrypted vault.
+- Network-interface changes and sleep/resume while connected trigger a
+  management `signal SIGUSR1` reconnect (not for single-use static-challenge
+  sessions).
 
 Full threat model, cryptographic details, limitations and reporting:
 [`SECURITY.md`](SECURITY.md).
@@ -318,7 +334,7 @@ Full threat model, cryptographic details, limitations and reporting:
 |---|---|
 | “The privileged helper is not ready” | Run `sudo ./scripts/install-helper.sh` (or `polkit`/`sudo` explicitly), then restart the app. Check `openvpn-desktop-helper doctor`. |
 | `pkexec` prompt does not appear | No polkit agent in the session. Use `sudo ./scripts/install-helper.sh sudo`, or install a polkit authentication agent. |
-| Windows helper service not ready | Run the PowerShell installer as administrator; check `Get-Service OpenVPNDesktopHelper`. The helper install also installs the bundled OpenVPN 2.7.1 with the driver selected by the helper (see `internal/helper/platform_windows.go`); if that step failed, run `openvpn-desktop-helper.exe install-service` again from the app folder. See `docs/windows-macos.md`. |
+| Windows helper service not ready | Run the PowerShell installer as administrator; check `Get-Service OpenVPNDesktopHelper`. The helper install also installs the bundled OpenVPN 2.7.1 (TAP-Windows6; `--disable-dco`); if that step failed, run `openvpn-desktop-helper.exe install-service` again from the app folder. See `docs/windows-macos.md`. |
 | macOS helper service not ready | Run `sudo ./scripts/install-macos-service.sh`; check `launchctl print system/com.smhasnanmonir.openvpndesktop.helper`; install OpenVPN 2.7+. |
 | Per-app split will not start | It needs Linux cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`), `nft`, `ip`, a non-VPN default route and the privileged helper. The connection is aborted rather than silently ignoring the setting. |
 | A newly started app uses the wrong path for a moment | The monitor scans once per second; there is a short window. Select the real executable (`/proc/PID/exe`), not a wrapper script. |
@@ -329,7 +345,7 @@ Full threat model, cryptographic details, limitations and reporting:
 | Large downloads stall | Lower the MTU (Settings → 1400 or 1280). |
 | Provider needs LZO compression | Keep **Compression: Compatibility**; switch to Strict only if the provider does not require compression. |
 | “non-AEAD data cipher” error | The profile pins a CBC cipher and **Data ciphers: AEAD only** is selected. Use the profile-default policy or a provider that offers AES-GCM/ChaCha20-Poly1305. |
-| Network is blocked after a crash with the Linux kill switch on | `sudo openvpn-desktop-helper cleanup` removes the nftables table and restores `/etc/resolv.conf`. |
+| Network is blocked after a crash with the Linux kill switch on | `sudo openvpn-desktop-helper run --cleanup` removes the nftables table and restores `/etc/resolv.conf` (the helper's state lives in `/var/lib/openvpn-desktop`). |
 | `openvpn` not found / not trusted | Install OpenVPN 2.7+ from the distribution; the helper refuses a group/world-writable binary. |
 
 ---

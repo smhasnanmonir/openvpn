@@ -198,9 +198,9 @@ go tool mygo build -platform darwin/universal -sign "Developer ID Application: .
   the archive or delta digest is signed, so a compromised/replayed update feed
   could downgrade the app to an older signed archive. Protect the release feed
   and tag permissions.
-- Windows **Require tunnel DNS** relies on `--block-outside-dns` with the
-  driver selected by the helper (see `internal/helper/platform_windows.go`); it
-  does not cover DoH, LLMNR or mDNS.
+- Windows **Require tunnel DNS** relies on `--block-outside-dns` with
+  `--disable-dco` (TAP-Windows6, installed by default by the bundled MSI); it
+  does not cover DoH/DoT, LLMNR or mDNS.
 - macOS DNS is applied per network service; split-domain DNS is approximate.
 - The macOS installer makes a root-owned copy of OpenVPN; rerun the helper
   install after upgrading OpenVPN so the daemon uses the new binary.

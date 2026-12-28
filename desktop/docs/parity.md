@@ -11,6 +11,10 @@ implemented.
 | Companion file selection | ✅ | Same dialog; missing companion fails the import. |
 | `.ovpn` metadata (server, port, proto, auth) | ✅ | Text parser instead of OpenVPN Core `eval_config`; same fields shown. |
 | Reject TAP | ✅ | TUN only on desktop too. |
+| Profile allowlist / strict tokenizer | ? | Allowlist of safe directives and OpenVPN-compatible tokenizer; NUL bytes and 254+-byte lines reject the profile; `<connection>` blocks and file-path options are dropped. |
+| TLS version floor | ? | `tls-version-min 1.2` enforced (lower removed). |
+| Network-change / sleep reconnect | ? | Interface/sleep watcher sends management `signal SIGUSR1` while connected (skipped for single-use static-challenge sessions). |
+| Static challenge | ? | OpenVPN `static-challenge` profile answered over management (`--management-query-passwords`) with SCRV1 or concatenated password. |
 | Reject `config` includes / plugins | ✅ | Import + helper sanitization. |
 | External PKI handling | ✅ | User/pass-only profiles get a certificate-less marker; true external PKI refused. |
 | Legacy-only `tls-cipher` pin removal | ✅ | Lease ECDHE suites; TLS 1.3 negotiation. |
@@ -32,7 +36,7 @@ implemented.
 | DNS fail-closed | ✅ | `internal/dnspolicy` + helper `dns-up`; abort on refusal. |
 | Fallback DNS | ✅ | Validated IPv4/IPv6 list; family-filtered. |
 | DNS family blocking | ✅ | Resolvers for unrouted families are dropped. |
-| DNS through `resolvectl`/`resolvconf`/`/etc/resolv.conf` | ✅ | Linux; symlink-safe. macOS uses `networksetup` (per network service); Windows relies on `--block-outside-dns` with the driver selected by the helper (see `internal/helper/platform_windows.go`), which does not cover DoH, LLMNR or mDNS. |
+| DNS through `resolvectl`/`resolvconf`/`/etc/resolv.conf` | ? | Linux; symlink-safe. Policy comes from a root-owned file passed with `--policy`. macOS uses `networksetup` (per network service); Windows uses `--disable-dco` (TAP-Windows6) and `--block-outside-dns`, which does not cover DoH/DoT, LLMNR or mDNS. |
 | MTU Auto/1500/1400/1280 | ✅ | `pull-filter ignore tun-mtu` + `tun-mtu`. |
 | Compression compatibility/strict | ✅ | `allow-compression asym/no` + push filters. |
 | AEAD-only cipher policy | ✅ | Validate + `data-ciphers` + push filters. |
@@ -54,8 +58,8 @@ implemented.
 | 16 KB pages / Android platform | ➖ | Android-only. |
 | Backend (#16) and iOS (#20) | ➖ | Out of scope for both clients. |
 
-| Windows privileged service | ✅ | `OpenVPNDesktopHelper` Windows service, LocalSystem, loopback token, bundled OpenVPN 2.7+ with the driver selected by the helper (see `internal/helper/platform_windows.go`), SID-based ACLs, NSIS installer hook and GUI one-click install; cross-compiled/installer-built, real-device tunnel pending. |
-| macOS privileged service | ✅ | launchd daemon, loopback token, root-owned OpenVPN copy, `networksetup` DNS, GUI one-click install; cross-compiled/app-built, real-device tunnel pending. |
+| Windows privileged service | ? | `OpenVPNDesktopHelper` Windows service, LocalSystem, named pipe with SYSTEM + installing-user DACL, mutual HMAC challenge-response (token never on the wire), bundled OpenVPN 2.7.1 MSI with TAP-Windows6 selected by `--disable-dco`, SID-based ACLs, NSIS installer hook and GUI one-click install; cross-compiled/installer-built, real-device tunnel pending. |
+| macOS privileged service | ? | launchd daemon, root-owned Unix socket with peer-uid check, mutual HMAC challenge-response, root-owned OpenVPN with bundled dylibs, `networksetup` DNS, GUI one-click install; cross-compiled/app-built, real-device tunnel pending. |
 
 ## Parity rationale
 
@@ -78,8 +82,9 @@ implemented.
   `NetworkMonitor` capability. The pause state, URL validation and reconnect
   gate are the same product behaviour.
 - **Windows/macOS privilege.** Neither platform has a universal unprivileged
-  TUN API. A privileged helper service authenticates a loopback job with a
-  random token, re-sanitizes the profile and starts OpenVPN. The shared service
+  TUN API. A privileged helper service authenticates both ends with a mutual
+  HMAC challenge-response (Windows named pipe / macOS Unix socket; the token is
+  never sent), re-sanitizes the profile and starts OpenVPN. The shared service
   core and packages are exercised on Linux; the platform wrappers/installers
   build but still need a real device tunnel, signing and notarization.
 - **OpenVPN 3 Core vs OpenVPN 2.7.** The Android app uses a pinned Core with
