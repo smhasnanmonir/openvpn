@@ -243,7 +243,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 			_ = windows.CloseHandle(h)
 			return nil, net.ErrClosed
 		}
-		return &pipeConn{File: os.NewFile(uintptr(h), l.name), addr: pipeAddr(l.name)}, nil
+		return newPipeConn(h, l.name)
 	}
 }
 
@@ -285,13 +285,58 @@ type pipeAddr string
 func (a pipeAddr) Network() string { return "pipe" }
 func (a pipeAddr) String() string  { return string(a) }
 
+// pipeConn is a full-duplex named pipe connection. Reads and writes use
+// separate *os.File values backed by duplicated handles to the same pipe
+// instance: Go's Windows poll.FD tracks a per-File offset updated by both
+// Read and Write, so concurrent reading (service events) and writing (stop
+// message) through a single *os.File is a data race under -race even though
+// the pipe is duplex. Separate os.File values keep the concurrent operations
+// race-free.
 type pipeConn struct {
-	*os.File
-	addr pipeAddr
+	r         *os.File
+	w         *os.File
+	addr      pipeAddr
+	closeOnce sync.Once
+	closeErr  error
+}
+
+func newPipeConn(h windows.Handle, name string) (net.Conn, error) {
+	proc := windows.CurrentProcess()
+	var dup windows.Handle
+	if err := windows.DuplicateHandle(proc, h, proc, &dup, 0, false, windows.DUPLICATE_SAME_ACCESS); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, fmt.Errorf("duplicate the helper pipe handle: %w", err)
+	}
+	return &pipeConn{
+		r:    os.NewFile(uintptr(h), name),
+		w:    os.NewFile(uintptr(dup), name),
+		addr: pipeAddr(name),
+	}, nil
+}
+
+func (c *pipeConn) Read(b []byte) (int, error)  { return c.r.Read(b) }
+func (c *pipeConn) Write(b []byte) (int, error) { return c.w.Write(b) }
+func (c *pipeConn) Close() error {
+	c.closeOnce.Do(func() {
+		rerr := c.r.Close()
+		werr := c.w.Close()
+		if rerr != nil {
+			c.closeErr = rerr
+		} else {
+			c.closeErr = werr
+		}
+	})
+	return c.closeErr
 }
 
 func (c *pipeConn) LocalAddr() net.Addr  { return c.addr }
 func (c *pipeConn) RemoteAddr() net.Addr { return c.addr }
+
+func (c *pipeConn) SetDeadline(t time.Time) error {
+	return errors.Join(c.r.SetDeadline(t), c.w.SetDeadline(t))
+}
+func (c *pipeConn) SetReadDeadline(t time.Time) error  { return c.r.SetReadDeadline(t) }
+func (c *pipeConn) SetWriteDeadline(t time.Time) error { return c.w.SetWriteDeadline(t) }
 
 func dialPipe(ctx context.Context, name string) (net.Conn, error) {
 	namePtr, err := windows.UTF16PtrFromString(name)
@@ -306,7 +351,7 @@ func dialPipe(ctx context.Context, name string) (net.Conn, error) {
 			windows.OPEN_EXISTING,
 			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 		if err == nil {
-			return &pipeConn{File: os.NewFile(uintptr(h), name), addr: pipeAddr(name)}, nil
+			return newPipeConn(h, name)
 		}
 		if errors.Is(err, windows.ERROR_PIPE_BUSY) || (errors.Is(err, windows.ERROR_FILE_NOT_FOUND) && time.Now().Before(deadline)) {
 			select {
