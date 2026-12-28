@@ -39,16 +39,30 @@ object NetworkCapabilityPolicy {
     /**
      * Deterministic choice when several underlying networks match (used on
      * Android versions without registerBestMatchingNetworkCallback). Prefer a
-     * validated network, then the most recently arrived one.
+     * validated network, then a faster transport (ETHERNET > WIFI > CELLULAR >
+     * OTHER), then the most recently arrived one. The transport rank keeps
+     * background cellular kept alive by "Mobile data always active" from
+     * beating the default Wi-Fi network.
      */
     fun betterCandidate(
+        transportA: UnderlyingTransport,
         validatedA: Boolean,
         arrivalA: Long,
+        transportB: UnderlyingTransport,
         validatedB: Boolean,
         arrivalB: Long,
     ): Boolean = when {
         validatedA != validatedB -> validatedA
+        transportRank(transportA) != transportRank(transportB) ->
+            transportRank(transportA) > transportRank(transportB)
         else -> arrivalA > arrivalB
+    }
+
+    private fun transportRank(transport: UnderlyingTransport): Int = when (transport) {
+        UnderlyingTransport.ETHERNET -> 3
+        UnderlyingTransport.WIFI -> 2
+        UnderlyingTransport.CELLULAR -> 1
+        UnderlyingTransport.OTHER -> 0
     }
 }
 

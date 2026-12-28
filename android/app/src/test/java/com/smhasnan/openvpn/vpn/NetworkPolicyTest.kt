@@ -43,11 +43,61 @@ class NetworkPolicyTest {
     }
 
     @Test
-    fun candidateChoicePrefersValidatedThenMostRecentNetwork() {
-        assertTrue(NetworkCapabilityPolicy.betterCandidate(true, 1L, false, 9L))
-        assertFalse(NetworkCapabilityPolicy.betterCandidate(false, 9L, true, 1L))
-        assertTrue(NetworkCapabilityPolicy.betterCandidate(true, 2L, true, 1L))
-        assertFalse(NetworkCapabilityPolicy.betterCandidate(true, 1L, true, 2L))
+    fun candidateChoicePrefersValidatedThenTransportThenMostRecentNetwork() {
+        assertTrue(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.CELLULAR, true, 1L,
+                UnderlyingTransport.WIFI, false, 9L,
+            ),
+        )
+        assertFalse(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.WIFI, false, 9L,
+                UnderlyingTransport.CELLULAR, true, 1L,
+            ),
+        )
+        assertTrue(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.WIFI, true, 2L,
+                UnderlyingTransport.WIFI, true, 1L,
+            ),
+        )
+        assertFalse(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.WIFI, true, 1L,
+                UnderlyingTransport.WIFI, true, 2L,
+            ),
+        )
+    }
+
+    @Test
+    fun fasterTransportWinsOverNewerBackgroundCellular() {
+        // "Mobile data always active" keeps background cellular available; the
+        // default Wi-Fi network must still win when both are validated.
+        assertTrue(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.WIFI, true, 1L,
+                UnderlyingTransport.CELLULAR, true, 9L,
+            ),
+        )
+        assertFalse(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.CELLULAR, true, 9L,
+                UnderlyingTransport.WIFI, true, 1L,
+            ),
+        )
+        assertTrue(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.ETHERNET, true, 1L,
+                UnderlyingTransport.WIFI, true, 9L,
+            ),
+        )
+        assertTrue(
+            NetworkCapabilityPolicy.betterCandidate(
+                UnderlyingTransport.CELLULAR, true, 9L,
+                UnderlyingTransport.OTHER, true, 1L,
+            ),
+        )
     }
 
     @Test

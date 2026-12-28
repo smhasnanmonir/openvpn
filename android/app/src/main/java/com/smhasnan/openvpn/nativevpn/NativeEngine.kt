@@ -19,12 +19,18 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(
-                String(
-                    OpenVpnNative.evalConfig(content.toByteArray(Charsets.UTF_8)),
-                    Charsets.UTF_8,
-                ),
-            )
+            val requestBytes = content.toByteArray(Charsets.UTF_8)
+            val responseBytes = try {
+                OpenVpnNative.evalConfig(requestBytes)
+            } finally {
+                requestBytes.fill(0.toByte())
+            }
+            val responseText = try {
+                String(responseBytes, Charsets.UTF_8)
+            } finally {
+                responseBytes.fill(0.toByte())
+            }
+            val json = JSONObject(responseText)
             NativeEvalResult(
                 error = json.optBoolean("error"),
                 message = json.optString("message"),
@@ -63,12 +69,18 @@ object NativeEngine {
             )
         }
         return runCatching {
-            val json = JSONObject(
-                String(
-                    OpenVpnNative.mergeConfig(path.toByteArray(Charsets.UTF_8)),
-                    Charsets.UTF_8,
-                ),
-            )
+            val requestBytes = path.toByteArray(Charsets.UTF_8)
+            val responseBytes = try {
+                OpenVpnNative.mergeConfig(requestBytes)
+            } finally {
+                requestBytes.fill(0.toByte())
+            }
+            val responseText = try {
+                String(responseBytes, Charsets.UTF_8)
+            } finally {
+                responseBytes.fill(0.toByte())
+            }
+            val json = JSONObject(responseText)
             val status = json.optString("status")
             val success = status == "MERGE_SUCCESS"
             MergeResult(

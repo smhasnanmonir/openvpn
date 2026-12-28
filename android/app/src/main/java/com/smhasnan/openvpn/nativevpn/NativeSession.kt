@@ -68,6 +68,7 @@ class NativeSession(private val callbacks: NativeCallbacks) : AutoCloseable {
                 }
             }
         } finally {
+            configBytes.fill(0.toByte())
             userBytes.fill(0.toByte())
             passwordBytes.fill(0.toByte())
             responseBytes.fill(0.toByte())

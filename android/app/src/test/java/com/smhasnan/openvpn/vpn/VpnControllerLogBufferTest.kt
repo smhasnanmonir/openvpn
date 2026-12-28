@@ -251,13 +251,13 @@ class VpnControllerLogBufferTest {
     fun dynamicChallengePayloadIsNotWrittenToDiagnostics() = runBlocking {
         VpnController.prepare("profile", "Provider profile", "shield")
         VpnController.engineEvent("CONNECTING", "", false, false)
-        // Native strips the CRV1 cookie and passes only the prompt; the event
-        // info must still never be logged for DYNAMIC_CHALLENGE.
+        // Core marks DYNAMIC_CHALLENGE as error+fatal; the event info must
+        // never be logged even though it takes the error/fatal path normally.
         VpnController.engineEvent(
             "DYNAMIC_CHALLENGE",
             "Enter token",
-            error = false,
-            fatal = false,
+            error = true,
+            fatal = true,
         )
 
         awaitLogs { logs -> logs.any { it.message == "CONNECTING" } }

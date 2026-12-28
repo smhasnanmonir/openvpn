@@ -563,6 +563,17 @@ class MyVpnService : VpnService() {
                     )
                     return@launch
                 }
+                // Connect-time re-check of the profile directives trusted by the
+                // importer (validateDirectives / validateServerIdentity are
+                // provided by the AA ProfileImportPolicy change).
+                ProfileImportPolicy.validateDirectives(connectConfig)?.let {
+                    fail(it)
+                    return@launch
+                }
+                ProfileImportPolicy.validateServerIdentity(connectConfig)?.let {
+                    fail(it)
+                    return@launch
+                }
 
                 // Issue #19: report legacy (non-AEAD) cipher findings once per
                 // connection, without blocking profiles that explicitly use the
@@ -610,6 +621,13 @@ class MyVpnService : VpnService() {
                     "TUN MTU: ${MtuPolicy.describe(settings.mtuMode)}",
                 )
 
+                if (destroyed || finishing.get()) {
+                    synchronized(sessionLock) {
+                        if (session === newSession) session = null
+                    }
+                    runCatching { newSession.close() }
+                    return@launch
+                }
                 sessionCredentials = credentials
                 val started = newSession.connect(
                     config = connectConfig,
@@ -713,6 +731,7 @@ class MyVpnService : VpnService() {
     }
 
     private fun respondToChallenge(response: String) {
+        if (destroyed || finishing.get()) return
         val current = session
         if (current == null) {
             failFast("The VPN session is no longer active.")
@@ -731,6 +750,8 @@ class MyVpnService : VpnService() {
         VpnController.engineEvent("CONNECTING", "", false, false)
         updateNotification()
         serviceScope.launch {
+            if (destroyed || finishing.get()) return@launch
+            if (session !== current) return@launch
             if (!current.respondToChallenge(
                     response,
                     credentials.username,
@@ -979,7 +1000,8 @@ class MyVpnService : VpnService() {
         pendingNetworkReconnectJob?.cancel()
         pendingNetworkReconnectJob = null
         if (newNetworkId == null) {
-            connectedNetworkId = null
+            // Keep connectedNetworkId: a brief blip on the same network must
+            // not trigger an extra reconnect when it returns.
             return
         }
         if (!NetworkReconnectPolicy.shouldScheduleReconnect(

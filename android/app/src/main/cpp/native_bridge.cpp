@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cctype>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <cstdlib>
 #include <memory>
@@ -86,7 +88,10 @@ jbyteArray bytes_to_java(JNIEnv *env, const std::string &value)
     const jsize len = static_cast<jsize>(raw_len);
     jbyteArray out = env->NewByteArray(len);
     if (out == nullptr)
+    {
+        env->ExceptionClear();
         return nullptr;
+    }
     if (len > 0)
     {
         env->SetByteArrayRegion(out, 0, len, reinterpret_cast<const jbyte *>(value.data()));
@@ -295,24 +300,34 @@ class JniSession final : public monirvpn::EngineCallbacks
             callbacks_ = nullptr;
             throw std::runtime_error("NativeCallbacks has an incompatible signature");
         }
-        event_mid_ = env->GetMethodID(cls, "onEngineEvent", "([B[BZZ)V");
-        log_mid_ = env->GetMethodID(cls, "onEngineLog", "([B)V");
-        tun_mid_ = env->GetMethodID(cls, "onTunEstablish", "([B)I");
-        protect_mid_ = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
-        challenge_mid_ = env->GetMethodID(cls, "onChallenge", "([BZZ[B)V");
-        env->DeleteLocalRef(cls);
-        if (callback_exception(env))
-        {
-            // The constructor did not complete, so ~JniSession will not run.
-            // Release the global reference before throwing.
+        auto fail_constructor = [&]() {
+            callback_exception(env);
+            env->DeleteLocalRef(cls);
             env->DeleteGlobalRef(callbacks_);
             callbacks_ = nullptr;
             throw std::runtime_error("NativeCallbacks has an incompatible signature");
-        }
+        };
+        event_mid_ = env->GetMethodID(cls, "onEngineEvent", "([B[BZZ)V");
+        if (event_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        log_mid_ = env->GetMethodID(cls, "onEngineLog", "([B)V");
+        if (log_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        tun_mid_ = env->GetMethodID(cls, "onTunEstablish", "([B)I");
+        if (tun_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        protect_mid_ = env->GetMethodID(cls, "onProtectSocket", "(I)Z");
+        if (protect_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        challenge_mid_ = env->GetMethodID(cls, "onChallenge", "([BZZ[B)V");
+        if (challenge_mid_ == nullptr || callback_exception(env))
+            fail_constructor();
+        env->DeleteLocalRef(cls);
     }
 
     ~JniSession() override
     {
+        terminal_stop_.store(true);
         disconnect();
         {
             std::lock_guard<std::mutex> lock(mutex_);
@@ -345,7 +360,7 @@ class JniSession final : public monirvpn::EngineCallbacks
                  bool strict_compression)
     {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (running_)
+        if (running_ || terminal_stop_.load())
             return false;
         if (thread_.joinable())
             thread_.join();
@@ -368,6 +383,7 @@ class JniSession final : public monirvpn::EngineCallbacks
         std::shared_ptr<monirvpn::OvpnClient> client;
         {
             std::lock_guard<std::mutex> lock(mutex_);
+            terminal_stop_.store(true);
             stop_requested_.store(true);
             client = client_;
         }
@@ -383,14 +399,27 @@ class JniSession final : public monirvpn::EngineCallbacks
             stop_requested_.store(true);
             client = client_;
         }
-        if (client)
-            client->stop();
+        // OpenVPNClient::stop() is a no-op until Core enables foreign-thread
+        // stop access near the end of connect_setup(). Keep signalling while
+        // the worker is still running so a stop that arrives in that window is
+        // not lost (and the join below cannot hang forever).
+        while (running_.load())
+        {
+            if (client)
+                client->stop();
+            std::unique_lock<std::mutex> lock(done_mutex_);
+            done_cv_.wait_for(lock, std::chrono::milliseconds(100), [this]
+                              { return !running_.load(); });
+        }
         if (thread_.joinable())
             thread_.join();
         {
             std::lock_guard<std::mutex> lock(mutex_);
             client_.reset();
-            running_ = false;
+            {
+                std::lock_guard<std::mutex> done_lock(done_mutex_);
+                running_ = false;
+            }
             wipe_credentials_locked();
         }
     }
@@ -400,11 +429,18 @@ class JniSession final : public monirvpn::EngineCallbacks
                               const std::string &password,
                               const std::string &key_password)
     {
+        if (terminal_stop_.load())
+            return false;
         std::string cookie;
         {
             std::lock_guard<std::mutex> lock(mutex_);
             if (client_)
+            {
                 cookie = client_->dynamic_challenge_cookie();
+                // The cookie is a secret (CRV1 state ID + encoded username):
+                // clear it from the old client immediately after copying it.
+                client_->clear_dynamic_challenge_cookie();
+            }
         }
         // The stored credentials were wiped after the previous provide_creds;
         // the challenge response path receives them again from the service.
@@ -601,11 +637,14 @@ class JniSession final : public monirvpn::EngineCallbacks
                       bool response_required,
                       const std::string &state_id) override
     {
+        (void)state_id;
         JNIEnv *env = env_for_callback();
         if (env == nullptr || callbacks_ == nullptr || challenge_mid_ == nullptr)
             return;
         jbyteArray jchallenge = bytes_to_java(env, challenge);
-        jbyteArray jstate = bytes_to_java(env, state_id);
+        // The state ID comes from the CRV1 cookie and is never needed by
+        // Kotlin; keep it from crossing JNI.
+        jbyteArray jstate = bytes_to_java(env, std::string());
         if (jchallenge != nullptr && jstate != nullptr)
             env->CallVoidMethod(callbacks_,
                                 challenge_mid_,
@@ -623,10 +662,17 @@ class JniSession final : public monirvpn::EngineCallbacks
   private:
     bool start_locked()
     {
+        // A terminal stop (service destruction/request_stop or destructor) is
+        // permanent: never start another worker after it.
+        if (terminal_stop_.load())
+            return false;
         client_ = std::make_shared<monirvpn::OvpnClient>(this);
         client_->set_block_unused_families(block_unused_families_);
         stop_requested_.store(false);
-        running_ = true;
+        {
+            std::lock_guard<std::mutex> done_lock(done_mutex_);
+            running_ = true;
+        }
         try
         {
             thread_ = std::thread([this]()
@@ -634,7 +680,11 @@ class JniSession final : public monirvpn::EngineCallbacks
         }
         catch (...)
         {
-            running_ = false;
+            {
+                std::lock_guard<std::mutex> done_lock(done_mutex_);
+                running_ = false;
+            }
+            done_cv_.notify_all();
             client_.reset();
             throw;
         }
@@ -802,7 +852,11 @@ class JniSession final : public monirvpn::EngineCallbacks
             wipe_stack_credentials(config, username, password, response, key_password, dynamic_cookie);
         }
 
-        running_ = false;
+        {
+            std::lock_guard<std::mutex> done_lock(done_mutex_);
+            running_ = false;
+        }
+        done_cv_.notify_all();
         if (attached && vm_ != nullptr)
             vm_->DetachCurrentThread();
     }
@@ -836,10 +890,13 @@ class JniSession final : public monirvpn::EngineCallbacks
     jmethodID challenge_mid_ = nullptr;
 
     mutable std::mutex mutex_;
+    std::mutex done_mutex_;
+    std::condition_variable done_cv_;
     std::shared_ptr<monirvpn::OvpnClient> client_;
     std::thread thread_;
     std::atomic<bool> running_{false};
     std::atomic<bool> stop_requested_{false};
+    std::atomic<bool> terminal_stop_{false};
     std::atomic<bool> dynamic_challenge_pending_{false};
     std::string config_;
     std::string username_;

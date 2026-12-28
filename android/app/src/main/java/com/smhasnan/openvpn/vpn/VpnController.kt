@@ -126,6 +126,11 @@ object VpnController {
         // CONNECTION_TIMEOUT carry no info text, so the mapped message is the
         // only usable explanation and must reach the diagnostics list.
         when {
+            // Core marks DYNAMIC_CHALLENGE as error+fatal, but the payload
+            // contains the CRV1 cookie (state ID and encoded username). The
+            // challenge prompt is shown in the UI via the snapshot; never log
+            // the event or its payload.
+            name == "DYNAMIC_CHALLENGE" -> Unit
             error || fatal -> {
                 val message = mapped.message ?: name
                 appendLog(LogLevel.ERROR, message)
@@ -135,10 +140,7 @@ object VpnController {
                     appendLog(LogLevel.INFO, "Engine detail: $info")
                 }
             }
-            // The dynamic-challenge payload contains the CRV1 cookie (state ID
-            // and encoded username). The challenge prompt is shown in the UI via
-            // the snapshot; never log the event or its payload.
-            name != "SESSION_FINISHED" && name != "DYNAMIC_CHALLENGE" ->
+            name != "SESSION_FINISHED" ->
                 appendLog(LogLevel.INFO, "$name${if (info.isBlank()) "" else ": $info"}")
         }
 

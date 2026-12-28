@@ -10,6 +10,18 @@
 namespace monirvpn {
 namespace {
 
+void wipe_string(std::string &value)
+{
+    if (!value.empty())
+    {
+        volatile char *p = value.data();
+        for (std::size_t i = 0; i < value.size(); ++i)
+            p[i] = 0;
+    }
+    value.clear();
+    std::string().swap(value);
+}
+
 std::string json_escape(const std::string &in)
 {
     std::string out;
@@ -393,6 +405,16 @@ OvpnClient::OvpnClient(EngineCallbacks *callbacks)
 {
 }
 
+OvpnClient::~OvpnClient()
+{
+    clear_dynamic_challenge_cookie();
+}
+
+void OvpnClient::clear_dynamic_challenge_cookie()
+{
+    wipe_string(dynamic_challenge_cookie_);
+}
+
 bool OvpnClient::socket_protect(openvpn_io::detail::socket_type socket,
                                 std::string remote,
                                 bool ipv6)
@@ -413,10 +435,12 @@ void OvpnClient::event(const openvpn::ClientAPI::Event &ev)
         if (openvpn::ClientAPI::OpenVPNClientHelper::parse_dynamic_challenge(ev.info, challenge)
             && callbacks_ != nullptr)
         {
+            // The state ID is part of the CRV1 cookie and is not needed by the
+            // UI; never forward it across the callbacks/JNI boundary.
             callbacks_->on_challenge(challenge.challenge,
                                      challenge.echo,
                                      challenge.responseRequired,
-                                     challenge.stateID);
+                                     std::string());
         }
     }
     if (callbacks_ != nullptr)

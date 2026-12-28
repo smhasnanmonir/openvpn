@@ -8,6 +8,7 @@ import android.net.NetworkRequest
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.ChecksSdkIntAtLeast
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -24,8 +25,9 @@ import kotlinx.coroutines.flow.asStateFlow
  * handover. The request therefore asks for INTERNET + NOT_VPN networks, and
  * VPN transports are ignored defensively. On Android 12+ the best-matching
  * callback tracks the single best non-VPN network; older releases track the
- * matching callbacks and deterministically prefer a validated network, then
- * the most recent arrival.
+ * matching callbacks and deterministically prefer a validated network, then a
+ * faster transport (Ethernet > Wi-Fi > cellular > other), then the most recent
+ * arrival.
  */
 class NetworkMonitor(context: Context) {
     private val connectivityManager =
@@ -52,6 +54,7 @@ class NetworkMonitor(context: Context) {
     private val _lastChange = MutableStateFlow<NetworkChange?>(null)
     val lastChange: StateFlow<NetworkChange?> = _lastChange.asStateFlow()
 
+    @ChecksSdkIntAtLeast(api = Build.VERSION_CODES.S)
     private fun usesBestMatchingCallback(): Boolean =
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S
 
@@ -108,11 +111,17 @@ class NetworkMonitor(context: Context) {
             refreshSelectionLocked()
         }
         runCatching {
-            val request = NetworkRequest.Builder()
+            val requestBuilder = NetworkRequest.Builder()
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
-                .build()
-            if (usesBestMatchingCallback()) {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                // Exclude background networks kept up by "Mobile data always
+                // active" from matching; the default Wi-Fi network is
+                // foreground.
+                requestBuilder.addCapability(NetworkCapabilities.NET_CAPABILITY_FOREGROUND)
+            }
+            val request = requestBuilder.build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 connectivityManager.registerBestMatchingNetworkCallback(
                     request,
                     callback,
@@ -169,6 +178,7 @@ class NetworkMonitor(context: Context) {
 
     private fun rankedBestLocked(): Network? {
         var bestNetwork: Network? = null
+        var bestTransport = UnderlyingTransport.OTHER
         var bestValidated = false
         var bestArrival = Long.MIN_VALUE
         for ((network, storedCapabilities) in matching) {
@@ -177,13 +187,16 @@ class NetworkMonitor(context: Context) {
             if (!NetworkCapabilityPolicy.isUsableUnderlying(facts)) continue
             val arrival = arrivalOrder[network] ?: 0L
             if (bestNetwork == null || NetworkCapabilityPolicy.betterCandidate(
+                    facts.transport,
                     facts.validated,
                     arrival,
+                    bestTransport,
                     bestValidated,
                     bestArrival,
                 )
             ) {
                 bestNetwork = network
+                bestTransport = facts.transport
                 bestValidated = facts.validated
                 bestArrival = arrival
             }
