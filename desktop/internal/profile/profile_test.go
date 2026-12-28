@@ -946,21 +946,24 @@ func TestInlineTLSKeyDirectionConflict(t *testing.T) {
 }
 
 func TestAllowlistPortFastIO(t *testing.T) {
-	cfg := "client\ndev tun\nremote vpn.example.com\nport 443\nrport 8443\nlport 1195\nfast-io\n"
+	cfg := "client\ndev tun\nremote vpn.example.com\nport 443\nrport 8443\nlport 1195\nlport 0\nlport 1024\nfast-io\n"
 	clean, removed := SanitizeConfig(cfg)
-	for _, want := range []string{"port 443", "rport 8443", "lport 1195", "fast-io"} {
+	for _, want := range []string{"port 443", "rport 8443", "lport 1195", "lport 0", "lport 1024", "fast-io"} {
 		if !strings.Contains(clean, want) {
 			t.Fatalf("expected %q kept, removed=%v:\n%s", want, removed, clean)
 		}
 	}
-	for _, bad := range []string{"port 0\n", "port 65536\n", "rport abc\n", "lport 1 2\n", "fast-io 1\n"} {
+	for _, bad := range []string{"port 0\n", "port 65536\n", "rport abc\n", "lport 1 2\n", "lport 1\n", "lport 80\n", "lport 1023\n", "lport 65536\n", "lport abc\n", "fast-io 1\n"} {
 		clean, removed := SanitizeConfig("client\ndev tun\nremote vpn.example.com\n" + bad)
 		first := strings.Fields(bad)[0]
 		if len(removed) == 0 {
 			t.Fatalf("invalid %q was not removed:\n%s", bad, clean)
 		}
-		if strings.Contains(clean, first+" ") {
+		if strings.Contains(clean, bad) {
 			t.Fatalf("invalid %q survived:\n%s", bad, clean)
+		}
+		if strings.Contains(clean, first+" 1195") {
+			t.Fatalf("unexpected port survived:\n%s", clean)
 		}
 	}
 }

@@ -264,9 +264,14 @@ func sanitizeDirective(args []string) (bool, string) {
 		if !validHTTPProxyOption(args) {
 			return false, name
 		}
-	case "port", "rport", "lport":
-		// Numeric port only; no ranges or option suffixes.
+	case "port", "rport":
+		// Numeric remote port only; no ranges or option suffixes.
 		if len(args) != 2 || !validPort(args[1]) {
+			return false, name
+		}
+	case "lport":
+		// Local bind port: 0 (ephemeral) or an unprivileged port only.
+		if len(args) != 2 || !validLocalPort(args[1]) {
 			return false, name
 		}
 	case "fast-io":
@@ -335,6 +340,14 @@ func validProxyHost(host string) bool {
 func validPort(port string) bool {
 	n, err := strconv.Atoi(port)
 	return err == nil && n > 0 && n <= 65535
+}
+
+func validLocalPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	if err != nil {
+		return false
+	}
+	return n == 0 || (n >= 1024 && n <= 65535)
 }
 
 func validHTTPProxyOption(args []string) bool {

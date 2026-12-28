@@ -82,8 +82,8 @@ func runValueTarget(value string) string {
 	return ""
 }
 
-// Install writes the per-user Run value. It starts the app locked; the app only
-// connects after the vault is unlocked.
+// Install writes the per-user Run value. The local data store opens
+// automatically at login and the selected profile auto-connects.
 func Install(execPath string) (string, error) {
 	if !filepath.IsAbs(execPath) {
 		return "", fmt.Errorf("autostart needs an absolute executable path, got %q", execPath)

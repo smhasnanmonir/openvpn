@@ -8,10 +8,12 @@ where OpenVPN runs as a privileged system process.
 
 > **Status: 1.0.0 release candidate.** The GUI, local encrypted store, privileged
 > helper, management integration, DNS fail-closed policy, kill switch,
-> one-click helper install, signed update archives and packaging are
-> implemented. A real tunnel has been verified end-to-end on Linux against a
-> local OpenVPN 2.7 server (TLS 1.3, certificate authentication, ping through
-> the tunnel, counters, clean disconnect). Windows and macOS cross-compile and
+> one-click helper install, Ed25519-signed update archives and packaging are
+> implemented. A real tunnel passed end-to-end on Linux against a local OpenVPN
+> 2.7 server before the round-2 helper changes; re-running
+> `sudo ./scripts/test-live-tunnel.sh` is pending. (TLS 1.3, certificate
+> authentication, ping through the tunnel, counters, clean disconnect were
+> verified in that earlier run.) Windows and macOS cross-compile and
 > their installers build; real-device tunnel tests, code signing/notarization
 > and an independent audit remain release gates. The update manifest metadata
 > itself is not signed (see [`docs/release.md`](docs/release.md)). See
@@ -82,7 +84,8 @@ where OpenVPN runs as a privileged system process.
 ### Platform support
 
 - **Linux:** production target; per-app split tunneling, nftables kill switch,
-  XDG start-at-login, root helper, live-tunnel verified. Packages include the
+  XDG start-at-login, root helper; live-tunnel PASS predates round-2 helper
+  changes, re-run pending. Packages include the
   helper and can install it through the GUI's polkit prompt.
 - **Windows:** LocalSystem helper service, bundled OpenVPN 2.7.1 installer
   (which installs TAP-Windows6 by default; OpenVPN is forced to it with
@@ -323,9 +326,12 @@ the window keeps the app running in the system tray.
   the profile's server protocol/port, broadcast DHCP/NDP and (with per-app
   split) marked bypass traffic. It stays installed across in-session retries
   and the GUI removes it with `helper run --cleanup` on the final stop and once
-  at startup to recover a crash. Manual recovery:
-  `sudo openvpn-desktop-helper run --cleanup`. Windows and macOS have no app
-  kill switch.
+  at startup to recover a crash. `run --cleanup` refuses while a live session
+  holds the lock. In pkexec mode the final-stop and startup cleanup show an
+  extra administrator authentication prompt; if it is dismissed or times out
+  the table remains active and the app shows a visible error with the recovery
+  command. Manual recovery: `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (scripts/source install) or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (distribution package). Windows and macOS
+  have no app kill switch.
 - Update archives are signed with the built-in Ed25519 key; the update manifest
   metadata (version/URL) is not signed, so preserving the release feed's
   integrity is still required.
@@ -356,7 +362,7 @@ Full threat model, cryptographic details, limitations and reporting:
 | Large downloads stall | Lower the MTU (Settings → 1400 or 1280). |
 | Provider needs LZO compression | Keep **Compression: Compatibility**; switch to Strict only if the provider does not require compression. |
 | “non-AEAD data cipher” error | The profile pins a CBC cipher and **Data ciphers: AEAD only** is selected. Use the profile-default policy or a provider that offers AES-GCM/ChaCha20-Poly1305. |
-| Network is blocked after a crash with the Linux kill switch on | `sudo openvpn-desktop-helper run --cleanup` removes the nftables table and restores `/etc/resolv.conf` (the helper's state lives in `/var/lib/openvpn-desktop`). |
+| Network is blocked after a crash with the Linux kill switch on | `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (scripts/source install) or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (distribution package) removes the nftables table and restores `/etc/resolv.conf` (the helper's state lives in `/var/lib/openvpn-desktop`). |
 | `openvpn` not found / not trusted | Install OpenVPN 2.7+ from the distribution; the helper refuses a group/world-writable binary. |
 
 ---

@@ -51,8 +51,8 @@ func Installed() bool {
 	return err == nil && !st.IsDir()
 }
 
-// Install writes a LaunchAgent that opens the app locked at login. The app
-// connects only after the vault is unlocked.
+// Install writes a LaunchAgent that opens the app at login; the local data
+// store opens automatically and the selected profile auto-connects.
 func Install(execPath string) (string, error) {
 	if !filepath.IsAbs(execPath) {
 		return "", fmt.Errorf("autostart needs an absolute executable path, got %q", execPath)

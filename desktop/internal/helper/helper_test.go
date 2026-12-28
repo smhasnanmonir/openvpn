@@ -238,8 +238,8 @@ func TestCallerRestrictions(t *testing.T) {
 	if got := invokingUID(map[string]string{"PKEXEC_UID": "1234"}); got != 1234 {
 		t.Fatalf("invokingUID(PKEXEC_UID) = %d", got)
 	}
-	if got := invokingUID(map[string]string{"PKEXEC_UID": "1234", "SUDO_UID": "1000"}); got != 1234 {
-		t.Fatalf("invokingUID preferred wrong caller: %d", got)
+	if got := invokingUID(map[string]string{"PKEXEC_UID": "1234", "SUDO_UID": "1000"}); got != 1000 {
+		t.Fatalf("invokingUID must prefer SUDO_UID over PKEXEC_UID: %d", got)
 	}
 	if !shouldBecomeRealRoot(1000, 0) {
 		t.Fatal("setuid root caller must switch to real uid 0")
@@ -263,32 +263,32 @@ func TestSessionLock(t *testing.T) {
 	old := StateDir
 	StateDir = t.TempDir()
 	t.Cleanup(func() { StateDir = old })
-	release, err := acquireSessionLock(1000)
+	lock, err := acquireSessionLock(1000)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := acquireSessionLock(1000); err == nil || !strings.Contains(err.Error(), "already active") {
 		t.Fatalf("second acquire = %v", err)
 	}
-	if _, err := acquireSessionLockForCleanup(1001); err == nil || !strings.Contains(err.Error(), "a session is active") {
+	if _, err := acquireSessionLockForCleanup(1001); err == nil || !strings.Contains(err.Error(), "a session is active") ||
+		!strings.Contains(err.Error(), "refusing to clean up") {
 		t.Fatalf("cleanup for another uid = %v", err)
 	}
-	cleanupSame, err := acquireSessionLockForCleanup(1000)
-	if err != nil {
-		t.Fatalf("cleanup for the session owner uid was refused: %v", err)
+	if _, err := acquireSessionLockForCleanup(1000); err == nil || !strings.Contains(err.Error(), "a session is active") ||
+		!strings.Contains(err.Error(), "refusing to clean up") {
+		t.Fatalf("cleanup for the live session uid must be refused: %v", err)
 	}
-	cleanupSame()
-	release()
-	release2, err := acquireSessionLock(1001)
+	lock.Release()
+	lock2, err := acquireSessionLock(1001)
 	if err != nil {
 		t.Fatalf("lock was not released: %v", err)
 	}
-	release2()
-	finalRelease, err := acquireSessionLockForCleanup(1000)
+	lock2.Release()
+	finalLock, err := acquireSessionLockForCleanup(1000)
 	if err != nil {
 		t.Fatalf("cleanup after release failed: %v", err)
 	}
-	finalRelease()
+	finalLock.Release()
 }
 
 func TestDNSUpRefusalWritesMarkerAndKillsParent(t *testing.T) {
@@ -424,25 +424,40 @@ func TestReadBoundedRegularRejectsWrongOwner(t *testing.T) {
 		t.Skip("unix uid ownership")
 	}
 	uid := os.Getuid()
-	if uid == 0 {
-		t.Skip("running as root: every test file is root-owned")
+	if uid != 0 {
+		path := filepath.Join(t.TempDir(), "secret")
+		if err := os.WriteFile(path, []byte("client\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readBoundedRegular(path, 1<<20, uid+1); err == nil {
+			t.Fatal("a file owned by another uid was accepted")
+		}
+		// D6: a root-owned file must be rejected for a non-root caller. Use a
+		// real root-owned system file so the assertion actually runs; skip only
+		// when it is absent or not root-owned on this host.
+		if st, err := os.Stat("/etc/hosts"); err == nil && st.Mode().IsRegular() {
+			_, rerr := readBoundedRegular("/etc/hosts", 1<<20, 1000)
+			if rerr == nil {
+				t.Fatal("root-owned /etc/hosts was accepted for allowedUID=1000")
+			}
+			if !strings.Contains(rerr.Error(), "owned by uid 0") {
+				t.Skipf("/etc/hosts is not root-owned on this host: %v", rerr)
+			}
+		}
+		return
 	}
-	path := filepath.Join(t.TempDir(), "secret")
-	if err := os.WriteFile(path, []byte("client\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := readBoundedRegular(path, 1<<20, uid+1); err == nil {
-		t.Fatal("a file owned by another uid was accepted")
-	}
-	// A root-owned file must be rejected for a non-root caller (D6 fix).
+	// Root: create a root-owned file and verify allowedUID=1000 is refused.
 	rootFile := filepath.Join(t.TempDir(), "root-owned")
 	if err := os.WriteFile(rootFile, []byte("secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chown(rootFile, 0, 0); err == nil {
-		if _, err := readBoundedRegular(rootFile, 1<<20, 1000); err == nil {
-			t.Fatal("a root-owned file was accepted for allowedUID=1000")
-		}
+	if err := os.Chown(rootFile, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readBoundedRegular(rootFile, 1<<20, 1000); err == nil {
+		t.Fatal("a root-owned file was accepted for allowedUID=1000")
+	} else if !strings.Contains(err.Error(), "owned by uid 0") {
+		t.Fatalf("unexpected error: %v", err)
 	}
 }
 

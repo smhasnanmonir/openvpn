@@ -33,6 +33,10 @@ const maxLogLines = 500
 var (
 	retryPolicy   = ovpn.DefaultRetryPolicy
 	closeLoopWait = 16 * time.Second
+
+	// Overridable in tests; production uses the real OS and helper.
+	killSwitchSupported = func() bool { return runtime.GOOS == "linux" }
+	cleanupKillSwitchFn = ovpn.CleanupKillSwitch
 )
 
 const (
@@ -75,7 +79,7 @@ type Service struct {
 	loopDone      chan struct{}
 }
 
-// New creates a service for an unlocked vault.
+// New creates a service backed by the automatically opened local data store.
 func New(v *vault.Vault, dataDir string, helper ovpn.HelperInfo, notifier Notifier) *Service {
 	if notifier == nil {
 		notifier = nopNotifier{}
@@ -100,10 +104,17 @@ func New(v *vault.Vault, dataDir string, helper ovpn.HelperInfo, notifier Notifi
 		}
 	}
 	// Recover a kill-switch table left installed by a crash. The helper keeps
-	// the table until `run --cleanup` on the final stop.
-	if runtime.GOOS == "linux" && s.helper.Available && s.helper.Mode != ovpn.PrivilegeService &&
+	// the table until `run --cleanup` on the final stop. Startup recovery runs
+	// through s.loopDone so an auto-connect/Connect waits for it instead of
+	// racing the cleanup.
+	if killSwitchSupported() && s.helper.Available && s.helper.Mode != ovpn.PrivilegeService &&
 		v.Settings().KillSwitch {
-		go s.recoverKillSwitch(s.Helper())
+		recoveryDone := make(chan struct{})
+		s.loopDone = recoveryDone
+		go func() {
+			defer close(recoveryDone)
+			s.recoverKillSwitch(s.Helper())
+		}()
 	}
 	return s
 }
@@ -111,16 +122,30 @@ func New(v *vault.Vault, dataDir string, helper ovpn.HelperInfo, notifier Notifi
 func (s *Service) recoverKillSwitch(h ovpn.HelperInfo) {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	if err := ovpn.CleanupKillSwitch(ctx, h); err != nil && !strings.Contains(strings.ToLower(err.Error()), "canceled") {
+	if err := cleanupKillSwitchFn(ctx, h); err != nil && !strings.Contains(strings.ToLower(err.Error()), "canceled") {
 		s.addLog(model.LogWarn, "Kill-switch startup cleanup: "+err.Error())
 	}
+}
+
+// helperRecoveryPath is the full installed helper path shown in recovery
+// commands. The restricted sudoers rule and the package layouts use the full
+// path, not a bare command name.
+func helperRecoveryPath(h ovpn.HelperInfo) string {
+	if p := strings.TrimSpace(h.Path); p != "" {
+		return p
+	}
+	return "/usr/local/libexec/openvpn-desktop/openvpn-desktop-helper"
+}
+
+func killSwitchActiveMessage(h ovpn.HelperInfo) string {
+	return "Kill switch is still active; networking is blocked. Run " + helperRecoveryPath(h) + " run --cleanup or reconnect"
 }
 
 // cleanupKillSwitch removes the Linux nftables kill switch after the final
 // stop of a session (Disconnect, fatal failure, retries exhausted or app
 // close). On other platforms it is a no-op.
 func (s *Service) cleanupKillSwitch(cfg settings.Settings) {
-	if runtime.GOOS != "linux" || !cfg.KillSwitch {
+	if !killSwitchSupported() || !cfg.KillSwitch {
 		return
 	}
 	h := s.Helper()
@@ -129,9 +154,24 @@ func (s *Service) cleanupKillSwitch(cfg settings.Settings) {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	if err := ovpn.CleanupKillSwitch(ctx, h); err != nil {
-		s.addLog(model.LogWarn, "Kill-switch cleanup: "+err.Error())
+	if err := cleanupKillSwitchFn(ctx, h); err != nil {
+		msg := killSwitchActiveMessage(h)
+		s.addLog(model.LogWarn, "Kill-switch cleanup: "+err.Error()+": "+msg)
+		s.mu.Lock()
+		if cur := strings.TrimSpace(s.snap.Error); cur == "" {
+			s.snap.Error = msg
+		} else if !strings.Contains(cur, msg) {
+			s.snap.Error = cur + " " + msg
+		}
+		s.mu.Unlock()
+		s.notifier.Notify("OpenVPN Desktop", msg)
+		return
 	}
+	s.mu.Lock()
+	if strings.Contains(s.snap.Error, killSwitchActiveMessage(h)) {
+		s.snap.Error = strings.TrimSpace(strings.ReplaceAll(s.snap.Error, killSwitchActiveMessage(h), ""))
+	}
+	s.mu.Unlock()
 }
 
 // Vault exposes the vault for the settings/profile screens.
@@ -383,7 +423,7 @@ func (s *Service) Connect(profileID string, creds model.Credentials) error {
 	if cfg.PerAppMode != settings.PerAppOff && runtime.GOOS != "linux" {
 		return errors.New("per-app split tunneling is implemented for Linux only")
 	}
-	if cfg.KillSwitch && runtime.GOOS != "linux" {
+	if cfg.KillSwitch && !killSwitchSupported() {
 		return errors.New("the nftables kill switch is implemented for Linux only")
 	}
 	if stored.Summary.Metadata.NeedsPassword && creds.Username == "" {
@@ -533,6 +573,13 @@ func (s *Service) runLoop(ctx context.Context, gen uint64, stored model.StoredPr
 		s.setSessionIfCurrent(gen, nil)
 		if !stopped {
 			s.setStateIfCurrent(gen, model.StateError, ovpn.ErrStopTimeout.Error()+": OpenVPN did not exit after disconnect.")
+			// The deferred final cleanup runs now, but the helper refuses
+			// while the live session still holds the lock. Run it again once
+			// the session is actually gone.
+			go func() {
+				<-session.Done()
+				s.cleanupKillSwitch(cfg)
+			}()
 			return
 		}
 		if connected {
@@ -644,6 +691,9 @@ func (s *Service) consume(ctx context.Context, gen uint64, session *ovpn.Session
 			case model.StateAuthFailed:
 				fatal = true
 				lastErr = authFailedMessage
+				if msg := strings.TrimSpace(ev.Error); msg != "" && msg != "authentication failed" {
+					lastErr = msg
+				}
 				s.setStateIfCurrent(gen, model.StateAuthFailed, lastErr)
 				session.Stop()
 			default:
@@ -1004,6 +1054,7 @@ func fatalConnectError(msg string) bool {
 		"dns policy refused", "dns-refused", "dns requests cannot leak", "require tunnel dns",
 		"no usable tunnel dns", "helper service is not running", "reinstall the helper",
 		"update the privileged helper", "out of date",
+		"protocol version mismatch", "unsupported helper service protocol",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

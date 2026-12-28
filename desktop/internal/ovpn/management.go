@@ -53,6 +53,7 @@ type ManagementClient struct {
 	stateOnce sync.Once
 	closeOnce sync.Once
 	writeMu   sync.Mutex
+	answered  bool // a static-challenge response was already sent
 }
 
 // DialManagement connects to a management endpoint, authenticates, enables
@@ -268,6 +269,10 @@ func (c *ManagementClient) readLoop(reader *bufio.Reader) {
 // does not wrap the password itself in the management path, so this client
 // sends SCRV1:<base64(password)>:<base64(response)> (or password||response
 // when the SC flags carry the concat bit, value 2).
+//
+// A static-challenge response is single-use: if OpenVPN asks again after a
+// soft restart or renegotiation (--auth-nocache clears the cached answer), the
+// client must not replay it. Non-challenge prompts may be re-answered.
 func (c *ManagementClient) handlePasswordLine(line string) {
 	if c.auth == nil || !strings.HasPrefix(line, ">PASSWORD:Need ") {
 		return
@@ -285,7 +290,14 @@ func (c *ManagementClient) handlePasswordLine(line string) {
 		return
 	}
 	password := c.auth.Password
+	isSC := false
 	if idx := strings.Index(line, " SC:"); idx >= 0 {
+		isSC = true
+		if c.answered {
+			c.emit(ManagementEvent{Kind: "auth-failed", Message: "The one-time code was already used; reconnect and enter a new code"})
+			_ = c.Signal("SIGTERM")
+			return
+		}
 		flagsText := line[idx+4:]
 		if comma := strings.IndexByte(flagsText, ','); comma >= 0 {
 			flagsText = flagsText[:comma]
@@ -298,8 +310,22 @@ func (c *ManagementClient) handlePasswordLine(line string) {
 				":" + base64.StdEncoding.EncodeToString([]byte(c.auth.Response))
 		}
 	}
+	if strings.ContainsAny(c.auth.Username, "\r\n\x00") || strings.ContainsAny(password, "\r\n\x00") {
+		c.emit(ManagementEvent{Kind: "error", Message: "The username or password contains a newline or NUL character; refusing to send it to OpenVPN"})
+		return
+	}
+	if isSC {
+		c.answered = true
+	}
 	_ = c.send("username " + quoteManagementArg(typeName) + " " + quoteManagementArg(c.auth.Username))
 	_ = c.send("password " + quoteManagementArg(typeName) + " " + quoteManagementArg(password))
+}
+
+func (c *ManagementClient) emit(ev ManagementEvent) {
+	select {
+	case c.events <- ev:
+	case <-c.done:
+	}
 }
 
 func quoteManagementArg(s string) string {

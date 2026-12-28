@@ -179,3 +179,195 @@ func TestManagementStaticChallengeResponse(t *testing.T) {
 		})
 	}
 }
+
+func TestManagementStaticChallengeReplayRejected(t *testing.T) {
+	client, server := net.Pipe()
+	got := make(chan []string, 1)
+	go func() {
+		defer server.Close()
+		r := bufio.NewReader(server)
+		for i := 0; i < 3; i++ {
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+		}
+		_, _ = server.Write([]byte("SUCCESS: state on\nSUCCESS: bytecount interval changed\nEND\n"))
+		prompt := ">PASSWORD:Need 'Auth' username/password SC:0,Enter token\n"
+		_, _ = server.Write([]byte(prompt))
+		var lines []string
+		for i := 0; i < 2; i++ {
+			l, err := r.ReadString('\n')
+			if err != nil {
+				return
+			}
+			lines = append(lines, strings.TrimSpace(l))
+		}
+		_, _ = server.Write([]byte(prompt))
+		// The second SC prompt must produce only SIGTERM, never credentials.
+		_ = server.SetReadDeadline(time.Now().Add(3 * time.Second))
+		l, err := r.ReadString('\n')
+		if err != nil {
+			return
+		}
+		lines = append(lines, strings.TrimSpace(l))
+		// Verify no username/password follows.
+		_ = server.SetReadDeadline(time.Now().Add(150 * time.Millisecond))
+		if extra, err := r.ReadString('\n'); err == nil {
+			lines = append(lines, strings.TrimSpace(extra))
+		}
+		got <- lines
+	}()
+	c, err := newManagementClient(client, "", AuthCredentials{Username: "user", Password: "pass", Response: "654321"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	select {
+	case lines := <-got:
+		if len(lines) != 3 {
+			t.Fatalf("second prompt replayed credentials: %v", lines)
+		}
+		if lines[0] != `username "Auth" "user"` || !strings.HasPrefix(lines[1], `password "Auth" "SCRV1:`) {
+			t.Fatalf("first response = %v", lines)
+		}
+		if lines[2] != "signal SIGTERM" {
+			t.Fatalf("second prompt response = %q, want signal SIGTERM", lines[2])
+		}
+	case <-time.After(4 * time.Second):
+		t.Fatal("timed out waiting for replay handling")
+	}
+	// The replay event must surface the auth-failure message for the session.
+	deadline := time.After(2 * time.Second)
+	for {
+		select {
+		case ev, ok := <-c.Events():
+			if !ok {
+				t.Fatal("event stream closed without an auth-failed event")
+			}
+			if ev.Kind == "auth-failed" {
+				if ev.Message != "The one-time code was already used; reconnect and enter a new code" {
+					t.Fatalf("message = %q", ev.Message)
+				}
+				return
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for the auth-failed event")
+		}
+	}
+}
+
+func TestManagementRejectsNewlineCredentials(t *testing.T) {
+	cases := []struct {
+		name string
+		auth AuthCredentials
+	}{
+		{"username-newline", AuthCredentials{Username: "user\nsignal SIGTERM", Password: "pass"}},
+		{"password-newline", AuthCredentials{Username: "user", Password: "pass\rsignal SIGTERM"}},
+		{"password-nul", AuthCredentials{Username: "user", Password: "pass\x00extra"}},
+		{"concat-newline", AuthCredentials{Username: "user", Password: "pass", Response: "123\n456"}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			got := make(chan error, 1)
+			go func() {
+				defer server.Close()
+				r := bufio.NewReader(server)
+				for i := 0; i < 3; i++ {
+					if _, err := r.ReadString('\n'); err != nil {
+						got <- nil
+						return
+					}
+				}
+				_, _ = server.Write([]byte("SUCCESS: state on\nSUCCESS: bytecount interval changed\nEND\n"))
+				if tc.name == "concat-newline" {
+					_, _ = server.Write([]byte(">PASSWORD:Need 'Auth' username/password SC:2,Enter token\n"))
+				} else {
+					_, _ = server.Write([]byte(">PASSWORD:Need 'Auth' username/password\n"))
+				}
+				_ = server.SetReadDeadline(time.Now().Add(250 * time.Millisecond))
+				if line, err := r.ReadString('\n'); err == nil {
+					got <- fmt.Errorf("credentials were sent: %q", strings.TrimSpace(line))
+					return
+				}
+				got <- nil
+			}()
+			c, err := newManagementClient(client, "", tc.auth)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			select {
+			case err := <-got:
+				if err != nil {
+					t.Fatal(err)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for the management prompt")
+			}
+			deadline := time.After(2 * time.Second)
+			for {
+				select {
+				case ev, ok := <-c.Events():
+					if !ok {
+						t.Fatal("event stream closed without an error event")
+					}
+					if ev.Kind == "error" {
+						if !strings.Contains(ev.Message, "newline or NUL") {
+							t.Fatalf("unexpected error message %q", ev.Message)
+						}
+						return
+					}
+				case <-deadline:
+					t.Fatal("timed out waiting for an error event")
+				}
+			}
+		})
+	}
+}
+
+func TestManagementRepeatsNonChallengePrompt(t *testing.T) {
+	client, server := net.Pipe()
+	got := make(chan []string, 1)
+	go func() {
+		defer server.Close()
+		r := bufio.NewReader(server)
+		for i := 0; i < 3; i++ {
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+		}
+		_, _ = server.Write([]byte("SUCCESS: state on\nSUCCESS: bytecount interval changed\nEND\n"))
+		prompt := ">PASSWORD:Need 'Auth' username/password\n"
+		var lines []string
+		for round := 0; round < 2; round++ {
+			_, _ = server.Write([]byte(prompt))
+			for i := 0; i < 2; i++ {
+				l, err := r.ReadString('\n')
+				if err != nil {
+					return
+				}
+				lines = append(lines, strings.TrimSpace(l))
+			}
+		}
+		got <- lines
+	}()
+	c, err := newManagementClient(client, "", AuthCredentials{Username: "user", Password: "pass"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	select {
+	case lines := <-got:
+		if len(lines) != 4 {
+			t.Fatalf("got %d lines, want 4: %v", len(lines), lines)
+		}
+		for i := 0; i < 4; i += 2 {
+			if lines[i] != `username "Auth" "user"` || lines[i+1] != `password "Auth" "pass"` {
+				t.Fatalf("round %d = %v", i/2, lines[i:i+2])
+			}
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for repeated prompt responses")
+	}
+}

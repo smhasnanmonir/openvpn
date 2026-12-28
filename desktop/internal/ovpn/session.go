@@ -780,6 +780,15 @@ func (s *Session) readManagement(mgmt *ManagementClient) {
 				Level:   model.LogInfo,
 				Message: "management: " + security.Sanitize(ev.Message),
 			}})
+		case "auth-failed":
+			s.emit(Event{Kind: EventState, State: model.StateAuthFailed, Error: ev.Message})
+		case "error":
+			s.emit(Event{Kind: EventLog, Log: model.LogEntry{
+				Time:    time.Now(),
+				Level:   model.LogError,
+				Message: security.Sanitize(ev.Message),
+			}})
+			s.emit(Event{Kind: EventState, State: model.StateAuthFailed, Error: ev.Message})
 		}
 	}
 }

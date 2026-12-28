@@ -271,7 +271,12 @@ func userProfileDir(userSID string) (string, error) {
 	if err != nil || strings.TrimSpace(dir) == "" {
 		return "", fmt.Errorf("read ProfileImagePath for %s: %w", userSID, err)
 	}
-	return filepath.Clean(dir), nil
+	// ProfileImagePath is REG_EXPAND_SZ (for example %SystemDrive%\Users\...).
+	expanded, err := registry.ExpandString(dir)
+	if err != nil {
+		return "", fmt.Errorf("expand ProfileImagePath for %s: %w", userSID, err)
+	}
+	return filepath.Clean(expanded), nil
 }
 
 func pathWithinProfile(path, profileDir string) bool {

@@ -1,8 +1,8 @@
 //go:build linux
 
 // Package autostart manages an XDG autostart entry so the app opens after the
-// user logs in. It deliberately does not store the vault password: the app
-// starts locked, and --autoconnect only connects after the user unlocks it.
+// user logs in. It stores no credentials: the local data store opens
+// automatically and --autoconnect connects the selected profile.
 package autostart
 
 import (
@@ -53,7 +53,7 @@ func DesktopEntry(execPath string) (string, error) {
 Type=Application
 Version=1.0
 Name=OpenVPN Desktop
-Comment=Open the VPN client after login; it connects after the vault is unlocked
+Comment=Open the VPN client and connect the selected profile after login
 Exec=` + quoteExec(execPath) + ` --autoconnect
 Terminal=false
 X-GNOME-Autostart-enabled=true
