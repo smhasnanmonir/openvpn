@@ -120,6 +120,81 @@ object ProfileImportPolicy {
         return null
     }
 
+    private const val BLOCKED_DIRECTIVE_MESSAGE_PREFIX =
+        "This profile uses a compatibility option that this app blocks for security: "
+
+    /**
+     * Rejects profile directives that weaken or bypass option validation
+     * (matching the desktop profile policy):
+     *
+     *  - `ignore-unknown-option` (can silently swallow security-relevant options);
+     *  - `setenv FORWARD_COMPATIBLE ...` (changes option parsing for newer clients);
+     *  - `capath ...` (references an external CA directory the importer cannot verify);
+     *  - `http-proxy host port <authfile>` (an authfile argument is not supported;
+     *    only the plain `http-proxy host port` form is allowed).
+     *
+     * Comments and inline `<...>` block bodies are ignored. Returns a
+     * user-facing message, or `null` when no blocked directive is present.
+     */
+    fun validateDirectives(config: String): String? {
+        var inBlock = false
+        for (rawLine in config.lineSequence()) {
+            val trimmed = rawLine.trim()
+            if (inBlock) {
+                if (trimmed.startsWith("</") && trimmed.endsWith(">")) inBlock = false
+                continue
+            }
+            if (trimmed.startsWith("<") && trimmed.endsWith(">")) {
+                if (!trimmed.startsWith("</") && !trimmed.startsWith("<!--")) inBlock = true
+                continue
+            }
+            if (trimmed.isEmpty() || trimmed.startsWith("#") || trimmed.startsWith(";")) continue
+            val tokens = splitArguments(stripInlineComment(trimmed))
+            if (tokens.isEmpty()) continue
+            val directive = tokens[0].lowercase()
+            val blocked = when (directive) {
+                "ignore-unknown-option" -> "ignore-unknown-option"
+                "capath" -> "capath"
+                "setenv" -> if (tokens.drop(1).take(2).any { it.equals("FORWARD_COMPATIBLE", ignoreCase = true) }) {
+                    "setenv FORWARD_COMPATIBLE"
+                } else {
+                    null
+                }
+                "http-proxy" -> if (tokens.size >= 4 && tokens[3].isNotBlank()) {
+                    return "This profile uses http-proxy with an authfile argument, which this app " +
+                        "does not support. Remove the authfile argument (use only \"http-proxy host port\"), " +
+                        "then import the profile again."
+                } else {
+                    null
+                }
+                else -> null
+            }
+            if (blocked != null) {
+                return BLOCKED_DIRECTIVE_MESSAGE_PREFIX + blocked +
+                    ". Ask your VPN provider for a standard profile, or remove that line, then import it again."
+            }
+        }
+        return null
+    }
+
+    /** Removes a trailing quote-aware `#`/`;` comment outside quotes. */
+    private fun stripInlineComment(line: String): String {
+        var quote: Char? = null
+        var escaped = false
+        for (index in line.indices) {
+            val char = line[index]
+            when {
+                escaped -> escaped = false
+                char == '\\' && quote != '\'' -> escaped = true
+                quote != null -> if (char == quote) quote = null
+                char == '"' || char == '\'' -> quote = char
+                (char == '#' || char == ';') && (index == 0 || line[index - 1].isWhitespace()) ->
+                    return line.substring(0, index)
+            }
+        }
+        return line
+    }
+
     /** True when the profile declares username/password authentication. */
     fun declaresUserPasswordAuth(config: String): Boolean =
         USER_PASSWORD_AUTH_DIRECTIVE.containsMatchIn(config)

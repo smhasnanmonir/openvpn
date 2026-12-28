@@ -10,14 +10,22 @@ private, and avoid overstating what Android and the server guarantee.
   and keys) is encrypted with AES-256-GCM using a non-exportable Android Keystore
   key, stored in `noBackupFilesDir/profiles`. Each blob is bound to its store and
   id with GCM associated data (`profile:<id>`), so blobs cannot be swapped
-  between records. Credentials inlined by Core during merge
-  (`<auth-user-pass>` blocks) are stripped from the stored profile and moved to
-  the credential store; inline `<http-proxy-user-pass>` blocks are rejected.
+  between records. Legacy version-1 blobs (written before AAD binding) are
+  decrypted backward-compatibly and re-encrypted as version 2 on load.
+  Credentials inlined by Core during merge (`<auth-user-pass>` blocks) are
+  stripped from the stored profile and moved to the credential store (unless the
+  profile sets `auth-nocache`, in which case the password is dropped with a
+  warning); profiles saved by older builds are migrated on refresh; inline
+  `<http-proxy-user-pass>` blocks are rejected.
 - **Stored credentials.** Optional username/password/private-key password are
   encrypted with a separate Keystore key in
   `noBackupFilesDir/credentials`, bound with associated data
-  (`credential:<id>`). Files are private to the app UID. Deleting a profile also
-  deletes its credential blob, and a refresh sweeps orphaned credential files.
+  (`credential:<id>`), and the JSON payload also records and verifies the owning
+  `profileId` so a copied blob cannot be loaded under another id. Files are
+  private to the app UID. Deleting a profile also deletes its credential blob,
+  and a refresh sweeps orphans using the profile files on disk (not decrypted
+  summaries), so a profile that temporarily fails to decrypt keeps its saved
+  credentials.
 - **Keystore key choices.** The keys are ordinary AndroidKeyStore AES keys: not
   StrongBox-backed and not user-authentication-bound. Always-on VPN must be able
   to decrypt profiles/credentials after a reboot and while the screen is locked,
@@ -41,7 +49,11 @@ private, and avoid overstating what Android and the server guarantee.
   directive must name a non-empty server name; an empty one is rejected. A
   consequence is a deliberate compatibility break: a server certificate without
   the `serverAuth` extended key usage (or with incompatible key usage) now fails
-  `CERT_VERIFY_FAIL` instead of being accepted on CA trust alone.
+  `CERT_VERIFY_FAIL` instead of being accepted on CA trust alone. **Breaking
+  change for `remote-cert-eku` profiles:** a profile that previously relied on
+  a custom `remote-cert-eku` (or `remote-cert-ku`) check alone is rewritten to
+  the canonical `remote-cert-tls server`; its server may now fail the handshake
+  if the certificate lacks the standard `serverAuth` EKU / key usage.
 - **Paused reconnect window.** After a post-connect connection timeout Core
   pauses the session and closes the TUN; Android restores the underlying
   network, so traffic is not protected until a resume attempt succeeds. The
@@ -67,13 +79,23 @@ private, and avoid overstating what Android and the server guarantee.
 - **Strict server-trust policy.** Profiles must carry a CA (a `<ca>` block or a
   `ca` file reference); profiles with no trust material are rejected at import
   and refused at connect. The legacy `tls-remote` option (removed in OpenVPN
-  2.4) is **not** accepted as an anchor and profiles relying on it are rejected
-  with a clear message. A `peer-fingerprint` is recorded and reported, but it is
-  **not** an accepted anchor: the pinned mbedTLS backend does not enforce pins,
-  so a fingerprint-only profile is rejected with an explicit "cannot be
-  enforced" message (CA + pin is allowed with a warning). Inline tags match
-  OpenVPN's case-sensitive rules. A same-name re-import with different CA
-  material produces an explicit warning (ADR-009).
+  2.4) is **not** accepted as an anchor and a profile relying on it alone is
+  rejected with a clear message; a profile that also has a CA still imports and
+  the leftover `tls-remote` line produces an import warning. A
+  `peer-fingerprint` is recorded and reported, but it is **not** an accepted
+  anchor: the pinned mbedTLS backend does not enforce pins, so a
+  fingerprint-only profile is rejected with an explicit "cannot be enforced"
+  message (CA + pin is allowed with a warning). Inline tags match OpenVPN's
+  case-sensitive rules. A same-name re-import with different CA material
+  produces an explicit warning (ADR-009).
+- **Blocked profile directives.** `ignore-unknown-option`, `capath`,
+  `setenv FORWARD_COMPATIBLE` and `http-proxy` with an authfile argument are
+  rejected with a clear message (comments and inline block bodies are ignored).
+- **Intent-delivered profiles require confirmation.** `.ovpn` files opened or
+  shared from another app via `ACTION_VIEW`/`ACTION_SEND` must be `content://`
+  URIs (`file://` and `BROWSABLE` are not declared), show a confirmation dialog
+  with the file name, and are never auto-selected after import; the in-app
+  picker remains the only auto-selecting path.
 - **Explicit compression/cipher modes.** Compatibility compression
   (LZO-ASYM, ADR-005) and profile-driven ciphers remain the defaults; users can
   opt into Strict compression (profile compression directives are stripped and
@@ -153,8 +175,10 @@ The app:
   unaffected (ADR-004);
 - lets core reject invalid server certificates and reports the engine error.
 
-The app supports profiles that use standard CA-based (or legacy `tls-remote`)
-validation according to what OpenVPN Core 3.9 supports. It does not add custom
+The app supports profiles that use standard CA-based validation according to
+what OpenVPN Core 3.9 supports (a legacy `tls-remote` line alone is rejected; a
+CA profile with a leftover `tls-remote` line imports with a warning). It does
+not add custom
 pinning or custom crypto, and the pinned mbedTLS build does not enforce
 `peer-fingerprint`, so pins are reported rather than trusted.
 

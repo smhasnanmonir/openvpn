@@ -22,8 +22,13 @@
 > bounded/referenced-only companion imports, device-credential app lock,
 > buffered one-shot UI events, and the corrected privacy-policy URL.
 > **The fix branch could not be compiled or unit-tested on its authoring host
-> (no Android SDK was installed); the 278 tests / 29 suites count below is
+> (no Android SDK was installed); the 298 tests / 32 suites count below is
 > static, not an executed result.** Run the §3 gates in CI before releasing.
+> A review round-1 pass added intent-import confirmation/no-auto-select,
+> `content://`-only intent URIs, safer orphan-credential sweeping (stored file
+> ids), CA + legacy `tls-remote` allowance, stored-profile credential migration,
+> blocked-directive checks, bundletool-verified AAB APK alignment and legacy
+> blob re-encryption (see `CHANGELOG.md` Unreleased).
 > Remaining work is device/store/pen-test (see §8). Do not trust this snapshot
 > blindly: re-run the verification commands and check GitHub before acting.
 > Keep it current at merge/release time.
@@ -39,7 +44,7 @@
 | `main` | release commit of tag **`v1.5.0`** (resolve with `git rev-parse v1.5.0^{commit}`); previous release **`v1.4.0`** (versionCode 57). v1.5.0 is the toolchain/dependency/CI upgrade; its versionCode comes from the CI run number (> 57) |
 | Active branch | `fix/android-app` (off `699b6a3`): 2026-12-28 code-review fixes for the Android app/CI (`CHANGELOG.md` Unreleased). Depends on the android-native branch adding nullable `VpnSnapshot.alwaysOn`/`lockdown` (A17); not compiled locally (no Android SDK) |
 | PR #5 | **merged** (`eb532ce`); closed #4, #6, #7 |
-| Unit tests | **278 tests / 29 suites** statically counted on `fix/android-app` (243 baseline + 35 new: import hardening, trust/import policy updates, settings diff, Always-on status parsing/merge, store AAD, log markers; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
+| Unit tests | **298 tests / 32 suites** statically counted on `fix/android-app` (243 baseline + 55 new: import hardening, trust/import policy updates, settings diff, Always-on status parsing/merge, store AAD/legacy migration, log markers, intent policy, connect-request expiry; `:app:testDebugUnitTest`). **Not executed on the authoring host (no Android SDK)** — CI must confirm. Instrumentation: **9 tests / 9 passed on emulator API 36.1** for v1.4.0; not re-run since. |
 | Lint | **0 errors, 22 warnings** last verified for v1.5.0 (`:app:lintDebug`/`:app:lintRelease`); the `fix/android-app` changes have not been linted locally. `abortOnError=true`. |
 | Native | Local `x86_64` build verified: three generated-core-header patches compiled in, LOAD `p_align 0x4000`, RELRO + BIND_NOW, stack canary/FORTIFY symbols. `arm64-v8a` is built and gated in CI only (host has no arm64 deps tree). |
 | 16 KB pages | Debug **and signed release** APKs pass `scripts/check-16kb-alignment.sh` (every packaged `.so` LOAD `p_align 0x4000`, `zipalign -c -P 16 4` OK) in CI for both ABIs (including the new Compose 1.12 `libandroidx.graphics.path.so`). A `google_apis_ps16k` API 36 image was installed and boots with `getconf PAGE_SIZE` = 16384, but SurfaceFlinger (`RegionSampling` SIGABRT) crash-loops on this host, so the app could not be launched on 16 KB here. 16 KB **app launch** is still unverified; a real 16 KB device or different emulator host is needed. |

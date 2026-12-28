@@ -50,13 +50,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
-            <!-- Open a .ovpn profile directly from a file manager / browser. -->
+            <!-- Open a .ovpn profile directly from a document provider/file manager.
+                 Only content:// URIs are accepted (no file://, no BROWSABLE). -->
             <intent-filter>
                 <action android:name="android.intent.action.VIEW" />
                 <category android:name="android.intent.category.DEFAULT" />
-                <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="content" />
-                <data android:scheme="file" />
                 <data android:host="*" />
                 <data android:mimeType="*/*" />
                 <data android:pathPattern=".*\\.ovpn" />
@@ -73,7 +72,6 @@
                 <action android:name="android.intent.action.SEND" />
                 <category android:name="android.intent.category.DEFAULT" />
                 <data android:mimeType="application/x-openvpn-profile" />
-                <data android:mimeType="application/octet-stream" />
             </intent-filter>
         </activity>
 

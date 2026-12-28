@@ -18,6 +18,13 @@ private const val CA_CHANGE_WARNING =
     "A profile with this name was imported earlier with a different CA certificate. " +
         "Verify the new CA before trusting this profile."
 
+private const val AUTH_NOCACHE_INLINE_WARNING =
+    "This profile disables credential saving; the password from the profile was not stored."
+
+private const val LEGACY_TLS_REMOTE_WARNING =
+    "This profile contains a legacy tls-remote line, which OpenVPN removed in 2.4. " +
+        "Server identity is verified through the profile's CA instead."
+
 /**
  * Imports .ovpn documents selected through the Storage Access Framework.
  *
@@ -131,6 +138,9 @@ class ConfigImporter(
             ProfileImportPolicy.validateServerIdentity(content)?.let { reason ->
                 return ImportOutcome.Failure(document.name, reason)
             }
+            ProfileImportPolicy.validateDirectives(content)?.let { reason ->
+                return ImportOutcome.Failure(document.name, reason)
+            }
 
             val eval = NativeEngine.evalConfig(content)
             if (eval.error) {
@@ -225,9 +235,16 @@ class ConfigImporter(
                 ImportDecision.Allowed -> Unit
             }
 
-            val extractedCredentials = credentialScan.username?.let { username ->
-                ProfileCredentials(username = username, password = credentialScan.password)
-            }
+            // Respect auth-nocache: when the profile disables credential saving,
+            // the username may be kept but the inlined password must not be
+            // persisted. The user is told in the import report.
+            val extracted = InlineCredentialPolicy.extractCredentials(
+                credentialScan,
+                metadata.allowPasswordSave,
+            )
+            val extractedCredentials = extracted.credentials
+            val credentialWarnings = mutableListOf<String>()
+            if (extracted.passwordDropped) credentialWarnings += AUTH_NOCACHE_INLINE_WARNING
 
             val hash = sha256(content)
             // Profiles imported by older builds were hashed before
@@ -239,15 +256,15 @@ class ConfigImporter(
                 ?: if (previousHash != null) repository.findByHash(previousHash) else null
             existing?.let { already ->
                 repository.select(already.id)
-                var credentialWarning: String? = null
+                val notes = credentialWarnings.toMutableList()
                 if (extractedCredentials != null) {
-                    credentialWarning = saveExtractedCredentials(already.id, extractedCredentials)
+                    saveExtractedCredentials(already.id, extractedCredentials)?.let { notes += it }
                 }
                 return ImportOutcome.Success(
                     document.name,
                     already.id,
                     alreadyImported = true,
-                    warning = credentialWarning,
+                    warning = notes.takeIf { it.isNotEmpty() }?.joinToString("\n"),
                 )
             }
 
@@ -260,6 +277,11 @@ class ConfigImporter(
             // is usable, but the user should know about weak ciphers or a changed
             // CA before trusting a same-named profile.
             val warnings = mutableListOf<String>()
+            warnings += credentialWarnings
+            val trustMaterial = ProfileTrustPolicy.trustMaterial(content)
+            if (trustMaterial.hasCa && trustMaterial.hasTlsRemote) {
+                warnings += LEGACY_TLS_REMOTE_WARNING
+            }
             val legacyCiphers = ProfileSecurityPolicy.legacyCipherFindings(content)
                 .map { it.value.uppercase() }
                 .distinct()

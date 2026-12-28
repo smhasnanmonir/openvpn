@@ -60,25 +60,39 @@ class KeystoreSecretBox(private val alias: String) : SecretBox {
         return generator.generateKey()
     }
 
-    override fun encrypt(plaintext: ByteArray): ByteArray = encrypt(plaintext, ByteArray(0))
+    /**
+     * Legacy no-AAD encryption: writes a version-1 payload with no associated
+     * data. Production stores always call the [associatedData] overload; this
+     * exists only for the [SecretBox] contract and tests.
+     */
+    override fun encrypt(plaintext: ByteArray): ByteArray = encryptInternal(plaintext, null, VERSION_LEGACY)
 
     override fun encrypt(plaintext: ByteArray, associatedData: ByteArray): ByteArray {
+        require(associatedData.isNotEmpty()) { "Associated data must not be empty" }
+        return encryptInternal(plaintext, associatedData, VERSION_AAD)
+    }
+
+    private fun encryptInternal(plaintext: ByteArray, associatedData: ByteArray?, version: Byte): ByteArray {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.ENCRYPT_MODE, key())
-        if (associatedData.isNotEmpty()) cipher.updateAAD(associatedData)
+        if (associatedData != null) cipher.updateAAD(associatedData)
         val iv = cipher.iv
         val ciphertext = cipher.doFinal(plaintext)
         return ByteBuffer.allocate(2 + iv.size + ciphertext.size)
-            .put(VERSION_AAD)
+            .put(version)
             .put(iv.size.toByte())
             .put(iv)
             .put(ciphertext)
             .array()
     }
 
-    override fun decrypt(payload: ByteArray): ByteArray = decrypt(payload, ByteArray(0))
+    /** Decrypts legacy (version 1) payloads only; AAD-bound payloads need the 2-arg overload. */
+    override fun decrypt(payload: ByteArray): ByteArray = decryptInternal(payload, null)
 
-    override fun decrypt(payload: ByteArray, associatedData: ByteArray): ByteArray {
+    override fun decrypt(payload: ByteArray, associatedData: ByteArray): ByteArray =
+        decryptInternal(payload, associatedData)
+
+    private fun decryptInternal(payload: ByteArray, associatedData: ByteArray?): ByteArray {
         require(payload.size > 2) { "Encrypted payload is too short" }
         val buffer = ByteBuffer.wrap(payload)
         val version = buffer.get()
@@ -91,11 +105,18 @@ class KeystoreSecretBox(private val alias: String) : SecretBox {
         val ciphertext = ByteArray(buffer.remaining()).also(buffer::get)
         val cipher = Cipher.getInstance(TRANSFORMATION)
         cipher.init(Cipher.DECRYPT_MODE, key(), GCMParameterSpec(TAG_BITS, iv))
-        // Legacy payloads were written before AAD binding existed; only
-        // version 2 or later requires the associated data.
-        if (version == VERSION_AAD && associatedData.isNotEmpty()) {
-            cipher.updateAAD(associatedData)
+        when (version) {
+            VERSION_LEGACY -> Unit
+            VERSION_AAD -> {
+                require(associatedData != null && associatedData.isNotEmpty()) {
+                    "Associated data is required for an AAD-bound payload"
+                }
+                cipher.updateAAD(associatedData)
+            }
         }
         return cipher.doFinal(ciphertext)
     }
+
+    override fun isLegacy(payload: ByteArray): Boolean =
+        payload.isNotEmpty() && payload[0] == VERSION_LEGACY
 }

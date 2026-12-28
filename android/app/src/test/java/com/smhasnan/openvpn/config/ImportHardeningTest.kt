@@ -71,14 +71,47 @@ class InlineCredentialPolicyTest {
     }
 
     @Test
-    fun rejectsMalformedInlineAuthBlock() {
-        val oneLine = "client\n<auth-user-pass>\nonly-user\n</auth-user-pass>\n"
-        val oneScan = InlineCredentialPolicy.strip(oneLine)
-        assertTrue(oneScan.rejectedReason != null)
-        assertNull(oneScan.username)
+    fun acceptsOneLineInlineAuthBlockAsUsernameOnly() {
+        val config = "client\n<auth-user-pass>\nalice\n</auth-user-pass>\n"
+        val scan = InlineCredentialPolicy.strip(config)
+        assertNull(scan.rejectedReason)
+        assertEquals("alice", scan.username)
+        assertNull(scan.password)
+        assertTrue(scan.hasExtractedCredentials)
+        assertEquals("client\nauth-user-pass\n", scan.config)
+    }
 
+    @Test
+    fun rejectsMalformedInlineAuthBlock() {
         val threeLines = "client\n<auth-user-pass>\nu\np\nextra\n</auth-user-pass>\n"
         assertTrue(InlineCredentialPolicy.strip(threeLines).rejectedReason != null)
+    }
+
+    @Test
+    fun authNocacheDropsInlinedPasswordButKeepsUsername() {
+        val scan = InlineCredentialPolicy.strip(
+            "client\n<auth-user-pass>\nalice\ns3cr3t\n</auth-user-pass>\n",
+        )
+        assertEquals("alice", scan.username)
+        assertEquals("s3cr3t", scan.password)
+
+        val blocked = InlineCredentialPolicy.extractCredentials(scan, allowPasswordSave = false)
+        assertEquals("alice", blocked.credentials?.username)
+        assertNull(blocked.credentials?.password)
+        assertTrue(blocked.passwordDropped)
+
+        val allowed = InlineCredentialPolicy.extractCredentials(scan, allowPasswordSave = true)
+        assertEquals("alice", allowed.credentials?.username)
+        assertEquals("s3cr3t", allowed.credentials?.password)
+        assertEquals(false, allowed.passwordDropped)
+    }
+
+    @Test
+    fun extractCredentialsWithoutInlineUsernameReturnsNull() {
+        val scan = InlineCredentialPolicy.strip("client\nauth-user-pass\n")
+        val extracted = InlineCredentialPolicy.extractCredentials(scan, allowPasswordSave = true)
+        assertNull(extracted.credentials)
+        assertEquals(false, extracted.passwordDropped)
     }
 
     @Test
@@ -143,5 +176,147 @@ class ImportFilePolicyReferencesTest {
     fun safeCompanionNameStillRejectsUnsafeNames() {
         assertNull(ImportFilePolicy.safeCompanionName("../ca.crt"))
         assertEquals("ca.crt", ImportFilePolicy.safeCompanionName("ca.crt"))
+    }
+}
+
+class ProfileDirectiveValidationTest {
+    @Test
+    fun rejectsIgnoreUnknownOptionCapathAndForwardCompatible() {
+        val cases = listOf(
+            "client\nignore-unknown-option comp-lzo\n",
+            "client\nIgnore-Unknown-Option foo\n",
+            "client\ncapath /sdcard/certs\n",
+            "client\nsetenv FORWARD_COMPATIBLE 1\n",
+            "client\nsetenv forward_compatible 1\n",
+            "client\nsetenv opt FORWARD_COMPATIBLE 1\n",
+        )
+        cases.forEach { config ->
+            val reason = ProfileImportPolicy.validateDirectives(config)
+            assertTrue("expected rejection for: $config", reason != null)
+            assertTrue(reason!!.isNotBlank())
+        }
+    }
+
+    @Test
+    fun rejectsHttpProxyWithAuthfileAndAllowsPlainHttpProxy() {
+        val rejected = ProfileImportPolicy.validateDirectives(
+            "client\nhttp-proxy proxy.example 8080 /sdcard/auth.txt\n",
+        )
+        assertTrue(rejected != null)
+        assertTrue(rejected!!.contains("authfile"))
+
+        assertNull(ProfileImportPolicy.validateDirectives("client\nhttp-proxy proxy.example 8080\n"))
+        // "auto"/"stdin" and file names are a third argument and are rejected too.
+        assertTrue(
+            ProfileImportPolicy.validateDirectives("client\nhttp-proxy proxy.example 8080 auto\n") != null,
+        )
+        assertTrue(
+            ProfileImportPolicy.validateDirectives("client\nhttp-proxy proxy.example 8080 stdin\n") != null,
+        )
+    }
+
+    @Test
+    fun ignoresCommentedLinesAndInlineBlockContent() {
+        val config = """
+            client
+            # ignore-unknown-option foo
+            ; capath /tmp/ca
+            <ca>
+            ignore-unknown-option inside-block
+            -----BEGIN CERTIFICATE-----
+            MIIB
+            -----END CERTIFICATE-----
+            </ca>
+            remote example.com 1194
+        """.trimIndent()
+        assertNull(ProfileImportPolicy.validateDirectives(config))
+    }
+
+    @Test
+    fun normalProfilesPass() {
+        assertNull(
+            ProfileImportPolicy.validateDirectives(
+                "client\nremote example.com 1194\nauth-user-pass\n<ca>\nMIIB\n</ca>\n",
+            ),
+        )
+    }
+}
+
+class IntentImportPolicyTest {
+    @Test
+    fun viewAcceptsContentUrisOnly() {
+        assertEquals(
+            listOf("content://com.example.provider/profile.ovpn"),
+            IntentImportPolicy.selectUris(
+                action = IntentImportPolicy.ACTION_VIEW,
+                dataUri = "content://com.example.provider/profile.ovpn",
+                dataScheme = "content",
+                streamUri = null,
+                streamScheme = null,
+            ),
+        )
+        assertTrue(
+            IntentImportPolicy.selectUris(
+                action = IntentImportPolicy.ACTION_VIEW,
+                dataUri = "file:///data/data/com.smhasnan.openvpn/files/x.ovpn",
+                dataScheme = "file",
+                streamUri = null,
+                streamScheme = null,
+            ).isEmpty(),
+        )
+        assertTrue(
+            IntentImportPolicy.selectUris(
+                action = IntentImportPolicy.ACTION_VIEW,
+                dataUri = null,
+                dataScheme = null,
+                streamUri = null,
+                streamScheme = null,
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun sendAcceptsContentStreamOnly() {
+        assertEquals(
+            listOf("content://com.example.provider/profile.ovpn"),
+            IntentImportPolicy.selectUris(
+                action = IntentImportPolicy.ACTION_SEND,
+                dataUri = null,
+                dataScheme = null,
+                streamUri = "content://com.example.provider/profile.ovpn",
+                streamScheme = "content",
+            ),
+        )
+        assertTrue(
+            IntentImportPolicy.selectUris(
+                action = IntentImportPolicy.ACTION_SEND,
+                dataUri = null,
+                dataScheme = null,
+                streamUri = "file:///data/data/com.smhasnan.openvpn/files/x.ovpn",
+                streamScheme = "file",
+            ).isEmpty(),
+        )
+    }
+
+    @Test
+    fun otherActionsAreIgnored() {
+        assertTrue(
+            IntentImportPolicy.selectUris(
+                action = "android.intent.action.MAIN",
+                dataUri = "content://com.example.provider/profile.ovpn",
+                dataScheme = "content",
+                streamUri = "content://com.example.provider/profile.ovpn",
+                streamScheme = "content",
+            ).isEmpty(),
+        )
+        assertTrue(
+            IntentImportPolicy.selectUris(
+                action = null,
+                dataUri = "content://com.example.provider/profile.ovpn",
+                dataScheme = "content",
+                streamUri = null,
+                streamScheme = null,
+            ).isEmpty(),
+        )
     }
 }

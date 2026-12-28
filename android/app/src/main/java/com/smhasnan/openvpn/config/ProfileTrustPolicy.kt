@@ -77,8 +77,10 @@ object ProfileTrustPolicy {
     fun validateForImport(config: String): ImportDecision {
         val material = trustMaterial(config)
         return when {
-            material.hasTlsRemote -> ImportDecision.Rejected(TLS_REMOTE_REMOVED_MESSAGE)
+            // A CA is a real anchor; a leftover legacy tls-remote line alongside
+            // it is ignored (the importer warns) instead of rejecting the profile.
             material.hasServerTrust -> ImportDecision.Allowed
+            material.hasTlsRemote -> ImportDecision.Rejected(TLS_REMOTE_REMOVED_MESSAGE)
             material.hasPeerFingerprint -> ImportDecision.Rejected(PEER_FINGERPRINT_NOT_ENFORCED_MESSAGE)
             else -> ImportDecision.Rejected(NO_SERVER_TRUST_MESSAGE)
         }

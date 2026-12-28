@@ -11,10 +11,39 @@ All notable changes to this project are documented here.
   canonical `remote-cert-tls server` appended at import (previously any
   `remote-cert-*` directive skipped the check). Empty `verify-x509-name`
   directives are rejected with a clear message.
+  **Breaking compatibility note:** profiles that relied on `remote-cert-eku`
+  alone may stop connecting — `remote-cert-tls server` requires the server
+  certificate to carry the `serverAuth` extended key usage and a compatible key
+  usage, so a server certificate without those now fails `CERT_VERIFY_FAIL`.
 - **`tls-remote` is no longer accepted as a trust anchor** (OpenVPN removed it
-  in 2.4); profiles relying on it are rejected with an explicit message.
-  Inline `<ca>`/`<peer-fingerprint>` tags now match case-sensitively like
-  OpenVPN.
+  in 2.4); profiles relying on it are rejected with an explicit message. A
+  profile that also has a `<ca>` block still imports (the leftover line produces
+  a warning). Inline `<ca>`/`<peer-fingerprint>` tags now match
+  case-sensitively like OpenVPN. `ignore-unknown-option`, `capath`,
+  `setenv FORWARD_COMPATIBLE` and `http-proxy` with an authfile argument are
+  rejected with a clear message.
+- **Profiles opened/shared from another app require confirmation and are never
+  auto-selected.** Only `content://` URIs are accepted (the `file://` scheme and
+  `BROWSABLE` category were removed), recreated activities / Recents relaunches
+  do not re-import the same intent, and the import dialog shows the file name.
+- **Inline credentials respect `auth-nocache`**: when a profile disables
+  credential saving, an inlined password is dropped (with a warning) instead of
+  being stored. Profiles saved by older builds with inlined `<auth-user-pass>`
+  blocks are migrated on refresh: the password is moved to the encrypted
+  credential store (unless auth-nocache) and the profile blob is rewritten.
+- **Keystore upgrades and credential binding**: legacy version-1 blobs are
+  re-encrypted as version 2 (AAD-bound) when loaded; credential payloads record
+  the owning `profileId` and reject copied blobs. `SecretBox` no-AAD overloads
+  again write legacy version-1 payloads while production stores always use AAD.
+- **Settings persistence**: `SettingsRepository.update` is synchronised, a
+  failed Keystore encryption is logged without dropping the rest of the batch,
+  and the app-lock/paths notes were refined. Always-on detection maps a
+  successful `null` read to OFF (not UNKNOWN) and observes the service-published
+  values as they change.
+- **Blocked profile directives** (`ignore-unknown-option`, `capath`,
+  `setenv FORWARD_COMPATIBLE`, `http-proxy ... authfile`) and one-line inline
+  `<auth-user-pass>` username-only blocks are handled; buffered connect
+  requests expire after 30 s; mode options expose a `selectableGroup`.
 - **Inline credentials no longer stay in the stored profile.** Credentials that
   Core inlines from `auth-user-pass <file>` into the merged profile are stripped
   from the profile blob and moved to the encrypted credential store; inline
@@ -73,10 +102,14 @@ All notable changes to this project are documented here.
 - `targetSdk` raised to 36 (Android 16); edge-to-edge, predictive back, FGS
   `specialUse` and `QUERY_ALL_PACKAGES` reviewed and documented in
   `docs/security.md`.
-- **Android App Bundle**: the tag job builds `:app:bundleRelease`, checks both
-  ABIs and 16 KB ELF alignment of every native library inside the `.aab`, and
-  publishes `app-release.aab` alongside the APK and SBOM; Play App Signing
-  documented in `docs/release.md`.
+- **Android App Bundle**: the tag job builds `:app:bundleRelease`, requires both
+  ABIs, uses a pinned bundletool (`1.18.3`, SHA-256 verified) to generate the
+  universal APK from the bundle and runs the full 16 KB gate (ELF LOAD alignment
+  + `zipalign -P 16`) on that generated APK, and publishes `app-release.aab`
+  alongside the APK and SBOM; Play App Signing documented in `docs/release.md`.
+- **Notes**: `android.yml` uses `paths` filters, so branch protection should
+  not list the Android check as a required status check without a
+  always-running companion (documented in `docs/release.md`).
 - **Workflows hardened**: all actions in `android.yml`/`security.yml` are pinned
   to full commit SHAs with version comments; `contents: read` remains the default
   with write only on the release job; `android.yml` has `paths` filters (tags
@@ -86,11 +119,13 @@ All notable changes to this project are documented here.
 
 ### Tests
 
-- Added JVM tests for inline credential stripping and companion-reference
-  parsing, updated trust/import policy tests, and new tests for settings diffing,
-  Always-on status parsing/merge, associated-data binding in the stores/codec,
-  and the new log redaction markers (278 tests in 29 suites, counted statically;
-  the fix branch was prepared on a host without the Android SDK).
+- Added JVM tests for inline credential stripping (including one-line blocks and
+  auth-nocache), companion-reference parsing, blocked-directive validation and
+  intent URI filtering, updated trust/import policy tests, and new tests for
+  settings diffing, Always-on status parsing/merge, associated-data binding and
+  legacy re-encryption in the stores/codec, connect-request expiry, and the new
+  log redaction markers (298 tests in 32 suites, counted statically; the fix
+  branch was prepared on a host without the Android SDK).
 
 ## [1.5.1] - 2026-11-12
 

@@ -213,34 +213,37 @@ jobs:
             fi
           done
 
-          # Android App Bundle (Play upload artifact): require both ABIs and run
-          # the same ELF LOAD-alignment check on every .so packaged in the bundle.
-          # (AAB zip alignment is produced by bundletool/Play, so only ELF checks
-          # apply to the .aab itself.)
+          # Android App Bundle (Play upload artifact): require both ABIs, then
+          # generate the universal APK from the bundle with a pinned bundletool
+          # and run the full APK gate on it (ELF 16 KB LOAD alignment plus
+          # zipalign -P 16 page alignment of the generated APK).
           if [[ ! -f "$AAB" ]]; then
             echo "::error::release App Bundle not found: $AAB"
             exit 1
           fi
-          AAB_DIR="$RUNNER_TEMP/aab"
-          rm -rf "$AAB_DIR"
-          mkdir -p "$AAB_DIR"
-          unzip -q "$AAB" 'base/lib/*/*.so' -d "$AAB_DIR"
           for abi in arm64-v8a x86_64; do
-            if [[ ! -f "$AAB_DIR/base/lib/${abi}/libnativevpn.so" ]]; then
+            if ! unzip -l "$AAB" | grep -qE "base/lib/${abi}/libnativevpn\\.so"; then
               echo "::error::expected base/lib/${abi}/libnativevpn.so in the release App Bundle"
               exit 1
             fi
           done
-          mapfile -t AAB_LIBS < <(find "$AAB_DIR/base/lib" -type f -name '*.so' | sort)
-          if [[ ${#AAB_LIBS[@]} -eq 0 ]]; then
-            echo "::error::no native libraries found in the release App Bundle"
-            exit 1
-          fi
-          ELF_ARGS=()
-          for so in "${AAB_LIBS[@]}"; do
-            ELF_ARGS+=(--elf "$so")
-          done
-          bash scripts/check-16kb-alignment.sh "${ELF_ARGS[@]}"
+          BUNDLETOOL_VERSION="1.18.3"
+          BUNDLETOOL_SHA256="a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29"
+          BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          curl -fsSL -o "$BUNDLETOOL_JAR" \
+            "https://github.com/google/bundletool/releases/download/${BUNDLETOOL_VERSION}/bundletool-all-${BUNDLETOOL_VERSION}.jar"
+          echo "${BUNDLETOOL_SHA256}  ${BUNDLETOOL_JAR}" | sha256sum -c -
+          UNIVERSAL_APKS="$RUNNER_TEMP/aab-universal.apks"
+          rm -f "$UNIVERSAL_APKS"
+          java -jar "$BUNDLETOOL_JAR" build-apks \
+            --bundle="$AAB" \
+            --output="$UNIVERSAL_APKS" \
+            --mode=universal
+          UNIVERSAL_DIR="$RUNNER_TEMP/aab-universal"
+          rm -rf "$UNIVERSAL_DIR"
+          mkdir -p "$UNIVERSAL_DIR"
+          unzip -q "$UNIVERSAL_APKS" universal.apk -d "$UNIVERSAL_DIR"
+          bash scripts/check-16kb-alignment.sh "$UNIVERSAL_DIR/universal.apk"
 
           # Signature + certificate identity.
           #

@@ -17,4 +17,10 @@ interface SecretBox {
      * backward compatible with legacy payloads that were written without AAD.
      */
     fun decrypt(payload: ByteArray, associatedData: ByteArray): ByteArray = decrypt(payload)
+
+    /**
+     * True when [payload] was written in the legacy format without associated
+     * data. Callers use this to re-encrypt upgraded records atomically.
+     */
+    fun isLegacy(payload: ByteArray): Boolean = false
 }

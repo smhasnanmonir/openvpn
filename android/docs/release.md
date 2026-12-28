@@ -89,12 +89,14 @@ enrolled for this package, the upload key is also the app signing key.
 
 The tag job builds `:app:bundleRelease`, checks that
 `base/lib/arm64-v8a/libnativevpn.so` and `base/lib/x86_64/libnativevpn.so` are
-present in the bundle, runs the same ELF `LOAD`-segment 16 KB alignment check on
-every `.so` inside the bundle (the AAB is a zip; APK-style `zipalign` does not
-apply to the bundle), and publishes `app-release.aab` alongside the APK and
-SBOM on the GitHub Release. The version/signature identity gates use the APK
-built from the same build; verify the version code/name shown in Play Console
-after upload.
+present in the bundle, downloads a pinned bundletool (`1.18.3`, SHA-256 verified
+before use) to generate the universal APK from the bundle
+(`bundletool build-apks --mode=universal`), and runs the full APK 16 KB gate
+(`scripts/check-16kb-alignment.sh`: ELF `LOAD` alignment plus
+`zipalign -c -P 16 4`) on that generated `universal.apk`. It then publishes
+`app-release.aab` alongside the APK and SBOM on the GitHub Release. The
+version/signature identity gates use the APK built from the same build; verify
+the version code/name shown in Play Console after upload.
 
 ## GitHub Actions
 
@@ -104,6 +106,12 @@ dispatch. All actions are pinned to full commit SHAs with a version comment,
 `permissions: contents: read` is the default, and only the `release` job gets
 `contents: write`. On `v*` tags the native-dependency cache is skipped so the
 release builds the pinned native sources from scratch.
+
+**Branch protection note:** because `android.yml` is path-filtered, a required
+status check that never runs blocks merges. If `main` requires the Android
+check, pair it with an always-running companion workflow (or use merge queue /
+rulesets that evaluate the required workflow), otherwise a PR touching only
+non-Android paths stays pending.
 
 1. checkout with the pinned OpenVPN Core submodule;
 2. install JDK 17, Android SDK platform 37 (`platforms;android-37.0`, Build
@@ -136,10 +144,11 @@ On a `v*` tag it additionally:
 3. runs the same 16 KB alignment gate and default-ABI assertion on the
    **release** APK (`app/build/outputs/apk/release/app-release.apk`) — the
    released artifact is not allowed to rely on debug-only checks;
-4. extracts `base/lib/*/*.so` from the **release App Bundle**
-   (`app/build/outputs/bundle/release/app-release.aab`), asserts both default
-   ABIs contain `libnativevpn.so`, and runs the ELF 16 KB `LOAD`-alignment check
-   on every extracted library;
+4. checks the **release App Bundle**
+   (`app/build/outputs/bundle/release/app-release.aab`): both default ABIs
+   contain `libnativevpn.so`, then pinned bundletool 1.18.3 (SHA-256 verified)
+   builds the universal APK from the `.aab` and the full 16 KB gate (ELF `LOAD`
+   alignment and `zipalign -P 16`) runs on that generated APK;
 5. verifies the APK signature and asserts artifact identity: the signer
    certificate SHA-256 must be the v1.3.0 release key
    (`834d2a58261a6c4113a3170953c1eea4a30d65ebc5ba4386408f09039dd00c9c`),
@@ -250,9 +259,10 @@ build-specific minimum is:
       and no `application-debuggable`.
 - [ ] Release App Bundle gates pass: `app-release.aab` exists, contains
       `base/lib/arm64-v8a/libnativevpn.so` and
-      `base/lib/x86_64/libnativevpn.so`, and every extracted `.so` passes
-      `scripts/check-16kb-alignment.sh --elf <path>`. Upload key enrolled in Play
-      App Signing (see "Play App Signing and the Android App Bundle").
+      `base/lib/x86_64/libnativevpn.so`, and the universal APK generated from it
+      by the pinned bundletool passes `scripts/check-16kb-alignment.sh`. Upload
+      key enrolled in Play App Signing (see "Play App Signing and the Android
+      App Bundle").
 - [ ] SBOM exists (`build/sbom/sbom.cdx.json`) and is uploaded with the release
       together with the APK and AAB.
 - [ ] JNI callback names still present in R8 output (`dexdump`).

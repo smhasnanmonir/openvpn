@@ -39,6 +39,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -160,6 +161,9 @@ fun AppRoot(
 
     LaunchedEffect(Unit) {
         viewModel.connectRequests.collect { request ->
+            // A request that sat in the buffer too long (e.g. the UI was in the
+            // background or busy) is stale; drop it rather than connecting later.
+            if (request.isExpired()) return@collect
             val consent = VpnService.prepare(context)
             if (consent != null) {
                 viewModel.holdPendingConsent(request)
@@ -167,14 +171,6 @@ fun AppRoot(
                 consentLauncher.launch(consent)
             } else {
                 launchService(context, request, viewModel)
-            }
-        }
-    }
-
-    LaunchedEffect(pendingImportUris) {
-        if (pendingImportUris.isNotEmpty() && !viewModel.importing.value) {
-            if (viewModel.importProfiles(pendingImportUris)) {
-                viewModel.consumePendingImport()
             }
         }
     }
@@ -341,6 +337,50 @@ fun AppRoot(
 
     importReport?.let { report ->
         ImportReportDialog(report = report, onDismiss = viewModel::dismissImportReport)
+    }
+
+    // A profile opened/shared from another app is never imported silently: the
+    // user must confirm, and the import is never auto-selected (autoSelect=false)
+    // so an attacker-supplied profile cannot become the next Connect target.
+    if (pendingImportUris.isNotEmpty()) {
+        val importNames = remember(pendingImportUris) {
+            pendingImportUris.map { uri ->
+                uri.lastPathSegment?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+                    ?: "profile"
+            }
+        }
+        val title = if (importNames.size == 1) {
+            "Import profile “${importNames.first()}” opened from another app?"
+        } else {
+            "Import ${importNames.size} profiles opened from another app?"
+        }
+        AlertDialog(
+            onDismissRequest = viewModel::consumePendingImport,
+            title = { Text(title) },
+            text = {
+                Text(
+                    "Files opened from other apps are not selected automatically. " +
+                        "Only import a profile from a source you trust: a profile can change " +
+                        "which server and certificate authority this device uses.",
+                )
+            },
+            confirmButton = {
+                Button(
+                    onClick = {
+                        // Keyed on `importing` below: if another import is running
+                        // the button is disabled and the pending URIs stay queued
+                        // until it finishes.
+                        if (viewModel.importProfiles(pendingImportUris, autoSelect = false)) {
+                            viewModel.consumePendingImport()
+                        }
+                    },
+                    enabled = !importing,
+                ) { Text("Import") }
+            },
+            dismissButton = {
+                TextButton(onClick = viewModel::consumePendingImport) { Text("Cancel") }
+            },
+        )
     }
 }
 

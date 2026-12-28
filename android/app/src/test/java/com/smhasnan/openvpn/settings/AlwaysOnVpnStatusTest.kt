@@ -44,6 +44,21 @@ class AlwaysOnVpnStatusTest {
     }
 
     @Test
+    fun successfulNullReadIsOffNotUnknown() {
+        // Settings.Secure.getString returns null (without throwing) when no
+        // Always-on VPN has ever been configured; that must map to "" (OFF).
+        val normalized = AlwaysOnVpnStatus.normalizeSecurePackage(null)
+        assertEquals("", normalized)
+        val reading = AlwaysOnVpnStatus.parseReading(normalized, 0)
+        assertEquals("", reading.alwaysOnPackage)
+        assertEquals(
+            SystemVpnState.OFF,
+            AlwaysOnVpnPolicy.classify(app, reading.alwaysOnPackage, reading.lockdownEnabled),
+        )
+        assertEquals("com.example.vpn", AlwaysOnVpnStatus.normalizeSecurePackage(" com.example.vpn "))
+    }
+
+    @Test
     fun lockdownIntIsParsed() {
         assertEquals(true, AlwaysOnVpnStatus.parseReading(app, 1).lockdownEnabled)
         assertEquals(false, AlwaysOnVpnStatus.parseReading(app, 0).lockdownEnabled)

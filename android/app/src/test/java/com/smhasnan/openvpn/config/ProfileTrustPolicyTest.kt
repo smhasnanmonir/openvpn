@@ -94,6 +94,26 @@ class ProfileTrustPolicyTest {
     }
 
     @Test
+    fun caPlusLegacyTlsRemoteLineIsAllowed() {
+        val config = """
+            client
+            remote example.com 1194
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIIB
+            -----END CERTIFICATE-----
+            </ca>
+            tls-remote example.com
+            auth-user-pass
+        """.trimIndent()
+        val material = ProfileTrustPolicy.trustMaterial(config)
+        assertTrue(material.hasCa)
+        assertTrue(material.hasTlsRemote)
+        assertTrue(material.hasServerTrust)
+        assertEquals(ImportDecision.Allowed, ProfileTrustPolicy.validateForImport(config))
+    }
+
+    @Test
     fun inlineTagMatchingIsCaseSensitive() {
         // OpenVPN only recognises the lowercase inline tag spellings.
         assertFalse(ProfileTrustPolicy.trustMaterial("client\n<CA>\nMIIB\n</CA>\n").hasCa)

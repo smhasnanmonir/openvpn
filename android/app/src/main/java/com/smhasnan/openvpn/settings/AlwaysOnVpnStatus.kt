@@ -16,9 +16,10 @@ import android.provider.Settings
  *
  *  - every read is wrapped and a failed read returns `null` instead of throwing
  *    (including a `SecurityException` from a restricted OEM build);
- *  - `always_on_vpn_app` is `null` when the value could not be read (UNKNOWN), an
- *    empty/blank string when no app is configured (OFF), and a package name
- *    otherwise;
+ *  - `always_on_vpn_app` is `null` only when the value could not be read
+ *    (UNKNOWN, e.g. SecurityException); a successful read that returns null or a
+ *    blank string means no app is configured (OFF, represented as ""); a package
+ *    name otherwise;
  *  - `always_on_vpn_lockdown` is an `Int` (`0`/`1`) on stock Android but may be
  *    absent (or stored differently) on OEM builds — `null` means "unknown";
  *  - callers must treat unknown values as unknown and must never turn them into
@@ -61,7 +62,10 @@ object AlwaysOnVpnStatus {
     fun readSecure(context: Context): Reading {
         val resolver = context.applicationContext.contentResolver
         val alwaysOnRaw = try {
-            Settings.Secure.getString(resolver, SETTING_ALWAYS_ON_VPN_APP)
+            // A successful read that returns null normally means no Always-on
+            // VPN is configured (the row is absent), so it maps to "" (OFF).
+            // Only an exception below means the value is unreadable (UNKNOWN).
+            normalizeSecurePackage(Settings.Secure.getString(resolver, SETTING_ALWAYS_ON_VPN_APP))
         } catch (security: SecurityException) {
             null
         } catch (runtime: RuntimeException) {
@@ -76,6 +80,13 @@ object AlwaysOnVpnStatus {
         }
         return parseReading(alwaysOnRaw, lockdownRaw)
     }
+
+    /**
+     * Maps the result of a successful `always_on_vpn_app` read to the package
+     * value: `null` from Settings.Secure means the row is absent, i.e. no
+     * Always-on VPN is configured (OFF), never "unknown".
+     */
+    internal fun normalizeSecurePackage(raw: String?): String = raw.orEmpty().trim()
 
     /**
      * Normalises raw platform values. A blank `alwaysOnRaw` is preserved as an

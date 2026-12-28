@@ -55,7 +55,19 @@ data class UiMessage(val text: String, val isError: Boolean = false)
 
 data class ImportReport(val fileName: String, val results: List<ImportOutcome>)
 
-data class ConnectRequest(val profileId: String, val credentials: ProfileCredentials)
+data class ConnectRequest(
+    val profileId: String,
+    val credentials: ProfileCredentials,
+    val createdAtMillis: Long = System.currentTimeMillis(),
+) {
+    /** Buffered requests older than [CONNECT_REQUEST_TTL_MS] are dropped on consumption. */
+    fun isExpired(nowMillis: Long = System.currentTimeMillis()): Boolean =
+        nowMillis - createdAtMillis > CONNECT_REQUEST_TTL_MS
+
+    companion object {
+        const val CONNECT_REQUEST_TTL_MS = 30_000L
+    }
+}
 
 /** One launchable installed app offered by the per-app routing picker. */
 data class InstalledApp(val packageName: String, val label: String)
@@ -183,6 +195,14 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
         }
         registerPortalCallback()
         refreshAlwaysOnStatus()
+        // The running service publishes authoritative alwaysOn/lockdown values
+        // (API 29+); observe changes instead of reading them only once.
+        viewModelScope.launch {
+            VpnController.snapshot
+                .map { it.alwaysOn to it.lockdown }
+                .distinctUntilChanged()
+                .collect { refreshAlwaysOnStatus() }
+        }
         viewModelScope.launch {
             combine(
                 VpnController.snapshot.map { it.pausedForPortal },
@@ -629,8 +649,12 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
     /**
      * Starts an import. Returns `false` when another import is already running
      * (so a queued intent import can keep its URIs instead of dropping them).
+     *
+     * @param autoSelect true only for the in-app picker. Imports triggered by
+     *   another app's VIEW/SEND intent pass false so a single-file import never
+     *   silently changes which server the next Connect uses.
      */
-    fun importProfiles(uris: List<Uri>): Boolean {
+    fun importProfiles(uris: List<Uri>, autoSelect: Boolean = true): Boolean {
         if (_importing.value) return false
         _importing.value = true
         viewModelScope.launch {
@@ -639,7 +663,7 @@ class AppViewModel(application: Application) : AndroidViewModel(application) {
                 container.profiles.refresh()
                 _importReport.value = ImportReport("Import", results)
                 val successes = results.filterIsInstance<ImportOutcome.Success>()
-                if (successes.size == 1 && results.size == 1) {
+                if (autoSelect && successes.size == 1 && results.size == 1) {
                     container.profiles.select(successes.first().profileId)
                 }
             } finally {

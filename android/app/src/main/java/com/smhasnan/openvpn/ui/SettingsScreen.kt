@@ -160,7 +160,7 @@ fun SettingsScreen(
             SectionCard {
                 ToggleRow(
                     title = "App lock",
-                    subtitle = "Require fingerprint or device credential to open the app.",
+                    subtitle = "Require a strong biometric or your screen lock (PIN, pattern, or password; Android 11+) to open the app.",
                     checked = settings.biometricLock,
                     onCheckedChange = onBiometricToggle,
                 )

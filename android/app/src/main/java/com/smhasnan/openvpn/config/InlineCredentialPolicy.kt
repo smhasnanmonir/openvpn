@@ -22,6 +22,13 @@ data class InlineCredentialScan(
         get() = username != null
 }
 
+/** Credentials extracted from a scan, applying the profile's auth-nocache policy. */
+data class ExtractedCredentials(
+    val credentials: ProfileCredentials?,
+    /** True when the profile supplied a password that must not be persisted. */
+    val passwordDropped: Boolean,
+)
+
 object InlineCredentialPolicy {
     private const val OPEN_AUTH = "<auth-user-pass>"
     private const val CLOSE_AUTH = "</auth-user-pass>"
@@ -29,8 +36,8 @@ object InlineCredentialPolicy {
     private const val CLOSE_PROXY = "</http-proxy-user-pass>"
 
     private const val INLINE_AUTH_MESSAGE =
-        "This profile contains an inline <auth-user-pass> block with more than a single " +
-            "username and password. Remove the inline credentials from the profile and import it again."
+        "This profile contains an inline <auth-user-pass> block that is not a username and " +
+            "optional password. Remove the inline credentials from the profile and import it again."
 
     private const val UNCLOSED_AUTH_MESSAGE =
         "This profile contains an unclosed <auth-user-pass> block. Fix the profile and import it again."
@@ -41,9 +48,12 @@ object InlineCredentialPolicy {
             "profile and import it again."
 
     /**
-     * Strips inline `<auth-user-pass>` blocks (moving their two lines into the
+     * Strips inline `<auth-user-pass>` blocks (moving their body into the
      * result) and rejects inline `<http-proxy-user-pass>` blocks, which have no
      * separate encrypted store in this app.
+     *
+     * The body may be one line (username only, `password = null`) or two lines
+     * (username and password).
      */
     fun strip(config: String): InlineCredentialScan {
         val lines = config.split("\n").map { it.trimEnd('\r') }
@@ -81,12 +91,12 @@ object InlineCredentialPolicy {
                         output.add("auth-user-pass")
                         continue
                     }
-                    if (body.size != 2 || body[0].isBlank()) {
+                    if (body.size !in 1..2 || body[0].isBlank()) {
                         return InlineCredentialScan(config, rejectedReason = INLINE_AUTH_MESSAGE)
                     }
                     if (username == null) {
                         username = body[0]
-                        password = body[1]
+                        password = body.getOrNull(1)
                     }
                     output.add("auth-user-pass")
                 }
@@ -105,6 +115,28 @@ object InlineCredentialPolicy {
             config = output.joinToString("\n"),
             username = username,
             password = password,
+        )
+    }
+
+    /**
+     * Turns a scan into the credential record to persist. When the profile sets
+     * `auth-nocache` ([ProfileMetadata.allowPasswordSave] is false) only the
+     * username is kept and [ExtractedCredentials.passwordDropped] reports that
+     * the password was deliberately not stored.
+     */
+    fun extractCredentials(
+        scan: InlineCredentialScan,
+        allowPasswordSave: Boolean,
+    ): ExtractedCredentials {
+        val username = scan.username ?: return ExtractedCredentials(null, false)
+        val password = scan.password
+        val dropped = password != null && !allowPasswordSave
+        return ExtractedCredentials(
+            credentials = ProfileCredentials(
+                username = username,
+                password = password.takeIf { allowPasswordSave },
+            ),
+            passwordDropped = dropped,
         )
     }
 }

@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.selectableGroup
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardOptions
@@ -210,21 +211,23 @@ fun SplitTunnelScreen(
             item {
                 SectionLabel("Mode")
                 SectionCard {
-                    SplitTunnelMode.entries.forEach { candidate ->
-                        ModeOption(
-                            title = splitTunnelModeLabel(candidate),
-                            subtitle = when (candidate) {
-                                SplitTunnelMode.OFF -> "Every app uses the VPN tunnel."
-                                SplitTunnelMode.INCLUDE_SELECTED ->
-                                    "Only the selected apps use the tunnel; every other app bypasses it."
-                                SplitTunnelMode.EXCLUDE_SELECTED ->
-                                    "The selected apps bypass the tunnel; every other app uses it."
-                            },
-                            selected = mode == candidate,
-                            onClick = { onModeChange(candidate) },
-                        )
-                        if (candidate != SplitTunnelMode.entries.last()) {
-                            DividerLine()
+                    Column(modifier = Modifier.selectableGroup()) {
+                        SplitTunnelMode.entries.forEach { candidate ->
+                            ModeOption(
+                                title = splitTunnelModeLabel(candidate),
+                                subtitle = when (candidate) {
+                                    SplitTunnelMode.OFF -> "Every app uses the VPN tunnel."
+                                    SplitTunnelMode.INCLUDE_SELECTED ->
+                                        "Only the selected apps use the tunnel; every other app bypasses it."
+                                    SplitTunnelMode.EXCLUDE_SELECTED ->
+                                        "The selected apps bypass the tunnel; every other app uses it."
+                                },
+                                selected = mode == candidate,
+                                onClick = { onModeChange(candidate) },
+                            )
+                            if (candidate != SplitTunnelMode.entries.last()) {
+                                DividerLine()
+                            }
                         }
                     }
                 }

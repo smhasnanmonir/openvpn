@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.smhasnan.openvpn.config.IntentImportPolicy
 import com.smhasnan.openvpn.ui.AppRoot
 import com.smhasnan.openvpn.ui.AppViewModel
 import com.smhasnan.openvpn.ui.LockScreen
@@ -42,8 +43,12 @@ class MainActivity : FragmentActivity() {
     private var authenticating by mutableStateOf(false)
     private var authError by mutableStateOf<String?>(null)
 
+    /** Set when the Activity was recreated (rotation/index change): never re-lock for that. */
+    private var skipRelockOnStart = false
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        skipRelockOnStart = savedInstanceState != null
         enableEdgeToEdge()
         val container = appContainer
         val initialSettings = container.settings.settingsNow()
@@ -59,8 +64,15 @@ class MainActivity : FragmentActivity() {
         setupBiometricPrompt()
 
         // A VIEW/SEND intent (e.g. opening a .ovpn from a file manager) is routed
-        // to the importer through the ViewModel; AppRoot consumes it after unlock.
-        viewModel.enqueueImport(importUrisFrom(intent))
+        // to the importer through the ViewModel. Only the initial launch enqueues
+        // it: a recreated Activity keeps the ViewModel, and a relaunch from
+        // Recents re-delivers the original intent that was already handled.
+        if (savedInstanceState == null &&
+            (intent.flags and Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) == 0
+        ) {
+            viewModel.enqueueImport(importUrisFrom(intent))
+        }
+        neutralizeImportIntent()
 
         setContent {
             val settings by container.settings.settings.collectAsStateWithLifecycle()
@@ -102,12 +114,16 @@ class MainActivity : FragmentActivity() {
         super.onNewIntent(intent)
         setIntent(intent)
         viewModel.enqueueImport(importUrisFrom(intent))
+        neutralizeImportIntent()
     }
 
     override fun onStart() {
         super.onStart()
-        // Rotation/recreation is not backgrounding: never re-lock for it.
-        if (isChangingConfigurations) return
+        // A recreated Activity is not backgrounding: never re-lock for it.
+        if (skipRelockOnStart) {
+            skipRelockOnStart = false
+            return
+        }
         val container = appContainer
         if (!container.settings.settingsNow().biometricLock) return
         if (locked) return
@@ -125,9 +141,11 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStop() {
-        // Stored process-wide so a recreated Activity (configuration change) sees
-        // the real stop time instead of a fresh 0 and relocking spuriously.
-        AppLockState.lastStoppedAt = SystemClock.elapsedRealtime()
+        // Stored process-wide so a recreated Activity sees the real stop time.
+        // Configuration changes (rotation, resize, theme) are not backgrounding.
+        if (!isChangingConfigurations) {
+            AppLockState.lastStoppedAt = SystemClock.elapsedRealtime()
+        }
         super.onStop()
     }
 
@@ -272,17 +290,22 @@ class MainActivity : FragmentActivity() {
     }
 
     /**
-     * Extracts a profile URI from an incoming VIEW/SEND intent. The importer
-     * validates the file name and contents; anything unexpected simply fails
-     * import with its normal message.
+     * Extracts a profile URI from an incoming VIEW/SEND intent. Only
+     * `content://` URIs are accepted ([IntentImportPolicy]); the importer
+     * validates the file name and contents. The profile is confirmed by the
+     * user and never auto-selected (see AppRoot).
      */
     private fun importUrisFrom(intent: Intent?): List<Uri> {
         if (intent == null) return emptyList()
-        return when (intent.action) {
-            Intent.ACTION_VIEW -> listOfNotNull(intent.data)
-            Intent.ACTION_SEND -> listOfNotNull(sharedStreamUri(intent))
-            else -> emptyList()
-        }
+        val data = intent.data
+        val stream = sharedStreamUri(intent)
+        return IntentImportPolicy.selectUris(
+            action = intent.action,
+            dataUri = data?.toString(),
+            dataScheme = data?.scheme,
+            streamUri = stream?.toString(),
+            streamScheme = stream?.scheme,
+        ).map { Uri.parse(it) }
     }
 
     private fun sharedStreamUri(intent: Intent): Uri? =
@@ -292,6 +315,20 @@ class MainActivity : FragmentActivity() {
             @Suppress("DEPRECATION")
             intent.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)
         }
+
+    /**
+     * Clears the import action/data/stream from the Activity's intent after it
+     * has been queued, so a later recreation/re-delivery cannot import again.
+     */
+    private fun neutralizeImportIntent() {
+        val current = intent ?: return
+        if (current.action != Intent.ACTION_VIEW && current.action != Intent.ACTION_SEND) return
+        val neutralized = Intent(current)
+            .setAction(null)
+            .setDataAndType(null, null)
+        neutralized.removeExtra(Intent.EXTRA_STREAM)
+        setIntent(neutralized)
+    }
 
     private companion object {
         const val RELOCK_AFTER_MS = 20_000L

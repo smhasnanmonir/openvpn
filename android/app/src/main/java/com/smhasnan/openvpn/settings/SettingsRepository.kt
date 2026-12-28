@@ -5,6 +5,8 @@ import android.content.SharedPreferences
 import androidx.compose.runtime.Immutable
 import androidx.core.content.edit
 import com.smhasnan.openvpn.security.SecretBox
+import com.smhasnan.openvpn.vpn.LogLevel
+import com.smhasnan.openvpn.vpn.VpnController
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -152,18 +154,22 @@ class SettingsRepository(
     private var pendingDnsWrite: ScheduledFuture<*>? = null
 
     fun update(transform: (AppSettings) -> AppSettings) {
-        val previous = _settings.value
-        val updated = transform(previous)
-        if (updated == previous) return
-        _settings.value = updated
-        val changed = SettingsDiff.changed(previous, updated)
-        if (changed.isEmpty()) return
-        if (SettingField.FALLBACK_DNS in changed) {
-            scheduleDnsWrite(updated.fallbackDnsServers)
-        }
-        val immediate = changed - SettingField.FALLBACK_DNS
-        if (immediate.isNotEmpty()) {
-            writer.execute { persist(immediate, updated) }
+        // Serialise read-modify-write of the snapshot and the scheduling of
+        // persistence tasks so concurrent callers cannot persist stale values.
+        synchronized(this) {
+            val previous = _settings.value
+            val updated = transform(previous)
+            if (updated == previous) return
+            _settings.value = updated
+            val changed = SettingsDiff.changed(previous, updated)
+            if (changed.isEmpty()) return
+            if (SettingField.FALLBACK_DNS in changed) {
+                scheduleDnsWrite(updated.fallbackDnsServers)
+            }
+            val immediate = changed - SettingField.FALLBACK_DNS
+            if (immediate.isNotEmpty()) {
+                writer.execute { persist(immediate, updated) }
+            }
         }
     }
 
@@ -183,12 +189,14 @@ class SettingsRepository(
             editor.putString(KEY_SPLIT_TUNNEL_MODE, updated.splitTunnelMode.name)
         }
         if (SettingField.SPLIT_TUNNEL_PACKAGES in fields) {
-            putSensitive(
-                editor,
-                KEY_SPLIT_TUNNEL_PACKAGES,
-                KEY_SPLIT_TUNNEL_PACKAGES_ENC,
-                updated.splitTunnelPackages.joinToString("\n"),
-            )
+            encryptSensitive {
+                putSensitive(
+                    editor,
+                    KEY_SPLIT_TUNNEL_PACKAGES,
+                    KEY_SPLIT_TUNNEL_PACKAGES_ENC,
+                    updated.splitTunnelPackages.joinToString("\n"),
+                )
+            }
         }
         if (SettingField.COMPRESSION_POLICY in fields) {
             editor.putString(KEY_COMPRESSION_POLICY, updated.compressionPolicy.name)
@@ -197,9 +205,25 @@ class SettingsRepository(
             editor.putString(KEY_CIPHER_POLICY, updated.cipherPolicy.name)
         }
         if (SettingField.FALLBACK_DNS in fields) {
-            putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, updated.fallbackDnsServers)
+            encryptSensitive {
+                putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, updated.fallbackDnsServers)
+            }
         }
         editor.apply()
+    }
+
+    /**
+     * Runs a Keystore encryption step for one sensitive value; a failure is
+     * logged (without values) and leaves that one key unsaved, while the rest of
+     * the batch is still applied.
+     */
+    private fun encryptSensitive(block: () -> Unit) {
+        runCatching(block).onFailure {
+            VpnController.appendLog(
+                LogLevel.WARN,
+                "Could not encrypt a sensitive setting; it was not saved.",
+            )
+        }
     }
 
     private fun scheduleDnsWrite(value: String) {
@@ -209,8 +233,15 @@ class SettingsRepository(
                 {
                     runCatching {
                         val editor = prefs.edit()
-                        putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, value)
+                        encryptSensitive {
+                            putSensitive(editor, KEY_FALLBACK_DNS, KEY_FALLBACK_DNS_ENC, value)
+                        }
                         editor.apply()
+                    }.onFailure {
+                        VpnController.appendLog(
+                            LogLevel.WARN,
+                            "Could not save the fallback DNS setting.",
+                        )
                     }
                 },
                 DNS_DEBOUNCE_MS,
