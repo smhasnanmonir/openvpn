@@ -346,8 +346,26 @@ func heroCopy(snap model.Snapshot) (headline, sub string) {
 		}
 		return "Connection needs attention", msg
 	default:
+		if msg := strings.TrimSpace(snap.Error); msg != "" {
+			return "Connection needs attention", msg
+		}
 		return "Not connected", "Your traffic is using your normal network. Connect when you're ready."
 	}
+}
+
+// helperOutOfDate reports whether the UI should offer the "Update privileged
+// helper" action. A protocol-mismatch fatal error from the service means the
+// installed helper is incompatible even if its version file looks current.
+func (a *App) helperOutOfDate() bool {
+	if a.helper.VersionMismatch {
+		return true
+	}
+	if a.svc == nil {
+		return false
+	}
+	lower := strings.ToLower(a.svc.Snapshot().Error)
+	return strings.Contains(lower, "protocol version mismatch") ||
+		strings.Contains(lower, "unsupported helper service protocol")
 }
 
 func (a *App) statusCard(c *ui.Context, snap model.Snapshot) {
@@ -564,9 +582,12 @@ func (a *App) warningsCard(c *ui.Context) {
 	if !a.helper.Available {
 		warnings = append([]string{"The privileged helper is not ready. " + a.helper.Detail}, warnings...)
 	}
+	needsUpdate := a.helperOutOfDate()
 	if a.helper.VersionMismatch {
 		warnings = append([]string{fmt.Sprintf("The installed privileged helper is version %s, but this app is %s. Update it in Settings.",
 			a.helper.InstalledVersion, mygo.App.Version())}, warnings...)
+	} else if needsUpdate {
+		warnings = append([]string{"The installed privileged helper uses an incompatible service protocol. Update it in Settings."}, warnings...)
 	}
 	if len(warnings) == 0 {
 		return
@@ -585,7 +606,7 @@ func (a *App) warningsCard(c *ui.Context) {
 				})
 			}
 		})
-		if (!a.helper.Available && a.helper.InstallAvailable) || (a.helper.VersionMismatch && a.helper.InstallAvailable) {
+		if (!a.helper.Available && a.helper.InstallAvailable) || (needsUpdate && a.helper.InstallAvailable) {
 			ui.Row(c).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
 				if a.helperInstalling {
 					ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
@@ -962,8 +983,12 @@ func (a *App) settings(c *ui.Context) {
 
 	a.settingsCard(c, "Kill switch and public IP", func() {
 		if runtime.GOOS == "linux" {
+			helperPath := strings.TrimSpace(a.helper.Path)
+			if helperPath == "" {
+				helperPath = "/usr/local/libexec/openvpn-desktop/openvpn-desktop-helper"
+			}
 			a.switchRow(c, &a.killSwitch, "Kill switch (nftables)",
-				"Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `sudo openvpn-desktop-helper run --cleanup` to restore networking.")
+				fmt.Sprintf("Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `sudo %s run --cleanup` to restore networking. Final disconnect/startup cleanup may ask for administrator approval.", helperPath))
 		} else {
 			ui.Text(c, "The nftables kill switch is implemented for Linux only.").FontSize(12).TextColor(t.TextMuted).Wrap()
 		}
@@ -1102,7 +1127,7 @@ func (a *App) settings(c *ui.Context) {
 				ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
 			} else if a.helper.InstallAvailable {
 				label := "Install privileged helper"
-				if a.helper.VersionMismatch {
+				if a.helperOutOfDate() {
 					label = "Update privileged helper"
 				}
 				if ui.PrimaryButton(c, label).Padding(8, 14).Radius(8).Clicked() {
@@ -1138,7 +1163,7 @@ func (a *App) settings(c *ui.Context) {
 		if a.helper.InstallAvailable {
 			ui.Text(c, "Installing asks for administrator approval once, then the helper starts connections for this user. The helper binary is installed in a privileged location and the GUI never runs as root.").
 				FontSize(11.5).TextColor(t.TextMuted).Wrap()
-		} else if a.helper.VersionMismatch {
+		} else if a.helperOutOfDate() {
 			ui.Text(c, "Update the system package, or run sudo scripts/install-helper.sh, to replace the stale helper.").
 				FontSize(11.5).TextColor(t.Warning).Wrap()
 		}

@@ -1,6 +1,7 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"net/http"
@@ -8,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -387,5 +389,120 @@ func TestCloseWaitsForLoopThenLocksVault(t *testing.T) {
 	}
 	if _, err := svc.Vault().Profiles(); !errors.Is(err, vault.ErrLocked) {
 		t.Fatalf("vault was not locked by Close: %v", err)
+	}
+}
+
+func TestKillSwitchRecoveryBlocksConnect(t *testing.T) {
+	oldSupported, oldCleanup := killSwitchSupported, cleanupKillSwitchFn
+	killSwitchSupported = func() bool { return true }
+	t.Cleanup(func() {
+		killSwitchSupported = oldSupported
+		cleanupKillSwitchFn = oldCleanup
+	})
+	t.Setenv("OVPN_TEST_FAKE_HELPER", "1")
+	dir := t.TempDir()
+	v, err := vault.Create(filepath.Join(dir, "vault.ovpnx"), "test-password-123")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.UpdateSettings(func(st *settings.Settings) error {
+		st.KillSwitch = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	recovered := make(chan struct{})
+	release := make(chan struct{})
+	var once sync.Once
+	cleanupKillSwitchFn = func(ctx context.Context, h ovpn.HelperInfo) error {
+		first := false
+		once.Do(func() { first = true; close(recovered) })
+		if first {
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		return nil
+	}
+	svc := New(v, dir, ovpn.HelperInfo{
+		Path:      os.Args[0],
+		Mode:      ovpn.PrivilegeDirect,
+		Available: true,
+		Detail:    "fake helper",
+	}, nil)
+	t.Cleanup(svc.Close)
+	recoveryDone := svc.loopDone
+	if recoveryDone == nil {
+		t.Fatal("New did not expose startup recovery through loopDone")
+	}
+	select {
+	case <-recovered:
+	case <-time.After(2 * time.Second):
+		t.Fatal("startup recovery did not run")
+	}
+	select {
+	case <-recoveryDone:
+		t.Fatal("recovery finished before the cleanup returned")
+	default:
+	}
+	path := writeFile(t, dir, "fake.ovpn", profileBody(true, ""))
+	out := svc.ImportFiles([]string{path})
+	if len(out) != 1 || !out[0].OK() {
+		t.Fatalf("import failed: %+v", out)
+	}
+	creds := model.Credentials{Username: "u", Password: "p"}
+	if err := svc.Connect(out[0].ProfileID, creds); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(150 * time.Millisecond)
+	if snap := svc.Snapshot(); snap.State != model.StatePreparing {
+		t.Fatalf("Connect did not wait for startup recovery: state=%s", snap.State)
+	}
+	close(release)
+	select {
+	case <-recoveryDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("recovery done channel was not closed")
+	}
+	waitFakeState(t, svc, model.StateConnected, 5*time.Second)
+}
+
+func TestKillSwitchCleanupFailureSetsVisibleError(t *testing.T) {
+	oldSupported, oldCleanup := killSwitchSupported, cleanupKillSwitchFn
+	killSwitchSupported = func() bool { return true }
+	t.Cleanup(func() {
+		killSwitchSupported = oldSupported
+		cleanupKillSwitchFn = oldCleanup
+	})
+	cleanupKillSwitchFn = func(context.Context, ovpn.HelperInfo) error { return nil }
+	t.Setenv("FAKE_HELPER_MODE", "stop")
+	svc, id, creds := newFakeService(t, "")
+	if err := svc.UpdateSettings(func(st *settings.Settings) error {
+		st.KillSwitch = true
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.Connect(id, creds); err != nil {
+		t.Fatal(err)
+	}
+	waitFakeState(t, svc, model.StateConnected, 6*time.Second)
+	cleanupKillSwitchFn = func(context.Context, ovpn.HelperInfo) error {
+		return errors.New("pkexec prompt dismissed")
+	}
+	svc.Disconnect()
+	deadline := time.Now().Add(6 * time.Second)
+	for {
+		snap := svc.Snapshot()
+		if strings.Contains(snap.Error, "Kill switch is still active; networking is blocked. Run ") &&
+			strings.Contains(snap.Error, os.Args[0]) && strings.Contains(snap.Error, "run --cleanup or reconnect") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("cleanup failure was not visible in the snapshot: state=%s error=%q", snap.State, snap.Error)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }

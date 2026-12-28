@@ -257,7 +257,8 @@ func TestResumeFromPortalRequiresProfile(t *testing.T) {
 }
 
 func TestFatalConnectErrorClassification(t *testing.T) {
-	for _, msg := range []string{"the privileged helper is not installed", "no CA certificate", "AEAD-only"} {
+	for _, msg := range []string{"the privileged helper is not installed", "no CA certificate", "AEAD-only",
+		"helper service: protocol version mismatch", "unsupported helper service protocol: 2"} {
 		if !fatalConnectError(msg) {
 			t.Fatalf("%q should be fatal", msg)
 		}
