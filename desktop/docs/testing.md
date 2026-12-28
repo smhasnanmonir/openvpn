@@ -24,7 +24,7 @@ separate and root-only.
 | `internal/dnspolicy` | Literal-only resolver validation, octal/loopback/link-local rejection, fallback parsing, pushed/fallback/refusal decisions, address-family filtering, `foreign_option` parsing. |
 | `internal/vault` | Create/open round-trip, `0600` mode, wrong password, missing vault, duplicate create, password change, lock, profile deletion removes credentials, short-password rejection. |
 | `internal/ovpn` | Management state/bytecount/log parsing (including the bare `state` CSV line), state mapping, retry backoff/jitter/budget, SCRV1 credentials, log classification. |
-| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, tokenizer-based managed-`setenv` stripping, trusted-binary lookup with parent-directory checks, owner-checked reads, DNS refusal marker/kill-parent injection, session file lock + cleanup uid rule, stale temp-tree pruning, peer-uid rule, per-app nft rule generation, default-route parsing. |
+| `internal/helper` | Kill-switch nftables rules (including the per-app mark allowance), run-argument validation (loopback/port/DNS/per-app/unknown flags), remote-IP pinning, tokenizer-based managed-`setenv` stripping, trusted-binary lookup with parent-directory checks, owner-checked reads, DNS refusal marker/kill-parent injection, OS session file lock (refusing cleanup while any live session is active; lock descriptor inherited by OpenVPN on Unix), stale temp-tree pruning, peer-uid rule, per-app nft rule generation, default-route parsing. |
 | `internal/perapp` | Executable matching with ` (deleted)` normalization, `/proc` scanning of the test binary. |
 | `internal/security` | Credential/key log redaction and truncation. |
 | `internal/app` | Import, dedupe, trust rejection, companion inlining, delete, synchronous policy errors, settings validation, fatal-error classification, captive-portal probe/detection/pause behaviour. |
@@ -71,7 +71,9 @@ material reached the logs and that OpenVPN's own `dns-updown` script did not run
 (it is disabled so it cannot bypass the fail-closed policy), disconnects and
 waits for `DISCONNECTED`.
 
-Recorded result (2026-11-17, Linux 7.0.0 x86_64, OpenVPN 2.7.0, OpenSSL 3.5.5):
+Recorded result (2026-11-17, Linux 7.0.0 x86_64, OpenVPN 2.7.0, OpenSSL 3.5.5).
+**This PASS predates the round-2 helper changes; re-run
+`sudo ./scripts/test-live-tunnel.sh` is pending.**
 
 ```
 ==> checking the fail-closed DNS refusal
@@ -100,7 +102,8 @@ The shared service protocol and GUI client are exercised on Linux by
   reaches `CONNECTED`;
 - pings through the service-managed tunnel and disconnects cleanly.
 
-Recorded result:
+Recorded result (also predates the round-2 protocol v3/DNS-policy changes;
+re-run pending):
 
 ```
 === RUN   TestLiveTunnelService
@@ -271,7 +274,12 @@ Run on a real desktop with a real provider (or the local live-test server):
 - [ ] Kill switch: enable, connect, disconnect; verify no non-tunnel traffic
       escapes and the table is removed by the GUI's `run --cleanup`. `kill -9`
       the app, verify traffic is blocked, then
-      `sudo openvpn-desktop-helper run --cleanup` restores it.
+      `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+      (or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+      for the distribution package) restores it. Also check that cleanup while
+      a live session is running refuses without tearing down the tunnel, and
+      that a dismissed pkexec cleanup prompt shows the visible blocked-network
+      error.
 - [ ] Public IP check with and without the tunnel; verify the address changes.
 - [ ] Captive portal: connect, check network, pause, open the sign-in page in a
       browser, sign in, press **I signed in — reconnect**; verify the tunnel

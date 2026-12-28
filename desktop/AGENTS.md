@@ -15,7 +15,7 @@
 | Vet/build | `go vet ./...`, `go build ./...` clean |
 | Packaging | `./scripts/build-helpers.sh && go tool mygo build` → Linux binary + `.deb`/`.rpm`/tarball (helper included), Windows NSIS setup (helper included), macOS app/dmg (helper in `Contents/Resources`) |
 | Cross-compile | `GOOS=windows/amd64`, `GOOS=darwin/arm64`, `GOOS=linux/arm64` all build clean; helpers for linux/windows/darwin amd64+arm64 are built by `scripts/build-helpers.sh` |
-| Live tunnel | **PASS**: local OpenVPN 2.7 server in a server netns, client in a client netns; TLS 1.3, cert auth, `CONNECTED`, IP `10.8.0.2`, ping through tunnel, counters, redacted logs, clean disconnect (`scripts/test-live-tunnel.sh`) |
+| Live tunnel | **PASS before round-2 helper changes; re-run `sudo ./scripts/test-live-tunnel.sh` pending.** Earlier run: local OpenVPN 2.7 server in a server netns, client in a client netns; TLS 1.3, cert auth, `CONNECTED`, IP `10.8.0.2`, ping through tunnel, counters, redacted logs, clean disconnect |
 | Parity additions | System tray + minimize-to-tray, captive-portal probe/pause/sign-in/reconnect, start-at-login (XDG/Run key/LaunchAgent) + auto-connect after unlock (no stored password), Linux per-app split tunneling (cgroup v2 + nftables/policy routing, include/exclude, new-process monitor, DNS resolver pinning), Windows service (named pipe) + macOS launchd helper (Unix socket) with mutual HMAC challenge-response (token never on the wire), one-click helper install, signed `desktop-v*` updates; service protocol v3, profile allowlist + TLS 1.2 floor, static challenge over management, Linux kill-switch lifecycle via `run --cleanup` |
 | Headless launch | Xvfb + openbox creates the 1120×800 `"OpenVPN Desktop"` window; MyGo's GL surface makes raw screenshots unreliable, so the viewport test is authoritative |
 | Not done | Independent pen test/audit; real Windows/macOS tunnel and DNS, reboot/upgrade tests; SignPath Foundation application/certificate and live production signing (workflow and post-build injection are implemented) |
@@ -45,8 +45,12 @@
    is in `mygo.json`; never commit the private key or ship an unsigned tag.
 9. The kill switch is opt-in, kept across in-session retries, and removed by
    the GUI's `helper run --cleanup` on the final stop and at Service start;
-   manual recovery is `sudo openvpn-desktop-helper run --cleanup`. Do not claim
-   system-wide protection when it is off.
+   `run --cleanup` refuses while a live session holds the lock. Manual recovery
+   uses the full path:
+   `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+   or
+   `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`.
+   Do not claim system-wide protection when it is off.
 10. Split tunneling/compression/cipher opt-ins must stay explicit and warned.
 11. No analytics, telemetry, crash reporter, account or backend. The only
    optional request is the public-IP check to the configured URL.
@@ -130,7 +134,9 @@ mutate view state from a background goroutine directly.
   only allow that. It runs the server in its own netns so host firewall rules
   cannot drop tunnel ICMP.
 - **Helper logout:** the helper execs/forwards signals to OpenVPN; a SIGKILL can
-  leave the kill switch table behind. `sudo openvpn-desktop-helper run --cleanup`
+  leave the kill switch table behind.
+  `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+  or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
   (or `cleanup` from a root shell) is the recovery path.
 - **DNS in namespaces:** `resolvectl`/`resolvconf` may not apply inside a test
   netns, so the live test disables “Require tunnel DNS”. Do not read that as the

@@ -205,7 +205,9 @@ is why polkit/sudo (with authentication) is preferred over setuid.
   next to `policy.json`, sends SIGTERM to its parent (the OpenVPN process) and
   exits non-zero. `helper run` sees the marker and returns a distinct exit
   code (78) that the GUI classifies as a fatal fail-closed DNS error (no
-  retry).
+  retry). Upstream `init.c` runs `--route-up` with its exit status ignored and
+  OpenVPN only acts on the hook's SIGTERM after the script returns, leaving a
+  few-millisecond window in which routes are up before DNS is applied.
 
 The hook reads its policy only from the root-owned `policy.json` in the
 session work directory (passed as `--policy`); it ignores every
@@ -375,8 +377,14 @@ non-zero exit and an explanatory message.
   broadcast/DHCPv6 multicast, and is **kept across in-session retries**. The GUI
   calls `helper run --cleanup` through the same privilege path on every final
   stop (Disconnect, fatal error, retries exhausted, Close/Lock) and once at
-  startup to recover from a crash. Manual recovery:
-  `sudo openvpn-desktop-helper run --cleanup`.
+  startup to recover from a crash. `run --cleanup` refuses while any live
+  session holds the session lock (even for the same uid), so it cannot tear
+  down an active tunnel's firewall or DNS. In pkexec mode cleanup shows an
+  extra administrator authentication prompt on final stop/startup; if it is
+  dismissed or times out the table stays active and the GUI shows a visible
+  error with the recovery command. Manual recovery: `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (scripts/source install) or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (distribution package). Do
+  not use the bare command name: the restricted sudoers rule and both install
+  layouts require the full path.
 - The app never calls itself a system-wide kill switch when the toggle is off.
   Always-on VPN/lockdown is an Android platform feature; the desktop equivalent
   is this explicit firewall.

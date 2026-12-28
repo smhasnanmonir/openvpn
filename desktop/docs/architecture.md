@@ -311,9 +311,14 @@ is similarly gated.
 The table is **kept across in-session retries**. The GUI calls
 `helper run --cleanup` through the same privilege path on every final stop
 (Disconnect, fatal failure, retries exhausted, Close/Lock) and once at Service
-start to recover a crash. Manual recovery:
-`sudo openvpn-desktop-helper run --cleanup` (the helper's `cleanup` command also
-works from a root shell). The helper's `doctor` command lists the trusted
+start to recover a crash. `run --cleanup` refuses while any live session holds
+the session lock, and in pkexec mode it shows an extra administrator prompt (a
+dismissed/timed-out prompt leaves the table active and the GUI shows a visible
+error with the recovery command). Manual recovery:
+`sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+or
+`sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup` (the
+helper's `cleanup` command also works from a root shell). The helper's `doctor` command lists the trusted
 tools.
 
 ## Vault

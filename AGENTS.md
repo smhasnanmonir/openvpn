@@ -15,7 +15,7 @@
 |---|---|
 | Branch | `fix/integration` (round-2 integration of desktop/session/profile/helper/UI and Android fix branches) |
 | Android | Moved to `android/`; Gradle project root is now `android/`; native submodule is `android/third_party/openvpn3`; Android CI uses `working-directory: android` |
-| Desktop | `desktop/` Go + MyGo client, 1.0.0; all unit tests pass on Windows (service tests need real-device verification); live tunnel PASS on Linux; Linux/Windows/macOS packages with bundled helper; service protocol v3 (named pipe/Unix socket + mutual HMAC), DNS policy file, profile allowlist + TLS 1.2 floor, kill-switch `run --cleanup` lifecycle, static challenge over management; signed update feed configured |
+| Desktop | `desktop/` Go + MyGo client, 1.0.0; all unit tests pass on Windows (service tests need real-device verification); live tunnel PASS before round-2 helper changes; re-run `sudo ./scripts/test-live-tunnel.sh` pending; Linux/Windows/macOS packages with bundled helper; service protocol v3 (named pipe/Unix socket + mutual HMAC), DNS policy file, profile allowlist + TLS 1.2 floor, kill-switch `run --cleanup` lifecycle (refuses while a session is live; pkexec cleanup prompts again), static challenge over management; signed update feed configured |
 | Shared CI | `.github/workflows/android.yml`, `.github/workflows/desktop.yml`, `.github/workflows/desktop-release.yml`, `.github/workflows/security.yml` (Android SBOM), Dependabot for Gradle/Go/Actions |
 | Root docs | `README.md` (overview), this file, `LICENSE`; detailed docs live in each client |
 

@@ -15,8 +15,10 @@
   in setuid mode. sudo relies on the sudoers `run *` rule and pkexec on polkit
   `auth_admin`; the install script rewrites older broad sudoers rules.
 - The session lock uses an OS file lock (`flock`/`LockFileEx`) instead of a
-  reused pid; `run --cleanup` takes the lock and allows cleanup only for the
-  same invoking uid. Managed `setenv`/`setenv-safe` stripping now uses the
+  reused pid; `run --cleanup` takes the lock and refuses while any live session
+  holds it (even the same uid), and the lock descriptor is inherited by OpenVPN
+  on Unix so a SIGKILLed helper does not release it early. Managed
+  `setenv`/`setenv-safe` stripping now uses the
   OpenVPN-compatible tokenizer and drops `SUDO_*`, `PKEXEC_*`, `LD_*`, `PATH`
   and `HOME`; hooks require `getuid()==0`.
 - Service protocol version 3: Windows named pipe (`SYSTEM` + installing-user
@@ -50,8 +52,13 @@
 - Kill switch: table is atomic (one nft transaction), allows only the profile
   server protocol/port and broadcast/multicast DHCP, and is kept across retries;
   the GUI calls `run --cleanup` on final stop (Disconnect, fatal/retries,
-  Close/Lock) and at Service start; docs recommend
-  `sudo openvpn-desktop-helper run --cleanup`.
+  Close/Lock) and at Startup (Connect waits for startup recovery); docs
+  recommend the full path
+  `sudo /usr/local/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`
+  or `sudo /usr/libexec/openvpn-desktop/openvpn-desktop-helper run --cleanup`.
+  In pkexec mode cleanup shows an extra administrator prompt; a dismissed or
+  timed-out prompt leaves the table active and shows a visible snapshot error
+  with the recovery command.
 - Per-app split filters by invoking uid (UID 0 matches all), restores original
   cgroups; stale session/temp trees (`run-*`, `svc-*`, `tmp-*`) are overwritten
   before removal in persistent state directories.
@@ -104,6 +111,8 @@
 - Real Windows/macOS tunnels, DNS behavior, reboot/upgrade/uninstall flows and
   code signing/notarization still require real-device verification and are not
   claimed by the automated tests in this change.
+- The recorded Linux live-tunnel PASS predates the round-2 helper changes;
+  `sudo ./scripts/test-live-tunnel.sh` must be re-run and is pending.
 
 ## 1.0.0 - 2026-11-17
 
