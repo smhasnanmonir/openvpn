@@ -11,8 +11,13 @@
 !macroend
 
 !macro customUnInstall
-  ; Run from %TEMP% so removing $INSTDIR does not delete the helper while it
-  ; is stopping the service.
-  CopyFiles /SILENT "$INSTDIR\openvpn-desktop-helper.exe" "$TEMP\openvpn-desktop-helper.exe"
-  ExecShell "runas" "$TEMP\openvpn-desktop-helper.exe" "uninstall-service --purge --user-config $\"$APPDATA\openvpn-desktop\service.json$\"" SW_SHOWNORMAL
+  ; Remove the per-user start-at-login entry so an uninstall leaves no stale
+  ; Run value pointing at a deleted executable.
+  DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OpenVPN Desktop"
+  ; Run the installed Program Files helper copy (admin-only), never a
+  ; user-writable copy in %TEMP% or $INSTDIR, so a local user cannot replace
+  ; the executable that the elevated uninstaller starts.
+  ExecShell "runas" "$PROGRAMFILES64\OpenVPN Desktop\openvpn-desktop-helper.exe" \
+    "uninstall-service --purge --user-config $\"$APPDATA\openvpn-desktop\service.json$\"" \
+    SW_SHOWNORMAL
 !macroend
