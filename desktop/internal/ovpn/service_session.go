@@ -28,7 +28,7 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 	}
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", spec.Helper.ServiceAddr)
+	conn, err := serviceproto.Dial(ctx, serviceproto.Config{Addr: spec.Helper.ServiceAddr, Token: spec.Helper.ServiceToken})
 	if err != nil {
 		return nil, fmt.Errorf("connect to the helper service: %w", err)
 	}

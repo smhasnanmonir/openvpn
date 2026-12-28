@@ -2,4 +2,5 @@
 
 package helper
 
-func stateDir() string { return "/run/openvpn-desktop" }
+// Persistent root-only state so DNS backups survive a reboot.
+func stateDir() string { return "/var/lib/openvpn-desktop" }

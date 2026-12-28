@@ -8,6 +8,7 @@ package winhelper
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"golang.org/x/sys/windows/svc"
 
@@ -27,6 +28,21 @@ func (h *serviceHandler) Execute(args []string, requests <-chan svc.ChangeReques
 	errCh := make(chan error, 1)
 	go func() { errCh <- helper.ServeContext(ctx, h.configPath) }()
 	changes <- svc.Status{State: svc.Running, Accepts: svc.AcceptStop | svc.AcceptShutdown}
+	stop := func() (bool, uint32) {
+		changes <- svc.Status{State: svc.StopPending}
+		cancel()
+		// Give ServeContext time to terminate its run children and drain
+		// them; the Job Object kills anything left when the service exits.
+		select {
+		case err := <-errCh:
+			if err != nil {
+				return false, 1
+			}
+			return false, 0
+		case <-time.After(15 * time.Second):
+			return false, 1
+		}
+	}
 	for {
 		select {
 		case req := <-requests:
@@ -34,9 +50,7 @@ func (h *serviceHandler) Execute(args []string, requests <-chan svc.ChangeReques
 			case svc.Interrogate:
 				changes <- req.CurrentStatus
 			case svc.Stop, svc.Shutdown:
-				changes <- svc.Status{State: svc.StopPending}
-				cancel()
-				return false, 0
+				return stop()
 			}
 		case err := <-errCh:
 			if err != nil {
