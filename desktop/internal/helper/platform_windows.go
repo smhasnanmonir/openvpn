@@ -3,22 +3,23 @@
 package helper
 
 import (
-	"bufio"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/smhasnanmonir/openvpn/desktop/internal/serviceproto"
 )
 
 func minimalEnv(runOptions) []string { return nil } // inherit the service's System environment
@@ -67,7 +68,15 @@ func dnsUpdownArgs() []string { return nil }
 // --block-outside-dns installs WFP filters on the tunnel adapter and works
 // with TAP-Windows6; --register-dns refreshes the resolver cache.
 func platformRunArgs(string, string) []string {
-	return []string{"--disable-dco", "--block-outside-dns", "--register-dns"}
+	// OpenVPN 2.7 PUSH_UPDATE can carry "-block-outside-dns", which calls
+	// remove_option and sets block_outside_dns=false; a pushed block-outside-dns
+	// is also accepted. --pull-filter ignore matches after the PUSH_UPDATE
+	// flag character is consumed, so it drops both forms; the host-supplied
+	// block-outside-dns above remains active.
+	return []string{
+		"--disable-dco", "--block-outside-dns", "--register-dns",
+		"--pull-filter", "ignore", "block-outside-dns",
+	}
 }
 
 // windowsOwnerSID returns the owner SID used for root-owned helper state:
@@ -144,6 +153,9 @@ func ensureSecureStateDir(dir string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return fmt.Errorf("state path %s is not a directory", dir)
 	}
+	if err := serviceproto.VerifyFinalPath(h, dir); err != nil {
+		return err
+	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("read the owner of %s: %w", dir, err)
@@ -205,6 +217,9 @@ func secureDir(dir string) error {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY == 0 {
 		return fmt.Errorf("%s is not a directory", dir)
 	}
+	if err := serviceproto.VerifyFinalPath(h, dir); err != nil {
+		return err
+	}
 	return setHandleProtectedDACL(h, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)")
 }
 
@@ -259,11 +274,17 @@ func ensureServiceJob() (windows.Handle, error) {
 	return serviceJob, serviceJobErr
 }
 
-func configureServiceChild(*exec.Cmd) {}
+// configureServiceChild starts the child suspended so it cannot spawn
+// OpenVPN (or do any work) before afterServiceChildStart has assigned it to
+// the Job Object.
+func configureServiceChild(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: windows.CREATE_SUSPENDED}
+}
 
 // afterServiceChildStart puts the helper child (and therefore OpenVPN's child)
 // in a Job Object with KILL_ON_JOB_CLOSE so service stop/upgrade/crash cannot
-// orphan processes that lock the helper binary.
+// orphan processes that lock the helper binary, then resumes its suspended
+// primary thread.
 func afterServiceChildStart(cmd *exec.Cmd) error {
 	if cmd == nil || cmd.Process == nil {
 		return nil
@@ -279,6 +300,38 @@ func afterServiceChildStart(cmd *exec.Cmd) error {
 	defer windows.CloseHandle(h)
 	if err := windows.AssignProcessToJobObject(job, h); err != nil {
 		return fmt.Errorf("assign child process to the job object: %w", err)
+	}
+	return resumeProcessThreads(uint32(cmd.Process.Pid))
+}
+
+func resumeProcessThreads(pid uint32) error {
+	snap, err := windows.CreateToolhelp32Snapshot(windows.TH32CS_SNAPTHREAD, 0)
+	if err != nil {
+		return fmt.Errorf("snapshot threads for pid %d: %w", pid, err)
+	}
+	defer windows.CloseHandle(snap)
+	var entry windows.ThreadEntry32
+	entry.Size = uint32(unsafe.Sizeof(entry))
+	if err := windows.Thread32First(snap, &entry); err != nil {
+		return fmt.Errorf("enumerate threads for pid %d: %w", pid, err)
+	}
+	resumed := 0
+	for {
+		if entry.OwnerProcessID == pid {
+			th, oerr := windows.OpenThread(windows.THREAD_SUSPEND_RESUME, false, entry.ThreadID)
+			if oerr == nil {
+				if _, rerr := windows.ResumeThread(th); rerr == nil {
+					resumed++
+				}
+				_ = windows.CloseHandle(th)
+			}
+		}
+		if err := windows.Thread32Next(snap, &entry); err != nil {
+			break
+		}
+	}
+	if resumed == 0 {
+		return fmt.Errorf("no suspended threads found for pid %d", pid)
 	}
 	return nil
 }
@@ -331,55 +384,60 @@ func terminateServiceChild(cmd *exec.Cmd, stopIO func() error, done <-chan struc
 	return nil
 }
 
-// managementSignal asks OpenVPN through its loopback management interface to
-// exit gracefully (signal SIGTERM), so the GUI gets an exit notification.
-func managementSignal(addr, pass string) error {
-	conn, err := net.DialTimeout("tcp", addr, 2*time.Second)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	_ = conn.SetDeadline(time.Now().Add(3 * time.Second))
-	r := bufio.NewReader(conn)
-	readUntil := func(needle string) error {
-		for i := 0; i < 64; i++ {
-			line, err := r.ReadString('\n')
-			if err != nil {
-				return err
-			}
-			if strings.Contains(line, needle) {
-				return nil
-			}
-		}
-		return errors.New("management prompt not seen")
-	}
-	if err := readUntil("Enter Management Password:"); err != nil {
-		return err
-	}
-	if _, err := conn.Write([]byte(pass + "\n")); err != nil {
-		return err
-	}
-	if err := readUntil("SUCCESS:"); err != nil {
-		return err
-	}
-	if _, err := conn.Write([]byte("signal SIGTERM\n")); err != nil {
-		return err
-	}
-	return nil
+// runStop carries the Windows OpenVPN --service exit event. OpenVPN 2.7
+// options.c parses `--service <event> [initial-state]`; win32.c opens a
+// named manual-reset event and maps it to SIGTERM when it is signaled
+// (initial state 1 makes OpenVPN exit immediately, so we create it unset).
+// The event is created here first with a SYSTEM-only DACL; OpenVPN runs as
+// SYSTEM under the service and can open it, and no other user can signal it.
+type runStop struct {
+	event windows.Handle
 }
 
-// stopOpenVPN is the stdin-EOF stop path on Windows: try a graceful management
-// SIGTERM first, wait about five seconds, then force-kill the process tree.
-func stopOpenVPN(cmd *exec.Cmd, mgmtAddr, mgmtPass string, done <-chan struct{}) {
+func prepareRunStop() (*runStop, []string, error) {
+	var b [12]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return nil, nil, err
+	}
+	name := "OpenVPNDesktopStop-" + hex.EncodeToString(b[:])
+	sd, err := windows.SecurityDescriptorFromString("D:P(A;;GA;;;SY)")
+	if err != nil {
+		return nil, nil, err
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, nil, err
+	}
+	h, err := windows.CreateEvent(sa, 1, 0, namePtr)
+	if err != nil {
+		return nil, nil, fmt.Errorf("create the OpenVPN stop event: %w", err)
+	}
+	return &runStop{event: h}, []string{"--service", name, "0"}, nil
+}
+
+func (r *runStop) Close() {
+	if r != nil && r.event != 0 {
+		_ = windows.CloseHandle(r.event)
+		r.event = 0
+	}
+}
+
+// Stop signals the stop event, waits about five seconds for OpenVPN to exit,
+// and only then force-kills the process tree.
+func (r *runStop) Stop(cmd *exec.Cmd, mgmtAddr, mgmtPass string, done <-chan struct{}) {
+	_ = mgmtAddr
+	_ = mgmtPass
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	graceful := managementSignal(mgmtAddr, mgmtPass) == nil
-	grace := time.Second
-	if graceful {
-		grace = 5 * time.Second
+	if r != nil && r.event != 0 {
+		_ = windows.SetEvent(r.event)
 	}
-	timer := time.NewTimer(grace)
+	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()
 	select {
 	case <-done:

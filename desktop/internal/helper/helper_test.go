@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestKillSwitchRules(t *testing.T) {
@@ -146,9 +147,15 @@ func TestStripManagedSetenv(t *testing.T) {
 		"setenv OPENVPN_DESKTOP_REQUIRE_DNS 0\n" +
 		"setenv-safe OPENVPN_DESKTOP_FULL_DNS 0\n" +
 		"setenv\tDESKTOP_REQUIRE_DNS 0\n" +
+		"setenv SUDO_UID 0\n" +
+		"setenv PORT 1\n" +
+		"\"setenv\" \"PKEXEC_UID\" \"0\"\n" +
+		"setenv LD_PRELOAD /tmp/x\n" +
+		"setenv PATH /tmp/bin\n" +
+		"setenv HOME /tmp\n" +
 		"setenv FOO bar\n"
 	stripped := stripManagedSetenv(cfg)
-	for _, bad := range []string{"OPENVPN_DESKTOP_REQUIRE_DNS", "OPENVPN_DESKTOP_FULL_DNS", "DESKTOP_REQUIRE_DNS"} {
+	for _, bad := range []string{"OPENVPN_DESKTOP_REQUIRE_DNS", "OPENVPN_DESKTOP_FULL_DNS", "DESKTOP_REQUIRE_DNS", "SUDO_UID", "PKEXEC_UID", "LD_PRELOAD", "setenv PATH", "setenv HOME"} {
 		if strings.Contains(stripped, bad) {
 			t.Fatalf("managed setenv %s was not stripped:\n%s", bad, stripped)
 		}
@@ -225,26 +232,30 @@ func TestInferRouteFacts(t *testing.T) {
 }
 
 func TestCallerRestrictions(t *testing.T) {
-	if !callerIsUnprivileged(map[string]string{"SUDO_UID": "1000"}) {
-		t.Fatal("SUDO_UID caller was not treated as unprivileged")
-	}
-	if !callerIsUnprivileged(map[string]string{"PKEXEC_UID": "1000"}) {
-		t.Fatal("PKEXEC_UID caller was not treated as unprivileged")
-	}
 	if got := invokingUID(map[string]string{"SUDO_UID": "1000"}); got != 1000 {
-		t.Fatalf("invokingUID = %d", got)
+		t.Fatalf("invokingUID(SUDO_UID) = %d", got)
 	}
 	if got := invokingUID(map[string]string{"PKEXEC_UID": "1234"}); got != 1234 {
-		t.Fatalf("invokingUID = %d", got)
+		t.Fatalf("invokingUID(PKEXEC_UID) = %d", got)
 	}
-	if code := Main([]string{"install-service"}, []string{"SUDO_UID=1000"}); code != 2 {
-		t.Fatalf("install-service through sudo returned %d, want 2", code)
+	if got := invokingUID(map[string]string{"PKEXEC_UID": "1234", "SUDO_UID": "1000"}); got != 1234 {
+		t.Fatalf("invokingUID preferred wrong caller: %d", got)
 	}
-	if code := Main([]string{"kill-switch-up", "203.0.113.5"}, []string{"PKEXEC_UID=1000"}); code != 2 {
-		t.Fatalf("kill-switch-up through pkexec returned %d, want 2", code)
+	if !shouldBecomeRealRoot(1000, 0) {
+		t.Fatal("setuid root caller must switch to real uid 0")
 	}
-	if code := Main([]string{"run", "--cleanup"}, []string{"SUDO_UID=1000"}); code != 0 {
-		t.Fatalf("run --cleanup through sudo returned %d, want 0", code)
+	for _, tc := range [][2]int{{0, 0}, {1000, 1000}, {0, 0}} {
+		if shouldBecomeRealRoot(tc[0], tc[1]) {
+			t.Fatalf("shouldBecomeRealRoot(%d,%d) = true", tc[0], tc[1])
+		}
+	}
+	if os.Getuid() > 0 {
+		if code := Main([]string{"install-service"}, nil); code != 2 {
+			t.Fatalf("setuid caller install-service returned %d, want 2", code)
+		}
+		if code := Main([]string{"dns-up", "--policy", "x"}, nil); code != 2 {
+			t.Fatalf("setuid caller dns-up returned %d, want 2", code)
+		}
 	}
 }
 
@@ -252,22 +263,107 @@ func TestSessionLock(t *testing.T) {
 	old := StateDir
 	StateDir = t.TempDir()
 	t.Cleanup(func() { StateDir = old })
-	release, err := acquireSessionLock()
+	release, err := acquireSessionLock(1000)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := acquireSessionLock(); err == nil || !strings.Contains(err.Error(), "already active") {
+	if _, err := acquireSessionLock(1000); err == nil || !strings.Contains(err.Error(), "already active") {
 		t.Fatalf("second acquire = %v", err)
 	}
-	release()
-	if err := os.WriteFile(filepath.Join(StateDir, "session.lock"), []byte("99999999\n"), 0o600); err != nil {
-		t.Fatal(err)
+	if _, err := acquireSessionLockForCleanup(1001); err == nil || !strings.Contains(err.Error(), "a session is active") {
+		t.Fatalf("cleanup for another uid = %v", err)
 	}
-	release2, err := acquireSessionLock()
+	cleanupSame, err := acquireSessionLockForCleanup(1000)
 	if err != nil {
-		t.Fatalf("stale lock was not replaced: %v", err)
+		t.Fatalf("cleanup for the session owner uid was refused: %v", err)
+	}
+	cleanupSame()
+	release()
+	release2, err := acquireSessionLock(1001)
+	if err != nil {
+		t.Fatalf("lock was not released: %v", err)
 	}
 	release2()
+	finalRelease, err := acquireSessionLockForCleanup(1000)
+	if err != nil {
+		t.Fatalf("cleanup after release failed: %v", err)
+	}
+	finalRelease()
+}
+
+func TestDNSUpRefusalWritesMarkerAndKillsParent(t *testing.T) {
+	oldPriv, oldEnsure, oldKill := dnsHookPrivilegeCheck, dnsHookEnsureStateDir, dnsHookKillParent
+	t.Cleanup(func() {
+		dnsHookPrivilegeCheck, dnsHookEnsureStateDir, dnsHookKillParent = oldPriv, oldEnsure, oldKill
+	})
+	killed := false
+	dnsHookPrivilegeCheck = func() bool { return true }
+	dnsHookEnsureStateDir = func() error { return nil }
+	dnsHookKillParent = func() error { killed = true; return nil }
+
+	dir := t.TempDir()
+	policyPath := filepath.Join(dir, "policy.json")
+	policy := dnsPolicy{Version: 1, RequireDNS: true, FullDNS: true}
+	if err := writePolicyFile(policyPath, policy); err != nil {
+		t.Fatal(err)
+	}
+	// No pushed resolver and no fallback with RequireDNS on => refusal.
+	err := DNSUp(map[string]string{"dev": "tun0"}, policyPath)
+	if err == nil {
+		t.Fatal("DNSUp accepted a connection with no resolver")
+	}
+	marker, rerr := os.ReadFile(filepath.Join(dir, "dns-refused"))
+	if rerr != nil {
+		t.Fatalf("dns-refused marker was not written: %v", rerr)
+	}
+	if !strings.Contains(string(marker), "Require tunnel DNS") {
+		t.Fatalf("marker reason = %q", marker)
+	}
+	if !killed {
+		t.Fatal("DNSUp refusal did not signal the parent OpenVPN process")
+	}
+}
+
+func TestStaticChallengeConfig(t *testing.T) {
+	static, auth := staticChallengeConfig("client\nstatic-challenge \"Enter token\" 1 concat\nauth-user-pass\n")
+	if !static || !auth {
+		t.Fatalf("static=%v auth=%v", static, auth)
+	}
+	if s, a := staticChallengeConfig("client\nauth-user-pass\n"); s || !a {
+		t.Fatalf("plain profile: static=%v auth=%v", s, a)
+	}
+}
+
+func TestRemoveStaleSessionsPrunesTempDirs(t *testing.T) {
+	old := StateDir
+	StateDir = t.TempDir()
+	t.Cleanup(func() { StateDir = old })
+	for _, name := range []string{"run-old", "tmp-old", "svc-old"} {
+		dir := filepath.Join(StateDir, name)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		secret := filepath.Join(dir, "credentials")
+		if err := os.WriteFile(secret, []byte("username\npassword\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		oldTime := time.Now().Add(-7 * time.Hour)
+		_ = os.Chtimes(secret, oldTime, oldTime)
+		_ = os.Chtimes(dir, oldTime, oldTime)
+	}
+	fresh := filepath.Join(StateDir, "svc-fresh")
+	if err := os.MkdirAll(fresh, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	removeStaleSessions()
+	for _, name := range []string{"run-old", "tmp-old", "svc-old"} {
+		if _, err := os.Stat(filepath.Join(StateDir, name)); !os.IsNotExist(err) {
+			t.Fatalf("%s was not pruned", name)
+		}
+	}
+	if _, err := os.Stat(fresh); err != nil {
+		t.Fatalf("fresh directory was pruned: %v", err)
+	}
 }
 
 func TestFindTrustedRejectsMissing(t *testing.T) {
@@ -337,5 +433,30 @@ func TestReadBoundedRegularRejectsWrongOwner(t *testing.T) {
 	}
 	if _, err := readBoundedRegular(path, 1<<20, uid+1); err == nil {
 		t.Fatal("a file owned by another uid was accepted")
+	}
+	// A root-owned file must be rejected for a non-root caller (D6 fix).
+	rootFile := filepath.Join(t.TempDir(), "root-owned")
+	if err := os.WriteFile(rootFile, []byte("secret\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chown(rootFile, 0, 0); err == nil {
+		if _, err := readBoundedRegular(rootFile, 1<<20, 1000); err == nil {
+			t.Fatal("a root-owned file was accepted for allowedUID=1000")
+		}
+	}
+}
+
+func TestPeerAllowed(t *testing.T) {
+	if !peerAllowed(0, 1000) {
+		t.Fatal("root peer must be allowed")
+	}
+	if !peerAllowed(1000, 1000) {
+		t.Fatal("installing user peer must be allowed")
+	}
+	if peerAllowed(1001, 1000) {
+		t.Fatal("another user peer must be rejected")
+	}
+	if peerAllowed(1000, 0) {
+		t.Fatal("non-root peer with an unknown installing uid must be rejected")
 	}
 }

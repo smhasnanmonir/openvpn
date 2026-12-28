@@ -3,8 +3,6 @@ package helper
 import (
 	"bufio"
 	"context"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -64,6 +62,10 @@ func ServeContext(ctx context.Context, configPath string) error {
 				return err
 			}
 		}
+		if err := checkServicePeer(conn, cfg); err != nil {
+			_ = conn.Close()
+			continue
+		}
 		select {
 		case sem <- struct{}{}:
 		default:
@@ -97,6 +99,7 @@ func waitGroupTimeout(wg *sync.WaitGroup, timeout time.Duration) bool {
 
 func handleServiceConn(ctx context.Context, conn net.Conn, token string) {
 	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(10 * time.Second))
 	if err := serviceproto.ServerHandshake(conn, token); err != nil {
 		return
 	}
@@ -105,10 +108,6 @@ func handleServiceConn(ctx context.Context, conn net.Conn, token string) {
 	var job serviceproto.Job
 	if err := dec.Decode(&job); err != nil {
 		_ = sendService(conn, serviceproto.Message{Type: "error", Error: "invalid service job"})
-		return
-	}
-	if subtle.ConstantTimeCompare([]byte(job.Token), []byte(token)) != 1 {
-		_ = sendService(conn, serviceproto.Message{Type: "error", Error: "unauthorized"})
 		return
 	}
 	_ = conn.SetDeadline(time.Time{})
@@ -155,7 +154,7 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	if len(job.FallbackDNS) > 0 {
 		args = append(args, "--fallback-dns", strings.Join(job.FallbackDNS, ","))
 	}
-	if job.Username != "" || job.Password != "" || job.Response != "" {
+	if !job.StaticChallenge && (job.Username != "" || job.Password != "" || job.Response != "") {
 		credsPath := filepath.Join(tempDir, "credentials")
 		if err := writeFile(credsPath, []byte(serviceCredentials(job)), 0o600); err != nil {
 			_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: 1, Error: err.Error()})
@@ -290,6 +289,9 @@ func runServiceJob(ctx context.Context, conn net.Conn, dec *json.Decoder, job se
 	tailMu.Lock()
 	tailText := strings.Join(tail, "\n")
 	tailMu.Unlock()
+	if exitCode == exitDNSRefused && tailText != "" {
+		errText = tailText
+	}
 	_ = sendService(conn, serviceproto.Message{Type: "exit", ExitCode: exitCode, Error: errText, Tail: tailText})
 }
 
@@ -314,12 +316,9 @@ func sendService(conn net.Conn, m serviceproto.Message) error {
 }
 
 func serviceCredentials(job serviceproto.Job) string {
-	pass := job.Password
-	if job.Response != "" {
-		pass = "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(job.Password)) +
-			":" + base64.StdEncoding.EncodeToString([]byte(job.Response))
-	}
-	return job.Username + "\n" + pass + "\n"
+	// Static-challenge credentials are answered over the management interface,
+	// not written to an auth file (the helper never wraps SCRV1 in a file).
+	return job.Username + "\n" + job.Password + "\n"
 }
 
 func serveCommand(args []string) int {

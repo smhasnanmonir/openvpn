@@ -27,39 +27,58 @@ func sanitizeDev(dev string) string {
 	return b.String()
 }
 
+// These hooks are only allowed from a real root process (getuid()==0): the
+// helper run process switches to real uid 0 before starting OpenVPN so its
+// re-executed hooks are not treated as unprivileged setuid calls. The
+// variables allow unit tests to exercise the refusal path without root.
+var (
+	dnsHookPrivilegeCheck = func() bool { return os.Getuid() == 0 }
+	dnsHookEnsureStateDir = ensureStateDir
+	dnsHookKillParent     = killParentProcess
+)
+
 // DNSUp is OpenVPN's route-up hook. The policy comes only from the root-owned
 // policy file written by `helper run`, never from setenv/OPENVPN_DESKTOP_*
-// environment variables that a server or profile could influence. It resolves
-// the pushed DNS options with the fail-closed policy and applies them. A
-// non-nil error aborts the connection, which is exactly what must happen when
-// the policy refuses a leak.
+// environment variables. OpenVPN 2.7 discards the route-up script exit code,
+// so on any refusal or error this hook also writes a `dns-refused` marker
+// next to policy.json and SIGTERMs its parent (the OpenVPN process).
 func DNSUp(env map[string]string, policyPath string) error {
-	if !isPrivileged() {
-		return errors.New("dns-up must run with administrator/root privileges")
+	if !dnsHookPrivilegeCheck() {
+		return errors.New("dns-up must run as root")
+	}
+	fail := func(err error) error {
+		if err == nil {
+			err = errors.New("the fail-closed DNS policy refused the connection")
+		}
+		writeDNSRefusedMarker(policyPath, err.Error())
+		if killErr := dnsHookKillParent(); killErr != nil {
+			fmt.Fprintf(os.Stderr, "openvpn-desktop: warning: could not signal the OpenVPN parent: %v\n", killErr)
+		}
+		return err
 	}
 	policy, err := readPolicyFile(policyPath)
 	if err != nil {
-		return err
+		return fail(err)
 	}
-	if err := ensureStateDir(); err != nil {
-		return err
+	if err := dnsHookEnsureStateDir(); err != nil {
+		return fail(err)
 	}
 	dev := firstNonEmpty(env["dev"], env["tun_dev"], "tun0")
 	pushed, domains := parseDNSEnv(env)
 	routeV4, routeV6 := inferRouteFacts(env)
 	decision := dnspolicy.Decide(pushed, policy.RequireDNS, policy.FallbackDNS, routeV4, routeV6)
 	if decision.Refused {
-		return errors.New(decision.Reason)
+		return fail(errors.New(decision.Reason))
 	}
 	if len(decision.Servers) == 0 {
 		if policy.RequireDNS {
-			return errors.New("no usable tunnel DNS resolver was provided and Require tunnel DNS is on")
+			return fail(errors.New("no usable tunnel DNS resolver was provided and Require tunnel DNS is on"))
 		}
 		return nil
 	}
 	if err := applyDNS(dev, decision.Servers, domains, policy.FullDNS); err != nil {
 		if policy.RequireDNS {
-			return err
+			return fail(err)
 		}
 		fmt.Fprintf(os.Stderr, "openvpn-desktop: warning: DNS policy could not be applied: %v\n", err)
 		return nil
@@ -68,6 +87,17 @@ func DNSUp(env map[string]string, policyPath string) error {
 	fmt.Printf("[openvpn-desktop] dns=%s fallback=%d\n",
 		strings.Join(decision.Servers, ","), boolToInt(decision.UsedFallback))
 	return nil
+}
+
+// writeDNSRefusedMarker records a policy refusal in the root-owned session
+// workDir so `helper run` can turn it into a distinct exit code and a clear
+// fatal message for the GUI.
+func writeDNSRefusedMarker(policyPath, reason string) {
+	if strings.TrimSpace(policyPath) == "" {
+		return
+	}
+	dir := filepath.Dir(policyPath)
+	_ = writeFile(filepath.Join(dir, "dns-refused"), []byte(reason+"\n"), 0o600)
 }
 
 // parseDNSEnv extracts DNS servers and search domains from OpenVPN's
@@ -154,6 +184,9 @@ func dedupeStrings(in []string) []string {
 
 // DNSDown restores the previous resolver configuration.
 func DNSDown(env map[string]string) error {
+	if !dnsHookPrivilegeCheck() {
+		return errors.New("dns-down must run as root")
+	}
 	dev := firstNonEmpty(env["dev"], env["tun_dev"], "tun0")
 	revertDNS(dev)
 	_ = restoreResolvBackup()

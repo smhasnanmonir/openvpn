@@ -8,6 +8,8 @@ import (
 	"os"
 
 	"golang.org/x/sys/windows"
+
+	"github.com/smhasnanmonir/openvpn/desktop/internal/serviceproto"
 )
 
 // openBoundedRegular opens path without following reparse points, checks the
@@ -42,6 +44,10 @@ func openBoundedRegular(path string, max int64, allowedUID int) ([]byte, error) 
 	if fileInfo.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		_ = windows.CloseHandle(h)
 		return nil, fmt.Errorf("%s is a directory, not a regular file", path)
+	}
+	if err := serviceproto.VerifyFinalPath(h, path); err != nil {
+		_ = windows.CloseHandle(h)
+		return nil, err
 	}
 	size := int64(fileInfo.FileSizeHigh)<<32 | int64(fileInfo.FileSizeLow)
 	if size > max {

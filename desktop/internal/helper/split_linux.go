@@ -102,10 +102,10 @@ func startSplit(spec splitSpec) (splitController, error) {
 	for _, exe := range spec.Executables {
 		canonical = append(canonical, perapp.Canonical(exe))
 	}
+	// UID == 0 means the session was started directly as root; do not filter
+	// matching processes by uid in that case. A non-zero value restricts the
+	// move to processes owned by the invoking user.
 	uid := spec.UID
-	if uid == 0 {
-		uid = os.Getuid()
-	}
 	s := &linuxSplit{
 		mode:         mode,
 		execs:        canonical,
@@ -192,10 +192,12 @@ func (s *linuxSplit) scan() {
 	for _, app := range apps {
 		if perapp.Match(s.execs, app.Exe) {
 			for _, pid := range app.PIDs {
-				// Only move processes of the invoking user; never touch
-				// another logged-in user's processes.
-				if uid, ok := procRealUID(pid); !ok || uid != s.uid {
-					continue
+				// With an invoking user (UID != 0) only move that user's
+				// processes; never touch another logged-in user's processes.
+				if s.uid > 0 {
+					if uid, ok := procRealUID(pid); !ok || uid != s.uid {
+						continue
+					}
 				}
 				s.recordOrigin(pid)
 				_ = movePID(s.appDir, pid)

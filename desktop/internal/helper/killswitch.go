@@ -33,7 +33,9 @@ func normalizeProto(raw string) string {
 
 // serverAllowList extracts the resolved server endpoints from a pinned
 // profile. Global --proto/--port set defaults; a remote line's own port and
-// proto override them.
+// proto override them. OpenVPN <connection> blocks are not handled here
+// because the profile allowlist in internal/profile rejects/drops them before
+// this runs (allowedInlineTags does not include "connection").
 func serverAllowList(config string) []serverAllow {
 	lines := strings.Split(config, "\n")
 	proto := "udp"

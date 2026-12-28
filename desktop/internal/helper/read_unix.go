@@ -34,8 +34,17 @@ func openBoundedRegular(path string, max int64, allowedUID int) ([]byte, error) 
 	if !ok {
 		return nil, fmt.Errorf("cannot determine the owner of %s", path)
 	}
-	if sys.Uid != 0 && int(sys.Uid) != allowedUID {
-		return nil, fmt.Errorf("%s is owned by uid %d, not by the invoking user (uid %d) or root; refusing to read it as root", path, sys.Uid, allowedUID)
+	// When an unprivileged caller invoked the helper (sudo/pkexec/setuid),
+	// only files owned by that exact user are acceptable. A root-owned file
+	// such as /etc/shadow must never be readable on the caller's behalf.
+	if int(sys.Uid) != allowedUID {
+		if allowedUID == 0 {
+			return nil, fmt.Errorf("%s is owned by uid %d, not root; refusing to read it as root", path, sys.Uid)
+		}
+		return nil, fmt.Errorf("%s is owned by uid %d, not by the invoking user (uid %d); refusing to read it as root", path, sys.Uid, allowedUID)
+	}
+	if allowedUID != 0 && st.Mode().Perm()&0o400 == 0 {
+		return nil, fmt.Errorf("%s is not readable by the invoking user (mode %o)", path, st.Mode().Perm())
 	}
 	if st.Size() > max {
 		return nil, fmt.Errorf("%s is larger than %d bytes", path, max)

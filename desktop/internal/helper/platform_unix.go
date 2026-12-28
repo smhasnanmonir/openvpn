@@ -142,9 +142,15 @@ func terminateServiceChild(cmd *exec.Cmd, stopIO func() error, done <-chan struc
 	return nil
 }
 
-// stopOpenVPN implements the stdin-EOF stop for `helper run`: SIGTERM, wait up
+// runStop implements the stdin-EOF stop for `helper run`: SIGTERM, wait up
 // to ten seconds, and kill only if the process is still running.
-func stopOpenVPN(cmd *exec.Cmd, mgmtAddr, mgmtPass string, done <-chan struct{}) {
+type runStop struct{}
+
+func prepareRunStop() (*runStop, []string, error) { return &runStop{}, nil, nil }
+
+func (r *runStop) Close() {}
+
+func (r *runStop) Stop(cmd *exec.Cmd, mgmtAddr, mgmtPass string, done <-chan struct{}) {
 	_ = mgmtAddr
 	_ = mgmtPass
 	if cmd == nil || cmd.Process == nil {
