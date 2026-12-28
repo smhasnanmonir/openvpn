@@ -80,6 +80,7 @@ fun HomeScreen(
     portalState: PortalState,
     splitTunnelWarning: String?,
     splitTunnelingActive: Boolean,
+    everConnected: Boolean,
     onConnect: () -> Unit,
     onDisconnect: () -> Unit,
     onReconnect: () -> Unit,
@@ -156,6 +157,7 @@ fun HomeScreen(
                     profile = profile,
                     elapsedMillis = elapsedMillis,
                     splitTunnelingActive = splitTunnelingActive,
+                    everConnected = everConnected,
                     canSwitchProfile = profiles.size > 1,
                     onOpenProfileSwitcher = { switcherOpen = true },
                     onConnect = onConnect,
@@ -259,6 +261,7 @@ private fun ConnectionCard(
     profile: ProfileSummary,
     elapsedMillis: Long,
     splitTunnelingActive: Boolean,
+    everConnected: Boolean,
     canSwitchProfile: Boolean,
     onOpenProfileSwitcher: () -> Unit,
     onConnect: () -> Unit,
@@ -361,6 +364,7 @@ private fun ConnectionCard(
                     paused = paused,
                     profile = profile,
                     splitTunnelingActive = splitTunnelingActive,
+                    everConnected = everConnected,
                 ),
                 style = MaterialTheme.typography.bodyMedium,
                 color = scheme.onSurfaceVariant,
@@ -441,6 +445,7 @@ internal fun connectionSupporting(
     paused: Boolean,
     profile: ProfileSummary,
     splitTunnelingActive: Boolean,
+    everConnected: Boolean,
 ): String = when {
     // A paused snapshot is never CONNECTED, so it can never render "Protected".
     paused -> "Your traffic is NOT protected until you finish signing in and resume the VPN."
@@ -449,12 +454,19 @@ internal fun connectionSupporting(
     state == VpnState.PREPARING -> "Preparing the device tunnel…"
     // CONNECTING stays neutral: no claim that traffic is protected or blocked yet.
     state == VpnState.CONNECTING -> "Negotiating encryption with the server…"
-    // In-session reconnects keep the TUN up (tunPersist), so ordinary traffic is
-    // blocked until the tunnel is back. Split-tunnel excluded apps still bypass.
-    state == VpnState.RECONNECTING -> buildString {
-        append("Internet traffic is blocked until the VPN is back.")
-        if (splitTunnelingActive) {
-            append(" Apps excluded from the VPN still use your normal connection.")
+    // Before the first CONNECTED there is no TUN yet: Core can report
+    // RECONNECTING during first-connect retries, so do not claim traffic is
+    // blocked. After a successful CONNECTED, in-session reconnects keep the TUN
+    // up (tunPersist), so ordinary traffic is blocked until the tunnel is back;
+    // split-tunnel excluded apps still bypass.
+    state == VpnState.RECONNECTING -> if (!everConnected) {
+        "Still trying to reach the server. Traffic is not protected until the VPN connects."
+    } else {
+        buildString {
+            append("Internet traffic is blocked until the VPN is back.")
+            if (splitTunnelingActive) {
+                append(" Apps excluded from the VPN still use your normal connection.")
+            }
         }
     }
     state == VpnState.DISCONNECTING -> "Closing the tunnel…"

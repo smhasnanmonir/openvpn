@@ -142,8 +142,13 @@ then started with the challenge cookie.
 - The integer fd is returned to native `TunBuilderBase::tun_builder_establish`.
 - OpenVPN Core owns the fd for the session and closes it during teardown.
 - Kotlin does not close the detached ParcelFileDescriptor and never reuses it.
-- `tun_builder_persist()` returns false, so every reconnect creates a new TUN
-  builder session instead of reusing a stale descriptor.
+- `tun_builder_persist()` returns true (A1, ADR-007 addendum): Core keeps the
+  TUN fd across in-session reconnects (`PAUSE`/`RESUME`, network-change
+  `reconnect(0)`, transport/ping/`RESTART` retries), rebuilds the interface with
+  no gap if options change, and closes the fd on final disconnect,
+  captive-portal pause, fatal error, dynamic-challenge restart, `onRevoke` and
+  retry give-up. A stale descriptor is never reused across process death or a
+  fresh service start (fresh TUN via `establish()`).
 - The builder is configured from the policy layer before `establish()`:
   `DnsLeakPolicy` decides DNS (refusal means no TUN at all),
   `SplitTunnelPolicy` adds the per-app allow/deny lists, and a fixed MTU is

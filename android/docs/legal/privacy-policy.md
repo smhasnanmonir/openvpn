@@ -99,8 +99,8 @@ Google account or to a new device by Android backup.
    inspect, log, or forward the contents of your traffic. The VPN server
    operator processes your traffic and connection metadata under its own
    policy; the app cannot control that.
-2. **Optional public-IP check.** If "Automatic IP check" is enabled (it can be
-   disabled in Settings), the app makes an HTTPS request to
+2. **Optional public-IP check.** The check is **off by default**. If you enable
+   "Check public IP after connecting" in Settings, the app makes an HTTPS request to
    `https://api.ipify.org` through the currently active network (through the
    tunnel when the VPN is connected) to display your current public IP address.
    The service necessarily sees your device's public IP address and standard

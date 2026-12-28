@@ -46,12 +46,6 @@ sealed interface ImportDecision {
     data class Rejected(val message: String) : ImportDecision
 }
 
-private const val NO_SERVER_TRUST_MESSAGE =
-    "This profile has no CA certificate and no explicit server-name pin, so the app cannot " +
-        "verify that it is really connecting to the intended VPN server. Ask your VPN provider " +
-        "for a profile that includes a <ca> certificate, or add one to the .ovpn file, then " +
-        "import it again."
-
 private const val PEER_FINGERPRINT_NOT_ENFORCED_MESSAGE =
     "This profile relies on a peer-fingerprint pin, but the VPN engine in this build cannot " +
         "verify certificate fingerprints (that option is silently ignored by its TLS backend), " +
@@ -65,6 +59,16 @@ private const val TLS_REMOTE_REMOVED_MESSAGE =
         "then import it again."
 
 object ProfileTrustPolicy {
+    /**
+     * Actionable message used at import and reused at connect time when a
+     * profile has no CA trust anchor.
+     */
+    const val NO_SERVER_TRUST_MESSAGE =
+        "This profile has no CA certificate, so the app cannot verify that it is really connecting " +
+            "to the intended VPN server (a tls-remote line alone is not accepted as server " +
+            "verification). Ask your VPN provider for a profile that includes a <ca> certificate, " +
+            "or add one to the .ovpn file, then import it again."
+
     /** Real (not commented-out) trust directives present in [config]. */
     fun trustMaterial(config: String): TrustMaterial = scanTrust(config).material
 
@@ -78,7 +82,8 @@ object ProfileTrustPolicy {
         val material = trustMaterial(config)
         return when {
             // A CA is a real anchor; a leftover legacy tls-remote line alongside
-            // it is ignored (the importer warns) instead of rejecting the profile.
+            // it is not an anchor (the importer warns; Core still checks it)
+            // instead of rejecting the profile.
             material.hasServerTrust -> ImportDecision.Allowed
             material.hasTlsRemote -> ImportDecision.Rejected(TLS_REMOTE_REMOVED_MESSAGE)
             material.hasPeerFingerprint -> ImportDecision.Rejected(PEER_FINGERPRINT_NOT_ENFORCED_MESSAGE)

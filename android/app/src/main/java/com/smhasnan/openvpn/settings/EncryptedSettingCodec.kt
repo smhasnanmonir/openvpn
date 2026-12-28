@@ -33,4 +33,16 @@ object EncryptedSettingCodec {
             plain.toString(Charsets.UTF_8)
         }.getOrNull()
     }
+
+    /**
+     * True when [stored] is a legacy blob written without associated data
+     * (SecretBox version 1), so the caller can re-encode it bound to its key.
+     * Corrupt/undecodable input returns false.
+     */
+    fun isLegacy(secretBox: SecretBox, stored: String?): Boolean {
+        if (stored.isNullOrBlank()) return false
+        return runCatching {
+            secretBox.isLegacy(Base64.getDecoder().decode(stored))
+        }.getOrDefault(false)
+    }
 }

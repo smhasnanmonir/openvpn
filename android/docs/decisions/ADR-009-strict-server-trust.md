@@ -29,10 +29,12 @@ than imply client-side revocation checking.
 ## Decision
 
 1. **Import-time trust requirement.** A profile is only accepted when it
-   contains at least one **enforceable** server-trust anchor:
-   - a CA (`ca` directive, inline `<ca>`, or a merged external CA reference);
-   - the legacy `tls-remote` directive (treated as an explicit, documented
-     legacy trust/name policy because it pins the expected subject).
+   contains an **enforceable** server-trust anchor:
+   - a CA (`ca` directive, inline `<ca>`, or a merged external CA reference).
+   The legacy `tls-remote` directive is **not** an anchor (removed in OpenVPN
+   2.4): a profile relying on it alone is rejected; a CA profile that also has
+   a leftover `tls-remote` line is accepted with an import warning because
+   OpenVPN Core 3.9 still checks that line against the server certificate.
    A `peer-fingerprint` (line form or inline `<peer-fingerprint>` block) is
    recorded as profile metadata and its presence triggers a warning, but it is
    **not** accepted as a trust anchor: the pinned OpenVPN 3 Core is built with
@@ -49,17 +51,28 @@ than imply client-side revocation checking.
    accepting fingerprint-only profiles would have been security theatre. The
    pin is now reported as unenforced instead (see `hasIgnoredPeerFingerprint`
    and the import warning).
+   *Amendment (2026-12-28):* `tls-remote` is no longer accepted as a trust
+   anchor. A profile with no CA is rejected even if it carries `tls-remote`;
+   a CA profile with a leftover `tls-remote` line is allowed with a warning
+   (Core still enforces the line against the certificate, so a mismatch can
+   still fail the connection). Inline `<ca>`/`<peer-fingerprint>` tags match
+   case-sensitively; `ignore-unknown-option`, `capath`,
+   `setenv FORWARD_COMPATIBLE` and `http-proxy` with an authfile argument are
+   rejected.
 2. **Connect-time re-check for stored/legacy profiles.** Profiles already stored
    by older app versions are checked again at connect time with the same
    `ProfileTrustPolicy`. An untrusted legacy profile is refused with a clear
    error instead of being handed to Core, so an upgrade cannot silently keep
    using a profile that would now be rejected at import.
 3. **Keep (do not weaken) the PR #5 server-usage enforcement.**
-   `remote-cert-tls server` continues to be appended at import and connect for
-   CA-based profiles without an explicit policy; `tls-remote` profiles are left
-   untouched. Profile `peer-fingerprint` lines are preserved (they are harmless
-   metadata/warnings for a future backend), but are never treated as a
-   substitute for the CA. Strict trust is additive.
+   `remote-cert-tls server` is always enforced at import and connect for
+   CA-based profiles: profile-supplied `remote-cert-tls`, `remote-cert-ku` or
+   `remote-cert-eku` lines are replaced by the canonical directive (a profile
+   `remote-cert-eku`-only check no longer exempts it). A `tls-remote` line
+   alongside a CA is allowed with a warning and is still checked by Core; a
+   `tls-remote`-only profile is rejected. Profile `peer-fingerprint` lines are
+   preserved (they are harmless metadata/warnings for a future backend), but
+   are never treated as a substitute for the CA.
 4. **CA-change warning on same-name re-import.** When a profile with the same
    display name is re-imported and its CA material differs, the import succeeds
    but the result carries an explicit warning (shown in the UI and recorded in
@@ -73,19 +86,22 @@ than imply client-side revocation checking.
    revocation on the PKI/server side; the client refuses untrusted trust
    anchors and reports certificate-verification failures.
 6. **No "insecure" escape hatch.** There is no setting that disables
-   certificate verification or accepts an untrusted server. The only profile
-   exceptions are the explicit ones above (CA or legacy `tls-remote`), both of
-   which are profile-supplied and visible.
+   certificate verification or accepts an untrusted server. The only accepted
+   trust anchor is a profile-supplied CA (visible in the profile). `tls-remote`
+   alone is not accepted; a CA profile with a leftover `tls-remote` line is
+   imported with a warning.
 
 ## Consequences
 
-- **Intentional behaviour change:** profiles with no CA/`tls-remote` are
-  rejected (import) or refused (connect), and profiles whose only trust
-  material is a `peer-fingerprint` are rejected with an explicit
-  "pin cannot be enforced" message. Some hand-built or stripped-down profiles
-  that used to attempt a connection will now stop with an explanation. This is
-  documented in the changelog and README; re-exporting the profile from the
-  provider with its CA is the supported fix.
+- **Intentional behaviour change:** profiles with no CA are rejected (import)
+  or refused (connect); a `tls-remote`-only profile is rejected, while a CA
+  profile with a leftover `tls-remote` line is allowed with an import warning
+  (Core still checks the line). Profiles whose only trust material is a
+  `peer-fingerprint` are rejected with an explicit "pin cannot be enforced"
+  message. Some hand-built or stripped-down profiles that used to attempt a
+  connection will now stop with an explanation. This is documented in the
+  changelog and README; re-exporting the profile from the provider with its CA
+  is the supported fix.
 - Profiles that rely on the server presenting a certificate from a public CA
   without a profile CA are not supported; the app does not add a system trust
   store. That is a deliberate non-goal (the pinned core has no such mode).

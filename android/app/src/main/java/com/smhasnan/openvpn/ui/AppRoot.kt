@@ -246,6 +246,7 @@ fun AppRoot(
                     portalState = portalState,
                     splitTunnelWarning = splitTunnelWarning,
                     splitTunnelingActive = settings.splitTunnelMode != SplitTunnelMode.OFF,
+                    everConnected = snapshot.connectedAtMillis != null,
                     onConnect = viewModel::requestConnect,
                     onDisconnect = viewModel::disconnect,
                     onReconnect = viewModel::reconnect,

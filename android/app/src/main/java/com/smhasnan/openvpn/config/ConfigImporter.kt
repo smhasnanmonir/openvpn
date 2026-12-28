@@ -22,8 +22,9 @@ private const val AUTH_NOCACHE_INLINE_WARNING =
     "This profile disables credential saving; the password from the profile was not stored."
 
 private const val LEGACY_TLS_REMOTE_WARNING =
-    "This profile contains a legacy tls-remote line, which OpenVPN removed in 2.4. " +
-        "Server identity is verified through the profile's CA instead."
+    "This profile contains a legacy tls-remote line (removed in OpenVPN 2.4). It is not used " +
+        "as a trust anchor, but OpenVPN Core still checks it against the server certificate; " +
+        "if the connection fails with a tls-remote mismatch, remove that line and re-import."
 
 /**
  * Imports .ovpn documents selected through the Storage Access Framework.
@@ -37,7 +38,7 @@ class ConfigImporter(
     private val context: Context,
     private val repository: ProfileRepository,
 ) {
-    suspend fun import(uris: List<Uri>): List<ImportOutcome> = withContext(Dispatchers.IO) {
+    suspend fun import(uris: List<Uri>, autoSelect: Boolean = true): List<ImportOutcome> = withContext(Dispatchers.IO) {
         if (uris.isEmpty()) {
             return@withContext listOf(
                 ImportOutcome.Failure("Selection", "Select at least one .ovpn profile."),
@@ -60,12 +61,13 @@ class ConfigImporter(
         }
 
         val companionDocuments = documents.filterNot { ImportFilePolicy.isProfileFile(it.name) }
-        profiles.map { document -> importOne(document, companionDocuments) }
+        profiles.map { document -> importOne(document, companionDocuments, autoSelect) }
     }
 
     private suspend fun importOne(
         document: PickedDocument,
         companions: List<PickedDocument>,
+        autoSelect: Boolean,
     ): ImportOutcome {
         val tempDir = File(context.cacheDir, "import-${UUID.randomUUID()}")
         if (!tempDir.mkdirs()) {
@@ -255,7 +257,9 @@ class ConfigImporter(
             val existing = repository.findByHash(hash)
                 ?: if (previousHash != null) repository.findByHash(previousHash) else null
             existing?.let { already ->
-                repository.select(already.id)
+                // Intent imports (autoSelect=false) must not change the user's
+                // selected profile, even when the re-imported profile already exists.
+                if (autoSelect) repository.select(already.id)
                 val notes = credentialWarnings.toMutableList()
                 if (extractedCredentials != null) {
                     saveExtractedCredentials(already.id, extractedCredentials)?.let { notes += it }

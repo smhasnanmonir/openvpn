@@ -315,7 +315,19 @@ class SettingsRepository(
      * read. Corrupt/undecryptable values fall back to the empty default.
      */
     private fun readSensitive(legacyKey: String, encKey: String): String? {
-        EncryptedSettingCodec.decode(secretBox, prefs.getString(encKey, null), encKey)?.let { return it }
+        val stored = prefs.getString(encKey, null)
+        EncryptedSettingCodec.decode(secretBox, stored, encKey)?.let { value ->
+            if (stored != null && EncryptedSettingCodec.isLegacy(secretBox, stored)) {
+                // Upgrade a legacy v1 (no-AAD) blob to the current format bound
+                // to this preference key. Best-effort: a transient Keystore
+                // failure leaves the old blob readable for the next read.
+                runCatching {
+                    val upgraded = EncryptedSettingCodec.encode(secretBox, value, encKey)
+                    prefs.edit { putString(encKey, upgraded) }
+                }
+            }
+            return value
+        }
         val legacy = prefs.getString(legacyKey, null) ?: return null
         if (legacy.isNotBlank()) {
             // Best-effort migration: a transient Keystore failure must not
