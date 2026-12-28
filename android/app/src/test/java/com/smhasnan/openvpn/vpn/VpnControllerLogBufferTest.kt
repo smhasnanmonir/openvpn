@@ -251,9 +251,11 @@ class VpnControllerLogBufferTest {
     fun dynamicChallengePayloadIsNotWrittenToDiagnostics() = runBlocking {
         VpnController.prepare("profile", "Provider profile", "shield")
         VpnController.engineEvent("CONNECTING", "", false, false)
+        // Native strips the CRV1 cookie and passes only the prompt; the event
+        // info must still never be logged for DYNAMIC_CHALLENGE.
         VpnController.engineEvent(
             "DYNAMIC_CHALLENGE",
-            "CRV1:R:secret-state-id:secret-user:Enter token",
+            "Enter token",
             error = false,
             fatal = false,
         )
@@ -261,12 +263,8 @@ class VpnControllerLogBufferTest {
         val snapshot = awaitLogs { logs -> logs.any { it.message == "DYNAMIC_CHALLENGE" } }
         assertTrue(snapshot.any { it.message == "DYNAMIC_CHALLENGE" })
         assertTrue(
-            "the CRV1 payload/state ID must never reach the log buffer",
-            snapshot.none {
-                it.message.contains("CRV1", ignoreCase = true) ||
-                    it.message.contains("secret-state-id") ||
-                    it.message.contains("secret-user")
-            },
+            "the DYNAMIC_CHALLENGE info must not reach the log buffer",
+            snapshot.none { it.message.contains("Enter token") || it.message.contains("CRV1", ignoreCase = true) },
         )
         assertEquals("Enter token", VpnController.snapshot.value.challenge)
     }
