@@ -37,9 +37,10 @@ helper `run` child ──openvpn──▶ management interface 127.0.0.1:<random
 - `internal/ovpn/service_session.go` is the GUI client: it sends the job, streams
   logs, dials OpenVPN's management interface, and treats service exit as the
   session exit.
-- `internal/ovpn/install_helper_*.go` performs the one-click install with
-  `ShellExecute runas` (Windows), `osascript ... with administrator privileges`
-  (macOS) or `pkexec` (Linux).
+- `internal/ovpn/install_helper_*.go` performs the one-click install in the
+  background with `ShellExecuteEx runas` waiting for the elevated process exit
+  code (Windows), `osascript ... with administrator privileges` (macOS) or
+  `pkexec` (Linux); the UI shows an "Installing helper…" state meanwhile.
 - The service runs the same `helper run` path as Linux, so profile sanitization,
   trust enforcement, credential redaction and OpenVPN argv construction are
   shared.
@@ -64,8 +65,8 @@ helper `run` child ──openvpn──▶ management interface 127.0.0.1:<random
 - No separate OpenVPN download. The app ships the official OpenVPN 2.7.1
   installer as `openvpn-installer.msi` next to the executable; the elevated
   helper install verifies its SHA-256, runs it silently, and then uses
-  `C:\Program Files\OpenVPN\bin\openvpn.exe`. That installer provides the
-  **TAP-Windows6** driver, which is required for pushed DNS.
+  `C:\Program Files\OpenVPN\bin\openvpn.exe`. That installer installs the
+  driver selected by the helper (see `internal/helper/platform_windows.go`).
 - An existing OpenVPN installation is reused and the bundled installer is not
   run.
 - The installer comes from the build step `scripts/fetch-openvpn-msi.sh`; it is
@@ -98,14 +99,15 @@ The GUI reads the user token and connects without a restart.
 
 ### Windows networking
 
-- OpenVPN creates the TAP/Wintun adapter and routes; the helper does not use
-  Linux `nft`/`ip`.
-- DNS: the helper passes `--windows-driver tap --block-outside-dns --register-dns`; pushed DNS is
-  applied through the TAP driver. **TAP-Windows6 is required for DNS**; a Wintun
-  setup may block non-tunnel DNS but not apply pushed resolvers. Prefer TAP for
-  daily use.
+- OpenVPN creates the tunnel adapter and routes; the helper does not use
+  Linux `nft`/`ip`. The driver is selected by the helper (see
+  `internal/helper/platform_windows.go`).
+- DNS: **Require tunnel DNS** relies on OpenVPN's `--block-outside-dns`.
+  That blocks ordinary DNS outside the tunnel but does not cover DoH, LLMNR or
+  mDNS; pushed resolver behavior otherwise depends on the selected driver.
 - Kill switch and per-app split tunneling are **Linux-only** in this client; the
-  GUI hides the kill switch and per-app picker on Windows.
+  GUI hides the kill switch and per-app picker on Windows. There is no Windows
+  app kill switch.
 - Route-based split tunneling (CIDR include/exclude and LAN bypass) is
   OpenVPN-route based and works on Windows.
 - System tray, captive-portal pause/sign-in, public-IP check and start-at-login
@@ -140,7 +142,8 @@ powershell -ExecutionPolicy Bypass -File desktop\scripts\test-windows-service.ps
 - [ ] Reboot; the service starts, the GUI connects after unlock (if enabled).
 - [ ] Upgrade over an installed version; the service keeps working and the
       token remains valid.
-- [ ] Uninstall removes the service and the per-user token.
+- [ ] Uninstall removes the service, the per-user token and the `Run` value
+      (`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\OpenVPN Desktop`).
 
 ## macOS
 
@@ -175,10 +178,10 @@ daemon plist at
 ### macOS networking
 
 - OpenVPN uses `utun`; no extra driver.
-- DNS is applied with `networksetup` to the primary network service. The previous
-  DNS servers/search domains are saved in `/var/run/openvpn-desktop` and
-  restored on disconnect. `--dns-updown disable` prevents OpenVPN's own script
-  from bypassing the fail-closed policy.
+- DNS is applied with `networksetup` to the active network service(s). The
+  previous DNS servers/search domains are saved and restored on disconnect.
+  `--dns-updown disable` prevents OpenVPN's own script from bypassing the
+  fail-closed policy.
 - `networksetup` applies DNS per network service, so split-domain routing is
   approximate; full-tunnel DNS is the reliable mode.
 - Kill switch and per-app split tunneling are Linux-only; the GUI hides them.
@@ -227,7 +230,8 @@ The release workflow is in `.github/workflows/desktop-release.yml`; see
   with `-sign` and `macos.notarize`; MyGo signs the app and the helper among its
   resources, then notarizes and staples the app/disk image.
 - **Updates:** `updates.publicKey` is committed; `MYGO_UPDATER_PRIVATE_KEY`
-  signs the update archives/manifests. Never commit the private key.
+  signs update archive/delta digests. The manifest metadata itself (version,
+  URL, target) is not signed by MyGo 0.9.x. Never commit the private key.
 
 ## Security summary
 
@@ -243,4 +247,5 @@ The release workflow is in `.github/workflows/desktop-release.yml`; see
 - OpenVPN's path is fixed/standard; macOS uses a root-owned copy, Windows
   Program Files is admin-only, and Linux uses root-owned binaries.
 - Linux-only features are not silently emulated: kill switch/per-app are hidden
-  on Windows/macOS and the service rejects them if requested.
+  on Windows/macOS and the service rejects them if requested. macOS has no
+  pf-based kill switch, and there is no Linux daemon/headless mode.

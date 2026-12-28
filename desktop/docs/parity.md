@@ -15,7 +15,7 @@ implemented.
 | External PKI handling | ✅ | User/pass-only profiles get a certificate-less marker; true external PKI refused. |
 | Legacy-only `tls-cipher` pin removal | ✅ | Lease ECDHE suites; TLS 1.3 negotiation. |
 | `remote-cert-tls server` enforcement | ✅ | Import and connect. |
-| Strict trust (CA or `tls-remote`) | ✅ | Import and connect; peer-fingerprint-only refused. |
+| Strict trust (CA) | ✅ | CA required at import and connect; legacy `tls-remote` and peer-fingerprint-only profiles are refused. |
 | Peer-fingerprint warning | ✅ | Pin is reported; CA still authenticates. |
 | CA-change warning on same-name import | ✅ | DER fingerprint, order-independent. |
 | Content-hash dedupe | ✅ | Includes pre-hardening hash. |
@@ -32,7 +32,7 @@ implemented.
 | DNS fail-closed | ✅ | `internal/dnspolicy` + helper `dns-up`; abort on refusal. |
 | Fallback DNS | ✅ | Validated IPv4/IPv6 list; family-filtered. |
 | DNS family blocking | ✅ | Resolvers for unrouted families are dropped. |
-| DNS through `resolvectl`/`resolvconf`/`/etc/resolv.conf` | ✅ | Linux; symlink-safe. macOS uses `networksetup` (per network service); Windows uses TAP + `--block-outside-dns`. |
+| DNS through `resolvectl`/`resolvconf`/`/etc/resolv.conf` | ✅ | Linux; symlink-safe. macOS uses `networksetup` (per network service); Windows relies on `--block-outside-dns` with the driver selected by the helper (see `internal/helper/platform_windows.go`), which does not cover DoH, LLMNR or mDNS. |
 | MTU Auto/1500/1400/1280 | ✅ | `pull-filter ignore tun-mtu` + `tun-mtu`. |
 | Compression compatibility/strict | ✅ | `allow-compression asym/no` + push filters. |
 | AEAD-only cipher policy | ✅ | Validate + `data-ciphers` + push filters. |
@@ -47,14 +47,14 @@ implemented.
 | Multiple profiles + selection | ✅ | Profile list, select/use, delete. |
 | Profile emoji | ✅ | Default emoji per import. |
 | Process-death recovery | ⚠️ | Bounded restart while the app runs; no boot auto-start. |
-| Auto-connect at launch | ✅ | Start-at-login on Linux (XDG), Windows (per-user `Run` key) and macOS (LaunchAgent), plus **Connect automatically after the vault is unlocked**. The master password is never stored. |
+| Auto-connect at launch | ✅ | Start-at-login on Linux (XDG), Windows (per-user `Run` key) and macOS (LaunchAgent), plus **Connect automatically after the vault is unlocked**. Starts minimized to the tray when available; the master password is not stored unless the user opts in to **Remember on this device**. |
 | “Require tunnel DNS” default ON | ✅ | Default ON. |
 | No analytics/backend | ✅ | Same privacy stance. |
 | Public-IP provider disclosed | ✅ | Settings URL + README. |
 | 16 KB pages / Android platform | ➖ | Android-only. |
 | Backend (#16) and iOS (#20) | ➖ | Out of scope for both clients. |
 
-| Windows privileged service | ✅ | `OpenVPNDesktopHelper` Windows service, LocalSystem, loopback token, TAP/OpenVPN 2.7+, SID-based ACLs, NSIS installer hook and GUI one-click install; cross-compiled/installer-built, real-device tunnel pending. |
+| Windows privileged service | ✅ | `OpenVPNDesktopHelper` Windows service, LocalSystem, loopback token, bundled OpenVPN 2.7+ with the driver selected by the helper (see `internal/helper/platform_windows.go`), SID-based ACLs, NSIS installer hook and GUI one-click install; cross-compiled/installer-built, real-device tunnel pending. |
 | macOS privileged service | ✅ | launchd daemon, loopback token, root-owned OpenVPN copy, `networksetup` DNS, GUI one-click install; cross-compiled/app-built, real-device tunnel pending. |
 
 ## Parity rationale
@@ -70,9 +70,10 @@ implemented.
   store for an unprivileged GUI. A password-derived vault is portable and
   auditable; the trade-off is a password prompt and no biometric unlock.
 - **Always-on/lockdown** is enforced by Android's system VPN framework. The
-  closest desktop controls are the explicit nftables kill switch and the XDG
-  start-at-login/auto-connect flow; neither is silently assumed to be a
-  system-wide kill switch.
+  closest desktop controls are the explicit Linux-only nftables kill switch
+  and the start-at-login/auto-connect flow; neither is silently assumed to be a
+  system-wide kill switch. macOS has no pf-based kill switch, and there is no
+  Linux daemon/headless mode.
 - **Captive portals** use an explicit HTTP probe rather than the Android
   `NetworkMonitor` capability. The pause state, URL validation and reconnect
   gate are the same product behaviour.

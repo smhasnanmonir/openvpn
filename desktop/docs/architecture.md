@@ -34,7 +34,7 @@ is safe to run as the user.
    - loads the encrypted profile and credentials from the vault;
    - validates credentials (username/password, static challenge);
    - calls `profile.BuildRuntimeConfig`, which:
-     - re-validates the trust anchor (`CA` or `tls-remote`);
+     - re-validates the CA trust anchor (`tls-remote` is not accepted);
      - sanitizes scripts/plugins/management/external refs;
      - enforces `remote-cert-tls server`;
      - applies MTU, compression, AEAD-only and split-tunnel policies;
@@ -137,13 +137,14 @@ GUI can trigger this with one administrator prompt via
 
 Windows: `internal/winhelper` runs `OpenVPNDesktopHelper` as LocalSystem;
 `cmd/openvpn-desktop-helper/main_windows.go` handles `service` and delegates
-install/uninstall to `helper.Main`. DNS uses TAP-Windows6 with
-`--block-outside-dns --register-dns`.
+install/uninstall to `helper.Main`. DNS uses `--block-outside-dns` with the
+driver selected by the helper (see `internal/helper/platform_windows.go`).
+`block-outside-dns` does not cover DoH, LLMNR or mDNS.
 
 macOS: launchd runs the installed `openvpn-desktop-helper serve --config ...`
-as root; `dns_darwin.go` applies pushed resolvers with `networksetup` to the
-primary service and restores them on `dns-down`. The helper requires the
-root-owned OpenVPN copy made by the installer, never a user-writable binary.
+as root; `dns_darwin.go` applies pushed resolvers with `networksetup` and
+restores them on `dns-down`. The helper requires the root-owned OpenVPN copy
+made by the installer, never a user-writable binary.
 
 Guest/host transport is a token-authenticated loopback TCP connection, not a
 platform-native pipe/XPC, so the same protocol and tests cover both platforms.
@@ -156,11 +157,14 @@ package. Windows/macOS device verification is listed in
 
 ## Updates
 
-`mygo.json` configures a signed GitHub update feed (`desktop-v*` tags) with an
-Ed25519 public key. `main.go` installs MyGo's native updater plugin and a
-**Check for Updates…** menu item. Release builds set
-`MYGO_UPDATER_PRIVATE_KEY`; installed apps verify the manifest/archive signature
-before replacing the app.
+`mygo.json` configures a GitHub update feed (`desktop-v*` tags) with an Ed25519
+public key. `main.go` installs MyGo's native updater plugin and a
+**Check for Updates…** menu item. Release tag builds set
+`MYGO_UPDATER_PRIVATE_KEY` only on the build steps; installed apps verify the
+archive/delta digest signature before replacing the app. The manifest's
+version, URL and target are **not signed** by MyGo 0.9.x, so a compromised feed
+could replay an older signed archive as a newer version; this is a known
+upstream limitation documented in `SECURITY.md` and `docs/release.md`.
 
 ## Per-app split tunneling (Linux)
 
@@ -219,18 +223,25 @@ disclosed in `SECURITY.md`.
 ## Tray and startup
 
 The window has an embedded 1024 px app icon scaled to 32 px for the tray. The
-tray menu is Show Window / Connect / Disconnect / Check Public IP / Quit.
-`MinimizeToTray` prevents the window-close event and hides the window; if tray
-creation failed (no StatusNotifier host), the app does not hide, so the user is
-never stranded. A real quit sets `forceQuit` (via `OnBeforeQuit`) and calls
-`Application.Exit`.
+tray menu is Show Window / Connect / Disconnect / Check Public IP / Quit; its
+tooltip and Connect/Disconnect enabled state follow the snapshot poll. The UI
+confirms before quitting (or closing the window) while a session is active and
+closes the service in `OnBeforeQuit`. `MinimizeToTray` prevents the window-close
+event and hides the window on Linux; on Windows and macOS with a tray, closing
+the window hides to the tray by default. If tray creation failed (no
+StatusNotifier host), the app does not hide, so the user is never stranded. A
+real quit sets `forceQuit` (via `OnBeforeQuit`), closes the service and calls
+`Application.Quit`.
 
 `internal/autostart` writes
 `$XDG_CONFIG_HOME/autostart/openvpn-desktop.desktop` with
 `Exec="<absolute app path>" --autoconnect`. It stores no password: the app
-opens locked, and the pending auto-connect runs after `attach`/unlock. The
-`--autoconnect` flag and `OPENVPN_DESKTOP_AUTOCONNECT=1` do the same for
-headless launches.
+opens locked, and the pending auto-connect runs after `attach`/unlock.
+`--autoconnect` and `--hidden` start minimized to the tray when one is
+available. The `--autoconnect` flag and `OPENVPN_DESKTOP_AUTOCONNECT=1` do the
+same for headless launches; the environment variable is honored only by builds
+with the `testenv` tag (release builds ignore it), and `OPENVPN_DESKTOP_PASSPHRASE`
+is similarly gated.
 
 ## Kill switch
 
@@ -262,9 +273,11 @@ through the vault's mutex-protected API; the UI never touches the file.
   companions matched by base name;
 - inlines referenced certificate/key files, rejects missing/oversized ones;
 - parses metadata (remote, protocol, auth, static challenge, inline material);
-- rejects TAP, `config` includes, plugins and external PKI without user/pass;
-- removes legacy-only TLS 1.2 cipher pins, appends `remote-cert-tls server`,
-  enforces the trust anchor, sanitizes scripts, and hashes the result;
+- rejects TAP, `tls-remote`, `config` includes, plugins and external PKI
+  without user/pass;
+- removes legacy-only TLS 1.2 cipher pins, always enforces
+  `remote-cert-tls server`, enforces a CA trust anchor, sanitizes scripts, and
+  hashes the result;
 - deduplicates by hash (including the pre-hardening hash), warns on a same-named
   CA change, legacy ciphers, and ignored peer-fingerprint;
 - stores the profile encrypted and selects it.
