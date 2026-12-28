@@ -2,111 +2,338 @@ package profile
 
 import (
 	"sort"
+	"strconv"
 	"strings"
 )
 
-// dangerousDirectives are profile options that could run code as the
-// privileged helper, write files, or take over the management interface. They
-// are removed before the profile is handed to OpenVPN, both at import and
-// connect time (defense in depth: the helper repeats this).
-var dangerousDirectives = map[string]bool{
-	"up":                           true,
-	"down":                         true,
-	"up-restart":                   true,
-	"up-delay":                     true,
-	"route-up":                     true,
-	"route-pre-down":               true,
-	"down-pre":                     true,
-	"script-security":              true,
-	"plugin":                       true,
-	"config":                       true,
-	"client-connect":               true,
-	"client-disconnect":            true,
-	"learn-address":                true,
-	"auth-user-pass-verify":        true,
-	"tls-verify":                   true,
-	"iproute":                      true,
-	"iproute-pre-down":             true,
-	"chroot":                       true,
-	"user":                         true,
-	"group":                        true,
-	"cd":                           true,
-	"daemon":                       true,
-	"log":                          true,
-	"log-append":                   true,
-	"status":                       true,
-	"writepid":                     true,
-	"management":                   true,
-	"management-client":            true,
-	"management-hold":              true,
-	"management-query-passwords":   true,
-	"management-signal":            true,
-	"management-forget-disconnect": true,
-	"management-up-down":           true,
-	"auth-user-pass":               true,
-	"askpass":                      true,
-	"mute":                         true,
-	"verb":                         true,
-	"auth-nocache":                 true,
-	"persist-key":                  true,
-	"connect-retry":                true,
-	"connect-retry-max":            true,
-	"connect-timeout":              true,
-	"resolv-retry":                 true,
-	"block-outside-dns":            true,
-	"register-dns":                 true,
-	"windows-driver":               true,
-	"client-cert-not-required":     true,
-	// Dynamic code loading: OpenSSL engines/providers and PKCS#11 modules are
-	// shared objects the privileged helper would load as root.
-	"engine":           true,
-	"providers":        true,
-	"provider":         true,
-	"pkcs11-providers": true,
-	"pkcs11-provider":  true,
-	"cryptoapicert":    true,
-	"tls-export-cert":  true,
-	"wintun":           true,
-	"tap-windows":      true,
+// allowedInlineTags are the only inline blocks a profile may contain. OpenVPN
+// resolves file-based PKI options only from these blocks, never from a path,
+// so the unprivileged profile cannot make the root helper read a file.
+var allowedInlineTags = map[string]bool{
+	"ca":               true,
+	"cert":             true,
+	"key":              true,
+	"tls-auth":         true,
+	"tls-crypt":        true,
+	"tls-crypt-v2":     true,
+	"peer-fingerprint": true,
 }
 
-// SanitizeConfig removes dangerous local directives and every pull-filter (the
-// security policy adds its own). It returns the cleaned profile and the sorted
-// names of removed directives.
+// allowedDirectives is the allowlist of client options that are safe for an
+// unprivileged profile. Anything not listed here is removed with a warning.
+// In particular this excludes every script, plugin, management, log, include,
+// environment-policy and arbitrary-file option.
+var allowedDirectives = map[string]bool{
+	"client":                  true,
+	"tls-client":              true,
+	"dev":                     true,
+	"dev-type":                true,
+	"proto":                   true,
+	"remote":                  true,
+	"remote-random":           true,
+	"remote-random-hostname":  true,
+	"resolv-retry":            true,
+	"nobind":                  true,
+	"persist-key":             true,
+	"persist-tun":             true,
+	"key-direction":           true,
+	"cipher":                  true,
+	"data-ciphers":            true,
+	"data-ciphers-fallback":   true,
+	"auth":                    true,
+	"auth-user-pass":          true,
+	"auth-nocache":            true,
+	"auth-retry":              true,
+	"askpass":                 true,
+	"remote-cert-tls":         true,
+	"verify-x509-name":        true,
+	"tls-version-min":         true,
+	"tls-version-max":         true,
+	"tls-cipher":              true,
+	"tls-ciphersuites":        true,
+	"tls-groups":              true,
+	"compress":                true,
+	"comp-lzo":                true,
+	"allow-compression":       true,
+	"mute":                    true,
+	"mute-replay-warnings":    true,
+	"verb":                    true,
+	"reneg-sec":               true,
+	"keepalive":               true,
+	"ping":                    true,
+	"ping-restart":            true,
+	"ping-exit":               true,
+	"connect-retry":           true,
+	"connect-retry-max":       true,
+	"connect-timeout":         true,
+	"server-poll-timeout":     true,
+	"hand-window":             true,
+	"float":                   true,
+	"fragment":                true,
+	"mssfix":                  true,
+	"tun-mtu":                 true,
+	"tun-mtu-extra":           true,
+	"sndbuf":                  true,
+	"rcvbuf":                  true,
+	"explicit-exit-notify":    true,
+	"redirect-gateway":        true,
+	"redirect-private":        true,
+	"route":                   true,
+	"route-ipv6":              true,
+	"route-gateway":           true,
+	"route-metric":            true,
+	"route-nopull":            true,
+	"block-ipv6":              true,
+	"pull":                    true,
+	"dhcp-option":             true,
+	"block-outside-dns":       true,
+	"register-dns":            true,
+	"static-challenge":        true,
+	"setenv":                  true,
+	"setenv-safe":             true,
+	"push-peer-info":          true,
+	"peer-fingerprint":        true,
+	"http-proxy":              true,
+	"socks-proxy":             true,
+	"http-proxy-option":       true,
+	"allow-recursive-routing": true,
+	"ifconfig-nowarn":         true,
+	"topology":                true,
+	"inactive":                true,
+	"tun-ipv6":                true,
+	"allow-pull-fqdn":         true,
+	"machine-readable-output": true,
+}
+
+// PullFilterLines is the fixed set of pull-filter directives generated by
+// BuildRuntimeConfig, WithTunMtuOverride and the security transforms.
+// SanitizeConfig keeps only lines that tokenize to exactly one of these
+// entries; every profile-supplied or modified pull-filter is removed.
+var PullFilterLines = []string{
+	`pull-filter accept "cipher AES-256-GCM"`,
+	`pull-filter accept "cipher AES-192-GCM"`,
+	`pull-filter accept "cipher AES-128-GCM"`,
+	`pull-filter accept "cipher CHACHA20-POLY1305"`,
+	`pull-filter reject "cipher"`,
+	`pull-filter accept "comp-lzo no"`,
+	`pull-filter reject "comp-lzo"`,
+	`pull-filter reject "compress"`,
+	`pull-filter ignore "redirect-gateway"`,
+	`pull-filter ignore "redirect-gateway-ipv6"`,
+	`pull-filter ignore tun-mtu`,
+	`pull-filter ignore "setenv-safe"`,
+}
+
+var allowedPullFilterTokens = func() map[string]bool {
+	m := make(map[string]bool, len(PullFilterLines))
+	for _, line := range PullFilterLines {
+		args, err := TokenizeLine(line)
+		if err == nil {
+			m[tokenKey(args)] = true
+		}
+	}
+	return m
+}()
+
+func tokenKey(tokens []string) string {
+	return strings.Join(tokens, "\x00")
+}
+
+func isAllowedPullFilter(args []string) bool {
+	return allowedPullFilterTokens[tokenKey(args)]
+}
+
+// SanitizeConfig removes every directive that is not on the client allowlist,
+// along with invalid lines and non-inline file references. It returns the
+// cleaned profile and the sorted names of removed directives. A profile with
+// a NUL byte or a line >= 254 bytes is rejected as a whole (the returned
+// configuration is empty).
 func SanitizeConfig(config string) (string, []string) {
-	lines, trailing := splitConfig(config)
-	out := make([]string, 0, len(lines))
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		if strings.Contains(err.Error(), "NUL") {
+			return "", []string{"NUL byte"}
+		}
+		return "", []string{"line too long"}
+	}
+	out := make([]string, 0, len(entries))
 	removed := map[string]bool{}
-	for _, line := range lines {
-		name, value, ok := directive(line)
-		if !ok {
-			out = append(out, line)
+	for _, entry := range entries {
+		switch entry.kind {
+		case entryInvalid:
+			removed["invalid line"] = true
 			continue
-		}
-		if name == "setenv" {
-			// `setenv opt <option>` forwards an unknown option; do not allow a
-			// profile to smuggle one past this filter.
-			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(value)), "opt ") {
-				removed["setenv opt"] = true
-				continue
+		case entryBlock:
+			if allowedInlineTags[entry.tag] && entry.closed {
+				out = append(out, entry.raw...)
+			} else {
+				removed["<"+entry.tag+">"] = true
 			}
-			out = append(out, line)
 			continue
 		}
-		if name == "pull-filter" {
-			removed["pull-filter"] = true
+		if len(entry.args) == 0 {
+			// Keep blank lines and comments.
+			out = append(out, entry.raw...)
 			continue
 		}
-		if dangerousDirectives[name] {
-			removed[name] = true
-			continue
+		if keep, key := sanitizeDirective(entry.args); keep {
+			out = append(out, entry.raw...)
+		} else {
+			removed[key] = true
 		}
-		out = append(out, line)
 	}
 	names := make([]string, 0, len(removed))
 	for name := range removed {
 		names = append(names, name)
 	}
 	sort.Strings(names)
-	return joinConfig(out, trailing), names
+	clean := joinConfig(out, trailing)
+	return WithTLSVersionFloor(clean, "1.2"), names
+}
+
+func sanitizeDirective(args []string) (bool, string) {
+	// OpenVPN option names are case-sensitive; look up args[0] exactly.
+	name := args[0]
+	if name == "pull-filter" {
+		if isAllowedPullFilter(args) {
+			return true, ""
+		}
+		return false, name
+	}
+	if !allowedDirectives[name] {
+		return false, name
+	}
+	switch name {
+	case "setenv", "setenv-safe":
+		if !allowedSetenv(args) {
+			if len(args) > 1 && strings.EqualFold(args[1], "opt") {
+				return false, "setenv opt"
+			}
+			return false, name
+		}
+	case "auth-user-pass", "askpass":
+		// Only the bare forms are allowed; credentials and key passphrases
+		// come from the client's management connection.
+		if len(args) != 1 {
+			return false, name
+		}
+	case "ca", "cert", "key", "tls-auth", "tls-crypt", "tls-crypt-v2":
+		// These options must be supplied as inline <tag> blocks, never paths.
+		return false, name
+	case "peer-fingerprint":
+		if len(args) != 2 {
+			return false, name
+		}
+	case "dev":
+		if len(args) < 2 {
+			return false, name
+		}
+		v := strings.ToLower(args[1])
+		if strings.HasPrefix(v, "tap") || v == "null" {
+			return false, name
+		}
+	case "dev-type":
+		if len(args) != 2 || !strings.EqualFold(args[1], "tun") {
+			return false, name
+		}
+	case "verify-x509-name":
+		if !validVerifyX509NameArgs(args) {
+			return false, name
+		}
+	case "cipher", "data-ciphers", "data-ciphers-fallback", "auth":
+		if len(args) < 2 || containsNone(args[1:]) {
+			return false, name
+		}
+	case "http-proxy":
+		if len(args) != 3 || !validProxyHost(args[1]) || !validPort(args[2]) {
+			return false, name
+		}
+	case "socks-proxy":
+		if len(args) == 2 {
+			if !validProxyHost(args[1]) {
+				return false, name
+			}
+		} else if len(args) != 3 || !validProxyHost(args[1]) || !validPort(args[2]) {
+			return false, name
+		}
+	case "http-proxy-option":
+		if !validHTTPProxyOption(args) {
+			return false, name
+		}
+	}
+	return true, ""
+}
+
+func allowedSetenv(args []string) bool {
+	// OpenVPN setenv names are case-sensitive on Unix and case-insensitive on
+	// Windows; treat the deny/allow checks case-insensitively.
+	if len(args) < 2 || len(args) > 3 {
+		return false
+	}
+	name := strings.ToUpper(args[1])
+	if strings.HasPrefix(name, "OPENVPN_DESKTOP_") || strings.HasPrefix(name, "DESKTOP_") {
+		return false
+	}
+	if name == "CLIENT_CERT" {
+		return len(args) == 2 || len(args) == 3
+	}
+	if name == "PUSH_PEER_INFO" {
+		return len(args) == 2
+	}
+	return strings.HasPrefix(name, "UV_")
+}
+
+func validVerifyX509NameArgs(args []string) bool {
+	if len(args) < 2 || len(args) > 3 || strings.TrimSpace(args[1]) == "" {
+		return false
+	}
+	if len(args) == 3 {
+		switch args[2] {
+		case "subject", "name", "name-prefix":
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func containsNone(values []string) bool {
+	for _, value := range values {
+		for _, entry := range strings.Split(value, ":") {
+			if strings.EqualFold(strings.TrimSpace(entry), "none") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func validProxyHost(host string) bool {
+	if host == "" {
+		return false
+	}
+	switch strings.ToLower(host) {
+	case "auto", "auto-nct", "stdin":
+		return false
+	}
+	return true
+}
+
+func validPort(port string) bool {
+	n, err := strconv.Atoi(port)
+	return err == nil && n > 0 && n <= 65535
+}
+
+func validHTTPProxyOption(args []string) bool {
+	if len(args) < 3 || len(args) > 4 {
+		return false
+	}
+	switch strings.ToUpper(args[1]) {
+	case "VERSION", "AGENT":
+		return len(args) == 3
+	case "EXT1", "EXT2", "CUSTOM-HEADER":
+		return len(args) == 3 || len(args) == 4
+	default:
+		return false
+	}
 }

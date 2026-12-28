@@ -12,7 +12,9 @@ import (
 // peer-fingerprint is deliberately excluded: OpenVPN 2.x can enforce it, but
 // this client's generated configuration is validated by the same policy as the
 // Android/mbedTLS build for parity, so a fingerprint-only profile is rejected
-// and a CA or legacy tls-remote subject pin is required.
+// and a CA certificate is required. HasTLSRemote records the obsolete
+// tls-remote option so it can be rejected with a clear message; it is not a
+// trust anchor (OpenVPN removed tls-remote in 2.4).
 type TrustMaterial struct {
 	HasCA              bool
 	HasPeerFingerprint bool
@@ -20,7 +22,7 @@ type TrustMaterial struct {
 }
 
 // HasServerTrust is true when the client can actually verify the server.
-func (m TrustMaterial) HasServerTrust() bool { return m.HasCA || m.HasTLSRemote }
+func (m TrustMaterial) HasServerTrust() bool { return m.HasCA }
 
 // TrustDecision is the result of ValidateTrust.
 type TrustDecision struct {
@@ -28,54 +30,60 @@ type TrustDecision struct {
 	Message string
 }
 
-const noServerTrustMessage = "This profile has no CA certificate and no explicit server-name pin, so the app cannot " +
+const noServerTrustMessage = "This profile has no CA certificate, so the app cannot " +
 	"verify that it is really connecting to the intended VPN server. Ask your VPN provider for a " +
 	"profile that includes a <ca> certificate, or add one to the .ovpn file, then import it again."
 
-const peerFingerprintNotEnforcedMessage = "This profile relies only on a peer-fingerprint pin. This client requires a CA certificate " +
-	"or an explicit tls-remote server-name policy for parity with the Android client's verified " +
-	"trust model, so a fingerprint-only profile is refused. Ask your VPN provider for a profile " +
-	"that includes a <ca> certificate, or add one to the .ovpn file, then import it again."
+const tlsRemoteRemovedMessage = "This profile relies on tls-remote for server verification, but OpenVPN removed " +
+	"tls-remote in version 2.4, so the client cannot enforce it. Ask your VPN provider for a profile " +
+	"that includes a <ca> certificate, then import it again."
 
-// ScanTrust inspects real (non-comment) lines and inline blocks.
+const peerFingerprintNotEnforcedMessage = "This profile relies only on a peer-fingerprint pin. This client requires a CA certificate " +
+	"for parity with the Android client's verified trust model, so a fingerprint-only profile is refused. " +
+	"Ask your VPN provider for a profile that includes a <ca> certificate, or add one to the .ovpn file, " +
+	"then import it again."
+
+// ScanTrust inspects real (non-comment) lines and inline blocks. Inline tags
+// are matched case-sensitively, exactly as OpenVPN matches them.
 func ScanTrust(config string) TrustMaterial {
 	var m TrustMaterial
-	block := ""
-	for _, raw := range strings.Split(config, "\n") {
-		t := strings.TrimSpace(raw)
-		lt := strings.ToLower(t)
-		if block != "" {
-			if lt == "</"+block+">" {
-				block = ""
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return m
+	}
+	for _, entry := range entries {
+		switch entry.kind {
+		case entryBlock:
+			if !entry.closed {
+				continue
 			}
-			continue
-		}
-		if lt == "<ca>" {
-			m.HasCA = true
-			block = "ca"
-			continue
-		}
-		if lt == "<peer-fingerprint>" {
-			m.HasPeerFingerprint = true
-			block = "peer-fingerprint"
-			continue
-		}
-		name, value, ok := directive(raw)
-		if !ok {
-			continue
-		}
-		switch name {
-		case "ca":
-			if value != "" {
+			switch entry.tag {
+			case "ca":
 				m.HasCA = true
-			}
-		case "peer-fingerprint":
-			if value != "" {
+			case "peer-fingerprint":
 				m.HasPeerFingerprint = true
 			}
-		case "tls-remote":
-			if value != "" {
-				m.HasTLSRemote = true
+			continue
+		case entryLine:
+			args := entry.args
+			if len(args) == 0 {
+				continue
+			}
+			name := args[0]
+			hasValue := len(args) > 1
+			switch name {
+			case "ca":
+				if hasValue && args[1] != "" {
+					m.HasCA = true
+				}
+			case "peer-fingerprint":
+				if hasValue && args[1] != "" {
+					m.HasPeerFingerprint = true
+				}
+			case "tls-remote":
+				if hasValue && args[1] != "" {
+					m.HasTLSRemote = true
+				}
 			}
 		}
 	}
@@ -89,6 +97,8 @@ func ValidateTrust(config string) TrustDecision {
 	switch {
 	case m.HasServerTrust():
 		return TrustDecision{Allowed: true}
+	case m.HasTLSRemote:
+		return TrustDecision{Allowed: false, Message: tlsRemoteRemovedMessage}
 	case m.HasPeerFingerprint:
 		return TrustDecision{Allowed: false, Message: peerFingerprintNotEnforcedMessage}
 	default:

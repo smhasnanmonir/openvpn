@@ -70,6 +70,32 @@ func TestDecide(t *testing.T) {
 	}
 }
 
+func TestDecideRequiresRouteForFamily(t *testing.T) {
+	// The tunnel has an IPv4 address but no IPv4 route: it must not be
+	// treated as routed, so the pushed resolver is filtered and the policy
+	// refuses instead of unblocking IPv4.
+	d := Decide([]string{"10.8.0.1"}, true, nil, true, false, RouteInfo{})
+	if !d.Refused || len(d.Servers) != 0 || !reflect.DeepEqual(d.Filtered, []string{"10.8.0.1"}) {
+		t.Fatalf("address without route = %+v", d)
+	}
+	// A routed IPv4 tunnel accepts the IPv4 resolver.
+	d = Decide([]string{"10.8.0.1"}, true, nil, true, false, RouteInfo{IPv4: true})
+	if d.Refused || !reflect.DeepEqual(d.Servers, []string{"10.8.0.1"}) {
+		t.Fatalf("routed IPv4 = %+v", d)
+	}
+	// IPv6 address without an IPv6 route does not allow an IPv6 resolver.
+	d = Decide([]string{"2606:4700:4700::1111"}, true, []string{"1.1.1.1"}, true, true,
+		RouteInfo{IPv4: true})
+	if d.Refused || !d.UsedFallback || !reflect.DeepEqual(d.Servers, []string{"1.1.1.1"}) {
+		t.Fatalf("IPv6 address without route = %+v", d)
+	}
+	// Legacy callers that omit RouteInfo keep the old address-only input.
+	d = Decide([]string{"10.8.0.1"}, true, nil, true, false)
+	if d.Refused || !reflect.DeepEqual(d.Servers, []string{"10.8.0.1"}) {
+		t.Fatalf("legacy call = %+v", d)
+	}
+}
+
 func TestParseForeignOptions(t *testing.T) {
 	dns, domains := ParseForeignOptions([]string{
 		"dhcp-option DNS 10.8.0.1",
