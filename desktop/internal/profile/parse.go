@@ -80,7 +80,10 @@ func Parse(config, fileName string) (ParseResult, error) {
 		return res, err
 	}
 
-	entries, _ := scanConfig(config)
+	entries, _, scanErr := scanConfig(config)
+	if scanErr != nil {
+		return res, scanErr
+	}
 	for _, entry := range entries {
 		switch entry.kind {
 		case entryInvalid:
@@ -105,7 +108,7 @@ func Parse(config, fileName string) (ParseResult, error) {
 			if len(args) == 0 {
 				continue
 			}
-			name := strings.ToLower(args[0])
+			name := args[0]
 			value := ""
 			if len(args) > 1 {
 				value = args[1]
@@ -157,8 +160,14 @@ func Parse(config, fileName string) (ParseResult, error) {
 			case "auth-user-pass":
 				authUserPass = true
 				md.NeedsPassword = true
-			case "auth-user-pass-optional":
-				md.NeedsPassword = true
+			case "http-proxy":
+				if len(args) > 3 {
+					return res, fmt.Errorf("proxy authentication is not supported")
+				}
+			case "socks-proxy":
+				if len(args) > 3 {
+					return res, fmt.Errorf("proxy authentication is not supported")
+				}
 			case "static-challenge":
 				authUserPass = true
 				md.NeedsPassword = true
@@ -186,7 +195,7 @@ func Parse(config, fileName string) (ParseResult, error) {
 				res.Warnings = append(res.Warnings,
 					fmt.Sprintf("removed the profile's %q script directive; the desktop client manages DNS and routes itself", name))
 			}
-			if name == "pull-filter" {
+			if name == "pull-filter" && !isAllowedPullFilter(args) {
 				res.Warnings = append(res.Warnings, "removed a profile pull-filter so the client's security policy cannot be overridden")
 			}
 			if refDirectives[name] && len(args) > 1 {
@@ -217,12 +226,15 @@ func Parse(config, fileName string) (ParseResult, error) {
 // ValidateVerifyX509Name rejects an empty or malformed verify-x509-name option;
 // OpenVPN requires a non-empty name/prefix.
 func ValidateVerifyX509Name(config string) error {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return err
+	}
 	for _, entry := range entries {
 		if entry.kind != entryLine || len(entry.args) == 0 {
 			continue
 		}
-		if strings.EqualFold(entry.args[0], "verify-x509-name") && !validVerifyX509NameArgs(entry.args) {
+		if entry.args[0] == "verify-x509-name" && !validVerifyX509NameArgs(entry.args) {
 			return fmt.Errorf("this profile has an empty or invalid verify-x509-name option; a non-empty server name or prefix is required")
 		}
 	}

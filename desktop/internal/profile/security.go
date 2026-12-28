@@ -32,12 +32,15 @@ var cipherDirectives = map[string]bool{
 // data-ciphers or data-ciphers-fallback directive.
 func LegacyCipherFindings(config string) []LegacyFinding {
 	var out []LegacyFinding
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return out
+	}
 	for _, e := range entries {
 		if e.kind != entryLine || len(e.args) < 2 {
 			continue
 		}
-		name := strings.ToLower(e.args[0])
+		name := e.args[0]
 		if !cipherDirectives[name] {
 			continue
 		}
@@ -59,12 +62,15 @@ func LegacyCipherFindings(config string) []LegacyFinding {
 // none unconditionally: they disable the data-channel protection regardless of
 // the user's cipher policy.
 func ValidateNoDisabledCrypto(config string) error {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
 		if e.kind != entryLine || len(e.args) < 2 {
 			continue
 		}
-		name := strings.ToLower(e.args[0])
+		name := e.args[0]
 		switch name {
 		case "cipher", "data-ciphers", "data-ciphers-fallback", "auth":
 		default:
@@ -173,7 +179,7 @@ func removePullFilters(config string, predicate func(name string) bool) string {
 
 func pullFilterMatchDirective(line string) (string, bool) {
 	args, err := TokenizeLine(line)
-	if err != nil || len(args) < 3 || strings.ToLower(args[0]) != "pull-filter" {
+	if err != nil || len(args) < 3 || args[0] != "pull-filter" {
 		return "", false
 	}
 	match := strings.TrimSpace(args[2])

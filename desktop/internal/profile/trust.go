@@ -47,7 +47,10 @@ const peerFingerprintNotEnforcedMessage = "This profile relies only on a peer-fi
 // are matched case-sensitively, exactly as OpenVPN matches them.
 func ScanTrust(config string) TrustMaterial {
 	var m TrustMaterial
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return m
+	}
 	for _, entry := range entries {
 		switch entry.kind {
 		case entryBlock:
@@ -66,7 +69,7 @@ func ScanTrust(config string) TrustMaterial {
 			if len(args) == 0 {
 				continue
 			}
-			name := strings.ToLower(args[0])
+			name := args[0]
 			hasValue := len(args) > 1
 			switch name {
 			case "ca":

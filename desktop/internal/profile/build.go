@@ -30,6 +30,9 @@ func BuildRuntimeConfig(stored string, opts BuildOptions) (string, error) {
 	if err := ValidateVerifyX509Name(stored); err != nil {
 		return "", err
 	}
+	if err := ValidateNoExternalFiles(stored); err != nil {
+		return "", err
+	}
 	if hasDirective(stored, "server", "tls-server") {
 		return "", errors.New("this is an OpenVPN server profile, not a client profile")
 	}
@@ -86,13 +89,12 @@ func BuildRuntimeConfig(stored string, opts BuildOptions) (string, error) {
 
 	// Security and reliability defaults. The helper re-applies the ones that
 	// affect process behaviour so a tampered config cannot remove them. DNS
-	// policy is no longer passed through the environment: the helper writes it
-	// to a root-owned file and passes that path to its hook. Block a server
-	// push from injecting the old policy variables anyway.
+	// policy is delivered by the helper's own protected channel, not through
+	// server- or profile-controlled environment; ignore any server-pushed
+	// setenv-safe option (leading whitespace is stripped before pull-filter
+	// matches, and a case-sensitive byte prefix is used).
 	clean = appendLines(clean,
-		`pull-filter ignore "setenv-safe DESKTOP_"`,
-		`pull-filter ignore "setenv OPENVPN_DESKTOP_"`,
-		`pull-filter ignore "setenv-safe OPENVPN_DESKTOP_"`,
+		`pull-filter ignore "setenv-safe"`,
 		"auth-nocache",
 		"persist-key",
 		"nobind",
@@ -166,12 +168,15 @@ func applySplitTunnel(config string, s settings.Settings) (string, error) {
 }
 
 func validateTunOnly(config string) error {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return err
+	}
 	for _, e := range entries {
 		if e.kind != entryLine || len(e.args) < 2 {
 			continue
 		}
-		name := strings.ToLower(e.args[0])
+		name := e.args[0]
 		value := strings.ToLower(e.args[1])
 		switch name {
 		case "dev":
@@ -191,12 +196,15 @@ func validateTunOnly(config string) error {
 }
 
 func modeDirective(config string) (value string, found bool, ok bool, err error) {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return "", false, false, err
+	}
 	for _, e := range entries {
 		if e.kind == entryInvalid {
 			return "", false, false, e.err
 		}
-		if e.kind == entryLine && len(e.args) >= 2 && strings.EqualFold(e.args[0], "mode") {
+		if e.kind == entryLine && len(e.args) >= 2 && e.args[0] == "mode" {
 			return e.args[1], true, true, nil
 		}
 	}
@@ -216,13 +224,16 @@ func boolFlag(v bool) string {
 // or above the floor is kept; lower ones are removed. If no directive reaches
 // the floor, tls-version-min <floor> is appended. It is idempotent.
 func WithTLSVersionFloor(config, floor string) string {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
 	out := make([]string, 0, len(entries))
 	floorNum := tlsVersionNumber(floor)
 	haveFloor := false
 	changed := false
 	for _, entry := range entries {
-		if entry.kind == entryLine && len(entry.args) >= 2 && strings.EqualFold(entry.args[0], "tls-version-min") {
+		if entry.kind == entryLine && len(entry.args) >= 2 && entry.args[0] == "tls-version-min" {
 			n := tlsVersionNumber(entry.args[1])
 			if n >= floorNum && n > 0 {
 				haveFloor = true

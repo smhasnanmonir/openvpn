@@ -21,12 +21,15 @@ func WithServerCertificateUsage(config string) string {
 }
 
 func removeInvalidVerifyX509NameLines(config string) string {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
 	out := make([]string, 0, len(entries))
 	changed := false
 	for _, entry := range entries {
 		if entry.kind == entryLine && len(entry.args) > 0 &&
-			strings.EqualFold(entry.args[0], "verify-x509-name") {
+			entry.args[0] == "verify-x509-name" {
 			if !validVerifyX509NameArgs(entry.args) {
 				changed = true
 				continue
@@ -60,17 +63,19 @@ func DeclaresUserPasswordAuth(config string) bool {
 // DeclaresExternalPki reports an explicit EXTERNAL_PKI request, which this
 // client cannot satisfy.
 func DeclaresExternalPki(config string) bool {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return false
+	}
 	for _, e := range entries {
 		if e.kind != entryLine || len(e.args) == 0 {
 			continue
 		}
-		name := strings.ToLower(e.args[0])
+		name := e.args[0]
 		if name == "external_pki" {
 			return true
 		}
-		if name == "setenv" && len(e.args) >= 3 &&
-			strings.EqualFold(e.args[1], "opt") && strings.EqualFold(e.args[2], "external_pki") {
+		if name == "setenv" && len(e.args) >= 3 && e.args[1] == "opt" && e.args[2] == "external_pki" {
 			return true
 		}
 	}
@@ -80,14 +85,15 @@ func DeclaresExternalPki(config string) bool {
 // WithoutClientCertificate appends the marker used by profiles that sign in
 // with a username/password and have no client certificate.
 func WithoutClientCertificate(config string) string {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
 	for _, e := range entries {
 		if e.kind != entryLine || len(e.args) < 3 {
 			continue
 		}
-		if strings.EqualFold(e.args[0], "setenv") &&
-			strings.EqualFold(e.args[1], "CLIENT_CERT") &&
-			strings.TrimSpace(e.args[2]) == "0" {
+		if e.args[0] == "setenv" && e.args[1] == "CLIENT_CERT" && e.args[2] == "0" {
 			return config
 		}
 	}
@@ -98,11 +104,14 @@ func WithoutClientCertificate(config string) string {
 // suites (no ECDHE suite). Such a pin makes a TLS 1.3-only provider stall until
 // the connection timeout. Pins that still contain an ECDHE suite are kept.
 func NegotiableTLSCiphers(config string) string {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
 	out := make([]string, 0, len(entries))
 	changed := false
 	for _, entry := range entries {
-		if entry.kind != entryLine || len(entry.args) < 2 || !strings.EqualFold(entry.args[0], "tls-cipher") {
+		if entry.kind != entryLine || len(entry.args) < 2 || entry.args[0] != "tls-cipher" {
 			out = append(out, entry.raw...)
 			continue
 		}
@@ -135,7 +144,10 @@ func NegotiableTLSCiphers(config string) string {
 
 // hasInlineBlock reports whether an exact-case <tag> ... </tag> block is present.
 func hasInlineBlock(config, tag string) bool {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return false
+	}
 	for _, e := range entries {
 		if e.kind == entryBlock && e.closed && e.tag == tag {
 			return true
@@ -147,7 +159,10 @@ func hasInlineBlock(config, tag string) bool {
 // InlineBlock returns the body of the first <tag> block, without the tags.
 // Tags are matched case-sensitively as OpenVPN does.
 func InlineBlock(config, tag string) (string, bool) {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return "", false
+	}
 	for _, e := range entries {
 		if e.kind == entryBlock && e.closed && e.tag == tag {
 			if len(e.raw) < 2 {

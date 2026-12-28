@@ -339,7 +339,7 @@ func TestBuildRuntimeConfig(t *testing.T) {
 	}
 	for _, want := range []string{
 		"tun-mtu 1400", `pull-filter reject "cipher"`, "data-ciphers AES-256-GCM",
-		`pull-filter ignore "setenv-safe DESKTOP_"`, "tls-version-min 1.2",
+		`pull-filter ignore "setenv-safe"`, "tls-version-min 1.2",
 		"auth-nocache", "connect-retry-max 6", "remote-cert-tls server",
 	} {
 		if !strings.Contains(out, want) {
@@ -498,13 +498,13 @@ func FuzzTokenize(f *testing.F) {
 		if err != nil {
 			return
 		}
+		if len(args) > maxConfigParms {
+			t.Fatalf("too many tokens for %q: %d", line, len(args))
+		}
 		for _, arg := range args {
 			if strings.ContainsRune(arg, 0) {
 				t.Fatalf("token contains NUL for %q: %q", line, args)
 			}
-		}
-		if len(args) > 0 && len(args[0]) >= 3 && strings.HasPrefix(args[0], "--") {
-			t.Fatalf("leading -- was not stripped for %q: %q", line, args)
 		}
 	})
 }
@@ -726,5 +726,221 @@ func TestParseRejectsDisabledCrypto(t *testing.T) {
 		if _, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: settings.Default()}); err == nil {
 			t.Fatalf("BuildRuntimeConfig accepted %q", line)
 		}
+	}
+}
+
+func TestLongProfileLinesRejected(t *testing.T) {
+	long := strings.Repeat("A", 254)
+	configs := []string{
+		"client\ndev tun\nremote x 1194\n# " + long + "\n",
+		"client\ndev tun\nremote x 1194\n<ca>\n" + long + "\n</ca>\n",
+		"client\ndev tun\nremote x 1194\n# " + strings.Repeat("A", 252) + "\r\n",
+	}
+	for _, cfg := range configs {
+		if _, err := Parse(cfg, "long.ovpn"); err == nil {
+			t.Fatalf("Parse accepted a long line:\n%s", cfg)
+		}
+		if _, _, err := InlineExternalFiles(cfg, nil); err == nil {
+			t.Fatalf("InlineExternalFiles accepted a long line:\n%s", cfg)
+		}
+		if err := ValidateNoExternalFiles(cfg); err == nil {
+			t.Fatalf("ValidateNoExternalFiles accepted a long line:\n%s", cfg)
+		}
+		out, removed := SanitizeConfig(cfg)
+		if out != "" || len(removed) == 0 {
+			t.Fatalf("SanitizeConfig did not reject the whole profile: out=%q removed=%v", out, removed)
+		}
+		if _, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: settings.Default()}); err == nil {
+			t.Fatalf("BuildRuntimeConfig accepted a long line:\n%s", cfg)
+		}
+	}
+	// A 253-byte raw line is allowed; the same line at 254 bytes (including a
+	// trailing \r before stripping) is rejected.
+	okCfg := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n# " + strings.Repeat("A", 251) + "\n"
+	if _, err := Parse(okCfg, "ok.ovpn"); err != nil {
+		t.Fatalf("253-byte line rejected: %v", err)
+	}
+	tooLongCR := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n# " + strings.Repeat("A", 251) + "\r\n"
+	if _, err := Parse(tooLongCR, "long.ovpn"); err == nil {
+		t.Fatal("254-byte raw line including \\r was accepted")
+	}
+}
+
+func TestNULRejectedEverywhere(t *testing.T) {
+	configs := []string{
+		"client\ndev tun\nremote x 1194\n\x00\n",
+		"client\ndev tun\nremote x 1194\n<ca>\nPEM\x00BODY\n</ca>\n",
+	}
+	for _, cfg := range configs {
+		if _, err := Parse(cfg, "nul.ovpn"); err == nil {
+			t.Fatal("Parse accepted NUL")
+		}
+		if _, _, err := InlineExternalFiles(cfg, nil); err == nil {
+			t.Fatal("InlineExternalFiles accepted NUL")
+		}
+		if err := ValidateNoExternalFiles(cfg); err == nil {
+			t.Fatal("ValidateNoExternalFiles accepted NUL")
+		}
+		out, removed := SanitizeConfig(cfg)
+		if out != "" || len(removed) == 0 {
+			t.Fatalf("SanitizeConfig did not reject NUL: out=%q removed=%v", out, removed)
+		}
+	}
+	if inlineCloseMatch("\x00</ca>", "ca") {
+		t.Fatal("NUL was treated as leading whitespace before a close tag")
+	}
+	if !inlineCloseMatch(" \t</ca> trailing", "ca") {
+		t.Fatal("valid close tag with trailing text was not matched")
+	}
+}
+
+func TestTokenizeArgumentCap(t *testing.T) {
+	fifteen := strings.TrimSpace(strings.Repeat("a ", 15))
+	if args, err := TokenizeLine(fifteen); err != nil || len(args) != 15 {
+		t.Fatalf("15 tokens rejected: args=%d err=%v", len(args), err)
+	}
+	sixteen := strings.TrimSpace(strings.Repeat("a ", 16))
+	if args, err := TokenizeLine(sixteen); err == nil {
+		t.Fatalf("16 tokens accepted as %q", args)
+	}
+}
+
+func TestCaseSensitiveDirectiveNames(t *testing.T) {
+	cfg := "client\ndev tun\nremote x 1194\nROUTE 10.0.0.0/8\nSetEnv CLIENT_CERT 0\nCLIENT\n"
+	out, removed := SanitizeConfig(cfg)
+	for _, bad := range []string{"ROUTE", "SetEnv", "CLIENT"} {
+		if strings.Contains(out, bad) {
+			t.Fatalf("uppercase directive %q survived:\n%s", bad, out)
+		}
+		found := false
+		for _, r := range removed {
+			if r == bad {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("removed list %v does not report %q", removed, bad)
+		}
+	}
+}
+
+func TestGeneratedPullFiltersSurviveSanitize(t *testing.T) {
+	s := settings.Default()
+	s.MtuMode = settings.Mtu1400
+	s.Cipher = settings.CipherAEADOnly
+	s.Compression = settings.CompressionStrict
+	s.SplitTunnel = settings.SplitInclude
+	s.SplitTunnelCIDRs = "203.0.113.0/24"
+	cfg := baseProfile() + "pull-filter accept \"cipher AES-256-CBC\"\npull-filter ignore \"route\"\n"
+	out, err := BuildRuntimeConfig(cfg, BuildOptions{Settings: s})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "AES-256-CBC") || strings.Contains(out, `pull-filter ignore "route"`) {
+		t.Fatalf("profile-supplied pull-filter survived build:\n%s", out)
+	}
+	clean, removed := SanitizeConfig(out)
+	if len(removed) != 0 {
+		t.Fatalf("re-sanitizing the runtime config removed directives: %v", removed)
+	}
+	want := []string{
+		`pull-filter accept "cipher AES-256-GCM"`,
+		`pull-filter accept "cipher AES-192-GCM"`,
+		`pull-filter accept "cipher AES-128-GCM"`,
+		`pull-filter accept "cipher CHACHA20-POLY1305"`,
+		`pull-filter reject "cipher"`,
+		`pull-filter accept "comp-lzo no"`,
+		`pull-filter reject "comp-lzo"`,
+		`pull-filter reject "compress"`,
+		`pull-filter ignore "redirect-gateway"`,
+		`pull-filter ignore "redirect-gateway-ipv6"`,
+		`pull-filter ignore tun-mtu`,
+		`pull-filter ignore "setenv-safe"`,
+	}
+	for _, line := range want {
+		if !strings.Contains(clean, line) {
+			t.Fatalf("generated pull-filter %q was removed by SanitizeConfig:\n%s", line, clean)
+		}
+	}
+	// Every exported fixed entry must itself survive sanitization.
+	for _, line := range PullFilterLines {
+		if check, _ := SanitizeConfig(line + "\n"); !strings.Contains(check, line) {
+			t.Fatalf("PullFilterLines entry %q did not survive sanitization", line)
+		}
+	}
+}
+
+func TestParseRejectsProxyAuthentication(t *testing.T) {
+	for _, line := range []string{
+		`http-proxy proxy.example 8080 /tmp/auth`,
+		`http-proxy proxy.example 8080 auto`,
+		`http-proxy proxy.example 8080 auto-nct`,
+		`http-proxy proxy.example 8080 stdin`,
+		`socks-proxy proxy.example 1080 /tmp/auth`,
+	} {
+		cfg := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n" + line + "\n"
+		_, err := Parse(cfg, "p.ovpn")
+		if err == nil || !strings.Contains(err.Error(), "proxy authentication is not supported") {
+			t.Fatalf("Parse(%q) error = %v", line, err)
+		}
+	}
+	for _, line := range []string{`http-proxy proxy.example 8080`, `socks-proxy proxy.example 1080`, `socks-proxy proxy.example`} {
+		cfg := "client\ndev tun\nremote x 1194\n" + caBlock("ca") + "\n" + line + "\n"
+		if _, err := Parse(cfg, "p.ovpn"); err != nil {
+			t.Fatalf("Parse(%q) rejected: %v", line, err)
+		}
+	}
+}
+
+func TestRemovedLegacyOptions(t *testing.T) {
+	for _, line := range []string{"client-cert-not-required", "auth-user-pass-optional"} {
+		out, removed := SanitizeConfig("client\ndev tun\nremote x 1194\n" + line + "\n")
+		if strings.Contains(out, line) {
+			t.Fatalf("%q survived sanitization:\n%s", line, out)
+		}
+		found := false
+		for _, r := range removed {
+			if r == line {
+				found = true
+			}
+		}
+		if !found {
+			t.Fatalf("%q missing from removed list %v", line, removed)
+		}
+	}
+	// The Parse metadata flags remain accurate even though the directives are
+	// removed before the profile is stored.
+	res, err := Parse("client\ndev tun\nremote x 1194\n"+caBlock("ca")+
+		"\nclient-cert-not-required\nauth-user-pass-optional\n", "p.ovpn")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !res.Metadata.ClientCertOff {
+		t.Fatal("client-cert-not-required did not set ClientCertOff")
+	}
+	if res.Metadata.NeedsPassword {
+		t.Fatal("auth-user-pass-optional must not set NeedsPassword")
+	}
+}
+
+func TestInlineTLSKeyDirectionConflict(t *testing.T) {
+	files := map[string][]byte{"ta.key": []byte(pemBlock("OpenVPN Static key V1", "ta"))}
+	cfg := "client\ntls-auth ta.key 1\nkey-direction 1\n"
+	out, _, err := InlineExternalFiles(cfg, files)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(out, "key-direction"); got != 1 {
+		t.Fatalf("expected one key-direction, got %d:\n%s", got, out)
+	}
+	conflict := "client\nkey-direction 0\ntls-auth ta.key 1\n"
+	if _, _, err := InlineExternalFiles(conflict, files); err == nil ||
+		!strings.Contains(err.Error(), "key-direction") {
+		t.Fatalf("conflicting key-direction error = %v", err)
+	}
+	okNoExisting := "client\ntls-auth ta.key 1\n"
+	out, _, err = InlineExternalFiles(okNoExisting, files)
+	if err != nil || strings.Count(out, "key-direction 1") != 1 {
+		t.Fatalf("missing emitted key-direction: err=%v out=%s", err, out)
 	}
 }

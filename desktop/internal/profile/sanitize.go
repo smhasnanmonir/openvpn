@@ -24,94 +24,138 @@ var allowedInlineTags = map[string]bool{
 // In particular this excludes every script, plugin, management, log, include,
 // environment-policy and arbitrary-file option.
 var allowedDirectives = map[string]bool{
-	"client":                   true,
-	"tls-client":               true,
-	"dev":                      true,
-	"dev-type":                 true,
-	"proto":                    true,
-	"remote":                   true,
-	"remote-random":            true,
-	"remote-random-hostname":   true,
-	"resolv-retry":             true,
-	"nobind":                   true,
-	"persist-key":              true,
-	"persist-tun":              true,
-	"key-direction":            true,
-	"cipher":                   true,
-	"data-ciphers":             true,
-	"data-ciphers-fallback":    true,
-	"auth":                     true,
-	"auth-user-pass":           true,
-	"auth-user-pass-optional":  true,
-	"auth-nocache":             true,
-	"auth-retry":               true,
-	"askpass":                  true,
-	"remote-cert-tls":          true,
-	"verify-x509-name":         true,
-	"tls-version-min":          true,
-	"tls-version-max":          true,
-	"tls-cipher":               true,
-	"tls-ciphersuites":         true,
-	"tls-groups":               true,
-	"compress":                 true,
-	"comp-lzo":                 true,
-	"allow-compression":        true,
-	"mute":                     true,
-	"mute-replay-warnings":     true,
-	"verb":                     true,
-	"reneg-sec":                true,
-	"keepalive":                true,
-	"ping":                     true,
-	"ping-restart":             true,
-	"ping-exit":                true,
-	"connect-retry":            true,
-	"connect-retry-max":        true,
-	"connect-timeout":          true,
-	"server-poll-timeout":      true,
-	"hand-window":              true,
-	"float":                    true,
-	"fragment":                 true,
-	"mssfix":                   true,
-	"tun-mtu":                  true,
-	"tun-mtu-extra":            true,
-	"sndbuf":                   true,
-	"rcvbuf":                   true,
-	"explicit-exit-notify":     true,
-	"redirect-gateway":         true,
-	"redirect-private":         true,
-	"route":                    true,
-	"route-ipv6":               true,
-	"route-gateway":            true,
-	"route-metric":             true,
-	"route-nopull":             true,
-	"block-ipv6":               true,
-	"pull":                     true,
-	"dhcp-option":              true,
-	"block-outside-dns":        true,
-	"register-dns":             true,
-	"static-challenge":         true,
-	"setenv":                   true,
-	"setenv-safe":              true,
-	"push-peer-info":           true,
-	"peer-fingerprint":         true,
-	"http-proxy":               true,
-	"socks-proxy":              true,
-	"http-proxy-option":        true,
-	"allow-recursive-routing":  true,
-	"ifconfig-nowarn":          true,
-	"topology":                 true,
-	"inactive":                 true,
-	"tun-ipv6":                 true,
-	"allow-pull-fqdn":          true,
-	"machine-readable-output":  true,
-	"client-cert-not-required": true,
+	"client":                  true,
+	"tls-client":              true,
+	"dev":                     true,
+	"dev-type":                true,
+	"proto":                   true,
+	"remote":                  true,
+	"remote-random":           true,
+	"remote-random-hostname":  true,
+	"resolv-retry":            true,
+	"nobind":                  true,
+	"persist-key":             true,
+	"persist-tun":             true,
+	"key-direction":           true,
+	"cipher":                  true,
+	"data-ciphers":            true,
+	"data-ciphers-fallback":   true,
+	"auth":                    true,
+	"auth-user-pass":          true,
+	"auth-nocache":            true,
+	"auth-retry":              true,
+	"askpass":                 true,
+	"remote-cert-tls":         true,
+	"verify-x509-name":        true,
+	"tls-version-min":         true,
+	"tls-version-max":         true,
+	"tls-cipher":              true,
+	"tls-ciphersuites":        true,
+	"tls-groups":              true,
+	"compress":                true,
+	"comp-lzo":                true,
+	"allow-compression":       true,
+	"mute":                    true,
+	"mute-replay-warnings":    true,
+	"verb":                    true,
+	"reneg-sec":               true,
+	"keepalive":               true,
+	"ping":                    true,
+	"ping-restart":            true,
+	"ping-exit":               true,
+	"connect-retry":           true,
+	"connect-retry-max":       true,
+	"connect-timeout":         true,
+	"server-poll-timeout":     true,
+	"hand-window":             true,
+	"float":                   true,
+	"fragment":                true,
+	"mssfix":                  true,
+	"tun-mtu":                 true,
+	"tun-mtu-extra":           true,
+	"sndbuf":                  true,
+	"rcvbuf":                  true,
+	"explicit-exit-notify":    true,
+	"redirect-gateway":        true,
+	"redirect-private":        true,
+	"route":                   true,
+	"route-ipv6":              true,
+	"route-gateway":           true,
+	"route-metric":            true,
+	"route-nopull":            true,
+	"block-ipv6":              true,
+	"pull":                    true,
+	"dhcp-option":             true,
+	"block-outside-dns":       true,
+	"register-dns":            true,
+	"static-challenge":        true,
+	"setenv":                  true,
+	"setenv-safe":             true,
+	"push-peer-info":          true,
+	"peer-fingerprint":        true,
+	"http-proxy":              true,
+	"socks-proxy":             true,
+	"http-proxy-option":       true,
+	"allow-recursive-routing": true,
+	"ifconfig-nowarn":         true,
+	"topology":                true,
+	"inactive":                true,
+	"tun-ipv6":                true,
+	"allow-pull-fqdn":         true,
+	"machine-readable-output": true,
+}
+
+// PullFilterLines is the fixed set of pull-filter directives generated by
+// BuildRuntimeConfig, WithTunMtuOverride and the security transforms.
+// SanitizeConfig keeps only lines that tokenize to exactly one of these
+// entries; every profile-supplied or modified pull-filter is removed.
+var PullFilterLines = []string{
+	`pull-filter accept "cipher AES-256-GCM"`,
+	`pull-filter accept "cipher AES-192-GCM"`,
+	`pull-filter accept "cipher AES-128-GCM"`,
+	`pull-filter accept "cipher CHACHA20-POLY1305"`,
+	`pull-filter reject "cipher"`,
+	`pull-filter accept "comp-lzo no"`,
+	`pull-filter reject "comp-lzo"`,
+	`pull-filter reject "compress"`,
+	`pull-filter ignore "redirect-gateway"`,
+	`pull-filter ignore "redirect-gateway-ipv6"`,
+	`pull-filter ignore tun-mtu`,
+	`pull-filter ignore "setenv-safe"`,
+}
+
+var allowedPullFilterTokens = func() map[string]bool {
+	m := make(map[string]bool, len(PullFilterLines))
+	for _, line := range PullFilterLines {
+		args, err := TokenizeLine(line)
+		if err == nil {
+			m[tokenKey(args)] = true
+		}
+	}
+	return m
+}()
+
+func tokenKey(tokens []string) string {
+	return strings.Join(tokens, "\x00")
+}
+
+func isAllowedPullFilter(args []string) bool {
+	return allowedPullFilterTokens[tokenKey(args)]
 }
 
 // SanitizeConfig removes every directive that is not on the client allowlist,
 // along with invalid lines and non-inline file references. It returns the
-// cleaned profile and the sorted names of removed directives.
+// cleaned profile and the sorted names of removed directives. A profile with
+// a NUL byte or a line >= 254 bytes is rejected as a whole (the returned
+// configuration is empty).
 func SanitizeConfig(config string) (string, []string) {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		if strings.Contains(err.Error(), "NUL") {
+			return "", []string{"NUL byte"}
+		}
+		return "", []string{"line too long"}
+	}
 	out := make([]string, 0, len(entries))
 	removed := map[string]bool{}
 	for _, entry := range entries {
@@ -148,7 +192,14 @@ func SanitizeConfig(config string) (string, []string) {
 }
 
 func sanitizeDirective(args []string) (bool, string) {
-	name := strings.ToLower(args[0])
+	// OpenVPN option names are case-sensitive; look up args[0] exactly.
+	name := args[0]
+	if name == "pull-filter" {
+		if isAllowedPullFilter(args) {
+			return true, ""
+		}
+		return false, name
+	}
 	if !allowedDirectives[name] {
 		return false, name
 	}

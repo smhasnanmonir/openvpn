@@ -15,7 +15,20 @@ const MaxCompanionBytes = 2 << 20
 // be resolved fail the import instead of leaving a profile that would read an
 // arbitrary path when the privileged helper runs it.
 func InlineExternalFiles(config string, files map[string][]byte) (string, []string, error) {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return "", nil, err
+	}
+	existingKeyDirs := map[string]bool{}
+	for _, entry := range entries {
+		if entry.kind == entryLine && len(entry.args) > 0 && entry.args[0] == "key-direction" {
+			value := ""
+			if len(entry.args) > 1 {
+				value = entry.args[1]
+			}
+			existingKeyDirs[value] = true
+		}
+	}
 	out := make([]string, 0, len(entries))
 	var warnings []string
 
@@ -35,7 +48,7 @@ func InlineExternalFiles(config string, files map[string][]byte) (string, []stri
 			out = append(out, entry.raw...)
 			continue
 		}
-		name := strings.ToLower(args[0])
+		name := args[0]
 		switch name {
 		case "ca", "cert", "key", "tls-crypt", "tls-auth", "tls-crypt-v2":
 			if len(args) < 2 {
@@ -73,7 +86,15 @@ func InlineExternalFiles(config string, files map[string][]byte) (string, []stri
 				if dir != "0" && dir != "1" {
 					return "", nil, fmt.Errorf("tls-auth: invalid key direction %q (expected 0 or 1)", dir)
 				}
-				out = append(out, "key-direction "+dir)
+				for existing := range existingKeyDirs {
+					if existing != dir {
+						return "", nil, fmt.Errorf("tls-auth key direction %s conflicts with the profile's key-direction %q", dir, existing)
+					}
+				}
+				if !existingKeyDirs[dir] {
+					out = append(out, "key-direction "+dir)
+					existingKeyDirs[dir] = true
+				}
 			}
 			if name == "tls-crypt-v2" && len(args) == 3 {
 				switch args[2] {
@@ -156,7 +177,10 @@ var forbiddenFileDirectives = map[string]bool{
 // itself after import, or contains a file-writing/file-reading option that is
 // only safe in an inline PKI block.
 func ValidateNoExternalFiles(config string) error {
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return err
+	}
 	for _, entry := range entries {
 		switch entry.kind {
 		case entryInvalid:
@@ -174,7 +198,7 @@ func ValidateNoExternalFiles(config string) error {
 		if len(args) == 0 {
 			continue
 		}
-		name := strings.ToLower(args[0])
+		name := args[0]
 		switch {
 		case name == "ca" || name == "cert" || name == "key" || name == "tls-auth" ||
 			name == "tls-crypt" || name == "tls-crypt-v2" || name == "askpass" ||

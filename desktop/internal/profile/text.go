@@ -47,11 +47,32 @@ func trailingNewline(config string) string {
 	}
 }
 
+const (
+	// maxConfigLineBytes follows OpenVPN's OPTION_LINE_SIZE (256): the reader
+	// uses fgets() chunks, so a raw line of 254+ bytes (including a trailing
+	// \r, before stripping it) would be split into multiple option lines.
+	maxConfigLineBytes = 254
+	// maxConfigParms follows OpenVPN's MAX_PARMS (16): parse_line() stops
+	// collecting after 15 tokens.
+	maxConfigParms = 15
+)
+
 // isOptionSpace matches C isspace() in the C locale (and NUL, which terminates
 // OpenVPN's parse_line input).
 func isOptionSpace(b byte) bool {
 	switch b {
 	case 0, ' ', '\t', '\n', '\v', '\f', '\r':
+		return true
+	default:
+		return false
+	}
+}
+
+// isInlineSpace matches C isspace() without NUL; NUL is not whitespace for
+// inline-block line trimming.
+func isInlineSpace(b byte) bool {
+	switch b {
+	case ' ', '\t', '\n', '\v', '\f', '\r':
 		return true
 	default:
 		return false
@@ -136,6 +157,9 @@ func TokenizeLine(line string) ([]string, error) {
 			}
 			if state == stateDone {
 				args = append(args, string(cur))
+				if len(args) > maxConfigParms {
+					return nil, fmt.Errorf("too many arguments (maximum %d)", maxConfigParms)
+				}
 				cur = cur[:0]
 				state = stateInitial
 			}
@@ -191,11 +215,38 @@ type configEntry struct {
 	err    error
 }
 
+// validateRawConfig rejects profiles that OpenVPN would read differently from
+// our line-based scanner: any NUL byte, or any raw line of 254+ bytes. The
+// length is measured before stripping \r, and includes inline-block bodies.
+func validateRawConfig(config string) error {
+	if strings.IndexByte(config, 0) >= 0 {
+		return errors.New("configuration contains a NUL byte")
+	}
+	start := 0
+	line := 1
+	for i := 0; i <= len(config); i++ {
+		if i == len(config) || config[i] == '\n' {
+			if i-start >= maxConfigLineBytes {
+				return fmt.Errorf("configuration line %d is too long (maximum %d bytes)", line, maxConfigLineBytes-1)
+			}
+			if i == len(config) {
+				break
+			}
+			start = i + 1
+			line++
+		}
+	}
+	return nil
+}
+
 // scanConfig tokenizes a configuration and groups inline blocks. OpenVPN's
 // check_inline_file() treats a line whose only token is <tag> as the start of
 // an inline block; the block ends at the first following line whose leading
 // whitespace is followed by </tag> (case-sensitive, trailing text ignored).
-func scanConfig(config string) ([]configEntry, string) {
+func scanConfig(config string) ([]configEntry, string, error) {
+	if err := validateRawConfig(config); err != nil {
+		return nil, "", err
+	}
 	lines, trailing := splitConfig(config)
 	entries := make([]configEntry, 0, len(lines))
 	for i := 0; i < len(lines); {
@@ -231,7 +282,7 @@ func scanConfig(config string) ([]configEntry, string) {
 		entries = append(entries, configEntry{kind: entryLine, line: i + 1, raw: []string{raw}, args: args})
 		i++
 	}
-	return entries, trailing
+	return entries, trailing, nil
 }
 
 func inlineOpenToken(args []string) (string, bool) {
@@ -250,7 +301,7 @@ func inlineOpenToken(args []string) (string, bool) {
 // the closing tag.
 func inlineCloseMatch(line, tag string) bool {
 	i := 0
-	for i < len(line) && isOptionSpace(line[i]) {
+	for i < len(line) && isInlineSpace(line[i]) {
 		i++
 	}
 	return strings.HasPrefix(line[i:], "</"+tag+">")
@@ -265,12 +316,13 @@ func entryLines(entries []configEntry) []string {
 	return out
 }
 
-// entryName returns the lower-cased directive name for a directive line.
+// entryName returns the directive name exactly as written; OpenVPN option
+// names are case-sensitive.
 func entryName(e configEntry) string {
 	if e.kind != entryLine || len(e.args) == 0 {
 		return ""
 	}
-	return strings.ToLower(e.args[0])
+	return e.args[0]
 }
 
 func isCommentOrEmpty(line string) bool {
@@ -278,15 +330,15 @@ func isCommentOrEmpty(line string) bool {
 	return t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, ";")
 }
 
-// directive returns the lower-cased option name and the value tokens joined by
-// spaces. It is a convenience wrapper around TokenizeLine for code that does
-// not need the individual tokens or tokenization errors.
+// directive returns the option name exactly as written and the value tokens
+// joined by spaces. It is a convenience wrapper around TokenizeLine for code
+// that does not need the individual tokens or tokenization errors.
 func directive(line string) (name, value string, ok bool) {
 	args, err := TokenizeLine(line)
 	if err != nil || len(args) == 0 {
 		return "", "", false
 	}
-	return strings.ToLower(args[0]), strings.Join(args[1:], " "), true
+	return args[0], strings.Join(args[1:], " "), true
 }
 
 func directiveName(line string) (string, bool) {
@@ -297,9 +349,12 @@ func directiveName(line string) (string, bool) {
 func hasDirective(config string, names ...string) bool {
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
-		want[strings.ToLower(n)] = true
+		want[n] = true
 	}
-	entries, _ := scanConfig(config)
+	entries, _, err := scanConfig(config)
+	if err != nil {
+		return false
+	}
 	for _, e := range entries {
 		if want[entryName(e)] {
 			return true
@@ -309,16 +364,19 @@ func hasDirective(config string, names ...string) bool {
 }
 
 // removeDirectives removes every real (non-comment) line whose directive name
-// is in names.
+// is in names. On a malformed profile it returns no configuration (fail closed).
 func removeDirectives(config string, names ...string) string {
-	entries, trailing := scanConfig(config)
+	entries, trailing, err := scanConfig(config)
+	if err != nil {
+		return ""
+	}
 	want := make(map[string]bool, len(names))
 	for _, n := range names {
-		want[strings.ToLower(n)] = true
+		want[n] = true
 	}
 	out := make([]string, 0, len(entries))
 	for _, e := range entries {
-		if e.kind == entryLine && len(e.args) > 0 && want[strings.ToLower(e.args[0])] {
+		if e.kind == entryLine && len(e.args) > 0 && want[e.args[0]] {
 			continue
 		}
 		out = append(out, e.raw...)
