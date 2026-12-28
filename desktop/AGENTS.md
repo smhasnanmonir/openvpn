@@ -16,7 +16,7 @@
 | Packaging | `./scripts/build-helpers.sh && go tool mygo build` → Linux binary + `.deb`/`.rpm`/tarball (helper included), Windows NSIS setup (helper included), macOS app/dmg (helper in `Contents/Resources`) |
 | Cross-compile | `GOOS=windows/amd64`, `GOOS=darwin/arm64`, `GOOS=linux/arm64` all build clean; helpers for linux/windows/darwin amd64+arm64 are built by `scripts/build-helpers.sh` |
 | Live tunnel | **PASS**: local OpenVPN 2.7 server in a server netns, client in a client netns; TLS 1.3, cert auth, `CONNECTED`, IP `10.8.0.2`, ping through tunnel, counters, redacted logs, clean disconnect (`scripts/test-live-tunnel.sh`) |
-| Parity additions | System tray + minimize-to-tray, captive-portal probe/pause/sign-in/reconnect, start-at-login (XDG/Run key/LaunchAgent) + auto-connect after unlock (no stored password), Linux per-app split tunneling (cgroup v2 + nftables/policy routing, include/exclude, new-process monitor, DNS resolver pinning), Windows service + macOS launchd helper with token-authenticated loopback jobs, one-click helper install, signed `desktop-v*` updates |
+| Parity additions | System tray + minimize-to-tray, captive-portal probe/pause/sign-in/reconnect, start-at-login (XDG/Run key/LaunchAgent) + auto-connect on launch, Linux per-app split tunneling (cgroup v2 + nftables/policy routing, include/exclude, new-process monitor, DNS resolver pinning), Windows service + macOS launchd helper with token-authenticated loopback jobs, one-click helper install, signed `desktop-v*` updates |
 | Headless launch | Xvfb + openbox creates the 1120×800 `"OpenVPN Desktop"` window; MyGo's GL surface makes raw screenshots unreliable, so the viewport test is authoritative |
 | Not done | Independent pen test/audit; real Windows/macOS tunnel and DNS, reboot/upgrade tests; SignPath Foundation application/certificate and live production signing (workflow and post-build injection are implemented) |
 | Next action | Apply to SignPath Foundation, configure the SignPath project/secrets (`docs/signpath.md`), run `docs/windows-macos.md` on real Windows/macOS, publish `desktop-v1.0.0` draft, then external audit (`docs/release.md`) |
@@ -36,8 +36,10 @@
    (TAP-Windows6); macOS uses `networksetup`.
 5. Never log credentials, keys, profiles or static-challenge responses. Keep
    `internal/security` markers in sync with any new sensitive option.
-6. The vault is Argon2id + AES-256-GCM, atomic `0600` writes in a `0700`
-   directory. Do not add plaintext settings/profile files.
+6. The local data store (`internal/vault`) is AES-256-GCM with a random key
+   held by the OS credential store or a private `0600` key-file fallback, atomic
+   `0600` writes in a `0700` directory, and opens automatically with no master
+   password. Do not add plaintext settings/profile files.
 7. Keep the Windows token files/directories on explicit SID-based DACLs and
    the macOS system config/helper/OpenVPN copy root-owned. The daemon must never
    execute a user-writable binary.
@@ -98,7 +100,7 @@ sudo ./scripts/uninstall-helper.sh
 | Window, menus, data dir, helper discovery | `main.go` |
 | Service, snapshot, retry supervisor, public IP | `internal/app/service.go` |
 | Import/dedupe/CA-change warnings | `internal/app/importer.go` |
-| Vault | `internal/vault/vault.go` |
+| Local data store | `internal/vault/{vault,auto}.go` |
 | Import/trust/cipher/compression/MTU/split policies | `internal/profile/*.go` |
 | DNS fail-closed decisions | `internal/dnspolicy/policy.go` |
 | Captive-portal probe/URL safety | `internal/captiveportal/portal.go` |
@@ -109,10 +111,10 @@ sudo ./scripts/uninstall-helper.sh
 | GUI service client | `internal/ovpn/service_session.go`, `internal/ovpn/privilege.go` |
 | Per-app cgroup/nft/policy routing | `internal/helper/split_linux.go` |
 | Running-process discovery | `internal/perapp/scan_linux.go` |
-| UI (unlock/Home/Profiles/Logs/Settings) | `internal/appui/{app,view}.go` |
+| UI (Home/Profiles/Logs/Settings) | `internal/appui/{app,view}.go` |
 | Tests | `*_test.go`; live test `internal/app/live_test.go` (`integration` tag) |
 
-Data flow: UI → service → vault/profile → runtime config → helper → OpenVPN →
+Data flow: UI → service → local store/profile → runtime config → helper → OpenVPN →
 management/process output → snapshot/logs → UI. The UI polls snapshots; never
 mutate view state from a background goroutine directly.
 
@@ -154,11 +156,15 @@ mutate view state from a background goroutine directly.
 - **Captive portal:** the probe treats a redirect or 200 as a portal; keep
   `--dns-updown disable` so OpenVPN cannot apply DNS behind the policy. Never
   open a portal URL without `captiveportal.ValidatePortalURL`.
-- **Tray:** if `NewTray` fails there is no StatusNotifier host; do not hide the
-  window on close in that case. A real quit must set `forceQuit`/call `Exit`.
-- **Autostart:** never store the master password in the XDG entry. The entry
-  runs `--autoconnect`, which waits for unlock. Keep the executable path
-  absolute and quote it for the `Exec` key.
+- **Tray:** closing or minimizing the window hides it to the tray whenever the
+  tray is available; if `NewTray` fails there is no StatusNotifier host, so do
+  not hide the window or the user would be stranded. Left-clicking the tray
+  icon shows the window; the right-click menu is status + Show Window +
+  Connect/Disconnect + Check Public IP + Quit. A real quit must set
+  `forceQuit`/call `Exit`.
+- **Autostart:** the XDG entry runs `--autoconnect`; the local store opens
+  automatically at startup. Keep the executable path absolute and quote it for
+  the `Exec` key.
 
 ## Verification before calling a change done
 

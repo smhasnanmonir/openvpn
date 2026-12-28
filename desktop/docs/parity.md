@@ -19,9 +19,9 @@ implemented.
 | Peer-fingerprint warning | ✅ | Pin is reported; CA still authenticates. |
 | CA-change warning on same-name import | ✅ | DER fingerprint, order-independent. |
 | Content-hash dedupe | ✅ | Includes pre-hardening hash. |
-| Encrypted profile storage | ⚠️ | Single Argon2id+AES-256-GCM vault, not the Android Keystore. Master password required. |
-| Encrypted credentials | ✅ | Same vault; static-challenge response is session-only. |
-| Biometric/UI lock | ➖ | Master password + Lock Vault; no biometric. |
+| Encrypted profile storage | ⚠️ | Local AES-256-GCM store with a random key in the OS credential store (or private key-file fallback), not Android Keystore. Opens automatically without a master password. |
+| Encrypted credentials | ✅ | Same local store; static-challenge response is session-only. |
+| Biometric/UI lock | ➖ | Not implemented; app opens directly to its main window. |
 | Connect/disconnect | ✅ | System OpenVPN 2.7+ over management. |
 | Honest state machine | ✅ | Only `CONNECTED` is “Protected”. |
 | Bounded reconnect + jitter | ✅ | 5 s → 60 s, 6 attempts, reset on connected. |
@@ -42,12 +42,12 @@ implemented.
 | Captive portal pause/sign-in | ✅ | HTTP probe; pause sets an honest `pausedForPortal` state; validated http(s) sign-in URL; reconnect only after a 204. Automatic detection can be disabled. |
 | Public IP check | ✅ | Off by default; `https://api.ipify.org`, 256-byte response, IP-literal validation. |
 | Notifications | ✅ | Desktop notifications on connect/disconnect/failure. |
-| Quick Settings tile | ✅ | System tray with Show/Connect/Disconnect/Quit plus optional minimize-to-tray; desktop menu and notifications. Tray availability depends on the OS host. |
+| Quick Settings tile | ✅ | System tray with dynamic status + Show/Connect/Disconnect/Quit; close and minimize hide to the tray; left-click reopens the window; desktop menu and notifications. Tray availability depends on the OS host. |
 | Theme system/light/dark | ✅ | MyGo native theme. |
 | Multiple profiles + selection | ✅ | Profile list, select/use, delete. |
 | Profile emoji | ✅ | Default emoji per import. |
 | Process-death recovery | ⚠️ | Bounded restart while the app runs; no boot auto-start. |
-| Auto-connect at launch | ✅ | Start-at-login on Linux (XDG), Windows (per-user `Run` key) and macOS (LaunchAgent), plus **Connect automatically after the vault is unlocked**. The master password is never stored. |
+| Auto-connect at launch | ✅ | Start-at-login on Linux (XDG), Windows (per-user `Run` key) and macOS (LaunchAgent), plus **Connect automatically when the app starts**. |
 | “Require tunnel DNS” default ON | ✅ | Default ON. |
 | No analytics/backend | ✅ | Same privacy stance. |
 | Public-IP provider disclosed | ✅ | Settings URL + README. |
@@ -66,9 +66,11 @@ implemented.
   System-resolver DNS is kept on the VPN path in include mode; apps with their
   own DoH/DoT follow the per-app rule. Windows/macOS do not have this
   implementation.
-- **Keystore vs master password.** Linux has no universal non-exportable key
-  store for an unprivileged GUI. A password-derived vault is portable and
-  auditable; the trade-off is a password prompt and no biometric unlock.
+- **Keystore vs automatic local store.** Linux has no universal non-exportable
+  key store for an unprivileged GUI. The desktop keeps a random data key in the
+  OS credential store (DPAPI / libsecret) or a private `0600` key file, so there
+  is no master password prompt or lockout; protection is bound to the user
+  account rather than a separate passphrase.
 - **Always-on/lockdown** is enforced by Android's system VPN framework. The
   closest desktop controls are the explicit nftables kill switch and the XDG
   start-at-login/auto-connect flow; neither is silently assumed to be a

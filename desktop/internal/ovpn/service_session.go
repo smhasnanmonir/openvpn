@@ -35,6 +35,7 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 	s := &Session{
 		spec:        spec,
 		events:      make(chan Event, 512),
+		done:        make(chan struct{}),
 		stopped:     make(chan struct{}),
 		serviceConn: conn,
 		serviceEnc:  json.NewEncoder(conn),

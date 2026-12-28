@@ -7,6 +7,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -40,14 +41,9 @@ type App struct {
 	resourcesDir string
 	helperError  string
 
-	svc      *app.Service
-	unlocked bool
-	creating bool
-
-	password    string
-	confirm     string
-	unlockError string
-	remember    bool
+	svcMu        sync.RWMutex
+	svc          *app.Service
+	startupError string
 
 	tab        int
 	toast      string
@@ -83,7 +79,6 @@ type App struct {
 	autoIP             bool
 	killSwitch         bool
 	lanBypass          bool
-	minimizeTray       bool
 	autoConnect        bool
 	autoPortalDetect   bool
 	portalProbeURL     string
@@ -105,30 +100,20 @@ type App struct {
 	forceQuit          atomic.Bool
 }
 
-// New builds the app state. If OPENVPN_DESKTOP_PASSPHRASE is set and a vault
-// exists, it is unlocked automatically (useful for tests and headless runs).
+// New builds the app state. Profiles, credentials and settings are opened
+// automatically using a key protected by the OS credential store; there is no
+// master-password prompt or lock screen.
 func New(vaultPath, dataDir string, helper ovpn.HelperInfo, autoConnect ...bool) *App {
 	a := &App{vaultPath: vaultPath, dataDir: dataDir, helper: helper}
 	if len(autoConnect) > 0 {
 		a.autoConnectFlag = autoConnect[0]
 	}
-	a.remember = vault.RememberSupported()
-	if !vault.Exists(vaultPath) {
-		a.creating = true
-	} else if pass := os.Getenv("OPENVPN_DESKTOP_PASSPHRASE"); pass != "" {
-		if v, err := vault.Open(vaultPath, pass); err == nil {
-			a.attach(v)
-		} else {
-			a.unlockError = err.Error()
-		}
-	} else if pass := vault.LoadRemembered(vaultPath); pass != "" {
-		// A saved password that no longer opens the vault (restored backup,
-		// changed password) falls through to the unlock form instead of
-		// blocking the app on an error the user cannot act on.
-		if v, err := vault.Open(vaultPath, pass); err == nil {
-			a.attach(v)
-		}
+	v, err := vault.OpenOrCreate(vaultPath)
+	if err != nil {
+		a.startupError = err.Error()
+		return a
 	}
+	a.attach(v)
 	return a
 }
 
@@ -167,9 +152,6 @@ func (a *App) recheckHelper() {
 // OpenImportDialog is the menu entry point.
 func (a *App) OpenImportDialog() { a.openImportDialog() }
 
-// LockVault is the menu entry point.
-func (a *App) LockVault() { a.lock() }
-
 // ConnectFromMenu is the menu entry point.
 func (a *App) ConnectFromMenu() { a.connect() }
 
@@ -191,11 +173,7 @@ func (a *App) Notify(title, body string) {
 
 func (a *App) attach(v *vault.Vault) {
 	a.svc = app.New(v, a.dataDir, a.helper, a)
-	a.unlocked = true
-	a.creating = false
-	a.password = ""
-	a.confirm = ""
-	a.unlockError = ""
+	a.startupError = ""
 	a.settingsLoaded = false
 	a.loadSettings()
 	a.autostartInstalled = autostart.Supported() && autostart.Installed()
@@ -207,75 +185,6 @@ func (a *App) attach(v *vault.Vault) {
 	if a.autoConnectFlag || a.svc.Settings().AutoConnect {
 		a.pendingAutoConnect = true
 	}
-}
-
-func (a *App) submitUnlock() {
-	a.unlockError = ""
-	pass := a.password
-	if a.creating {
-		if len(pass) < 8 {
-			a.unlockError = "Use at least 8 characters for the master password."
-			return
-		}
-		if pass != a.confirm {
-			a.unlockError = "The two passwords do not match."
-			return
-		}
-		v, err := vault.Create(a.vaultPath, pass)
-		if err != nil {
-			a.unlockError = err.Error()
-			return
-		}
-		a.rememberPassword(pass)
-		a.attach(v)
-		a.setToast("Vault created. Import a .ovpn profile to begin.")
-		a.tab = 1
-		return
-	}
-	v, err := vault.Open(a.vaultPath, pass)
-	if err != nil {
-		a.unlockError = err.Error()
-		return
-	}
-	a.rememberPassword(pass)
-	a.attach(v)
-}
-
-// rememberPassword keeps the master password in the system credential store
-// when the user asked for it, so the next launch opens without a prompt.
-func (a *App) rememberPassword(pass string) {
-	if !vault.RememberSupported() {
-		return
-	}
-	if a.remember {
-		_ = vault.SaveRemembered(a.vaultPath, pass)
-		return
-	}
-	_ = vault.ClearRemembered(a.vaultPath)
-}
-
-// ForgetRemembered stops opening the vault without a password.
-func (a *App) ForgetRemembered() {
-	if err := vault.ClearRemembered(a.vaultPath); err != nil {
-		a.setToast(err.Error())
-		return
-	}
-	a.remember = false
-	a.setToast("Saved password removed. The next launch asks for it.")
-}
-
-func (a *App) lock() {
-	if a.svc != nil {
-		a.svc.Close()
-		a.svc = nil
-	}
-	a.unlocked = false
-	a.creating = false
-	a.password = ""
-	a.confirm = ""
-	a.unlockError = ""
-	a.settingsLoaded = false
-	a.tab = 0
 }
 
 func (a *App) setToast(msg string) {
@@ -427,7 +336,7 @@ func (a *App) saveCredentials() {
 		a.setToast(err.Error())
 		return
 	}
-	a.setToast("Credentials saved in the encrypted vault.")
+	a.setToast("Credentials saved.")
 }
 
 func (a *App) deleteProfile(id, name string) {
@@ -456,7 +365,6 @@ func (a *App) loadSettings() {
 	a.autoIP = s.AutoCheckIP
 	a.killSwitch = s.KillSwitch && runtime.GOOS == "linux"
 	a.lanBypass = s.LanBypass
-	a.minimizeTray = s.MinimizeToTray
 	a.autoConnect = s.AutoConnect
 	a.autoPortalDetect = s.AutoPortalDetect
 	a.portalProbeURL = s.PortalProbeURL
@@ -521,7 +429,6 @@ func (a *App) saveSettings() {
 		SplitTunnel:       settings.SplitOff,
 		SplitTunnelCIDRs:  strings.TrimSpace(a.splitCIDRs),
 		LanBypass:         a.lanBypass,
-		MinimizeToTray:    a.minimizeTray,
 		AutoConnect:       a.autoConnect,
 		AutoPortalDetect:  a.autoPortalDetect,
 		PortalProbeURL:    strings.TrimSpace(a.portalProbeURL),
@@ -742,21 +649,45 @@ func (a *App) removeAutostart() {
 // the window must quit rather than hide and strand the user.
 func (a *App) SetTrayAvailable(v bool) { a.trayAvailable = v }
 
-// ShouldHideOnClose decides whether closing the window keeps the app in the
-// tray. A real quit (menu/tray/OS session end) always closes.
-func (a *App) ShouldHideOnClose() bool {
-	if a.forceQuit.Load() || !a.trayAvailable || a.svc == nil {
-		return false
-	}
-	return a.svc.Settings().MinimizeToTray
+// TrayStatus is the small part of the app state the tray menu shows.
+type TrayStatus struct {
+	State           model.VPNState
+	ProfileName     string
+	PausedForPortal bool
 }
 
-// ShowWindow brings the hidden window back.
-func (a *App) ShowWindow() {
-	if a.win != nil {
-		a.win.Show()
-		a.win.Focus()
+// TrayStatus returns a thread-safe snapshot for the tray menu and tooltip.
+func (a *App) TrayStatus() TrayStatus {
+	a.svcMu.RLock()
+	svc := a.svc
+	a.svcMu.RUnlock()
+	if svc == nil {
+		return TrayStatus{State: model.StateDisconnected}
 	}
+	snap := svc.Snapshot()
+	return TrayStatus{
+		State:           snap.State,
+		ProfileName:     snap.ProfileName,
+		PausedForPortal: snap.PausedForPortal,
+	}
+}
+
+// ShouldHideOnClose decides whether closing or minimizing the window keeps the
+// app in the tray. A real quit (menu/tray/OS session end) always closes.
+func (a *App) ShouldHideOnClose() bool {
+	return !a.forceQuit.Load() && a.trayAvailable && a.svc != nil
+}
+
+// ShowWindow brings the hidden or minimized window back to the front.
+func (a *App) ShowWindow() {
+	if a.win == nil {
+		return
+	}
+	if a.win.IsMinimized() {
+		a.win.Restore()
+	}
+	a.win.Show()
+	a.win.Focus()
 }
 
 // HideWindow hides the window while the tray keeps the app alive.
@@ -769,8 +700,21 @@ func (a *App) HideWindow() {
 // ForceQuit allows the close handler to proceed during a real quit.
 func (a *App) ForceQuit() { a.forceQuit.Store(true) }
 
+// Shutdown closes the service, stops any active session and zeros the
+// in-memory data key.
+func (a *App) Shutdown() {
+	a.svcMu.Lock()
+	svc := a.svc
+	a.svc = nil
+	a.svcMu.Unlock()
+	if svc != nil {
+		svc.Close()
+	}
+}
+
 // Quit exits immediately without trapping the user in the tray.
 func (a *App) Quit() {
+	a.Shutdown()
 	a.forceQuit.Store(true)
 	mygo.App.Exit(0)
 }

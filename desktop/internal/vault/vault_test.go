@@ -142,3 +142,47 @@ func TestVaultRejectsShortPassword(t *testing.T) {
 		t.Fatal("expected a short-password error")
 	}
 }
+
+func TestOpenOrCreateReusesLocalStore(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	v, err := OpenOrCreate(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := v.AddProfile(testProfile("p1")); err != nil {
+		t.Fatal(err)
+	}
+	v.Lock()
+
+	reopened, err := OpenOrCreate(path)
+	if err != nil {
+		t.Fatalf("reopen: %v", err)
+	}
+	profiles, err := reopened.Profiles()
+	if err != nil || len(profiles) != 1 || profiles[0].ID != "p1" {
+		t.Fatalf("profiles = %+v, err = %v", profiles, err)
+	}
+}
+
+func TestOpenOrCreateBacksUpPasswordVault(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vault.ovpnx")
+	if _, err := Create(path, "old-master-password"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := OpenOrCreate(path); err != nil {
+		t.Fatalf("OpenOrCreate: %v", err)
+	}
+	backups, err := filepath.Glob(path + ".locked-backup-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups = %v, err = %v", backups, err)
+	}
+	if _, err := Open(backups[0], "old-master-password"); err != nil {
+		t.Fatalf("backup did not preserve the old vault: %v", err)
+	}
+	// The fresh store opens automatically on the next launch.
+	if _, err := OpenOrCreate(path); err != nil {
+		t.Fatalf("reopen fresh store: %v", err)
+	}
+}

@@ -6,7 +6,7 @@ client in [`../android`](../android): the same import, trust, DNS, MTU,
 compression/cipher, split-tunnel and logging policies, adapted to a desktop
 where OpenVPN runs as a privileged system process.
 
-> **Status: 1.0.0 release candidate.** The GUI, encrypted vault, privileged
+> **Status: 1.0.0 release candidate.** The GUI, local encrypted store, privileged
 > helper, management integration, DNS fail-closed policy, kill switch,
 > one-click helper install, signed updates and packaging are implemented. A
 > real tunnel has been verified end-to-end on Linux against a local OpenVPN 2.7
@@ -22,10 +22,10 @@ where OpenVPN runs as a privileged system process.
 
 | Area | Desktop client |
 |---|---|
-| Profiles | Import `.ovpn` with inline or companion `ca`/`cert`/`key`/`tls-auth`/`tls-crypt` files; the companion files are inlined and the profile is stored encrypted. |
+| Profiles | Import `.ovpn` with inline or companion `ca`/`cert`/`key`/`tls-auth`/`tls-crypt` files; the companion files are inlined and the profile is stored locally. |
 | Trust | A CA certificate or legacy `tls-remote` is **required**. `remote-cert-tls server` is enforced. A `peer-fingerprint`-only profile is refused. Same-name CA changes are flagged. |
-| Credentials | Username/password, private-key password, and static-challenge response. The static-challenge response is used for one connection and never written to the vault. |
-| Storage | One password-encrypted vault: Argon2id key derivation + AES-256-GCM, atomic writes, `0600` file in a `0700` directory. Profiles, credentials and settings are all inside the ciphertext. |
+| Credentials | Username/password, private-key password, and static-challenge response. The static-challenge response is used for one connection and never saved. |
+| Storage | Local data store opened automatically with a per-user random key held by the OS credential store (DPAPI on Windows, libsecret on Linux) or a private `0600` key file fallback. Profiles, credentials and settings live in an AES-256-GCM file with atomic writes, `0600` file permissions and a `0700` directory. No master password prompt or lock screen. |
 | Connection | System OpenVPN 2.7+ (`openvpn`), controlled over its management interface with state, byte counters, logs and bounded automatic reconnects. |
 | DNS | Fail-closed: if the server pushes no usable resolver and **Require tunnel DNS** is on, the connection is stopped. Optional validated IPv4/IPv6 fallback resolvers. Applied through `resolvectl`, `resolvconf` or `/etc/resolv.conf`. |
 | MTU | Automatic or 1500 / 1400 / 1280, with `pull-filter ignore tun-mtu` so the server cannot override it. |
@@ -34,7 +34,7 @@ where OpenVPN runs as a privileged system process.
 | Split tunneling | **Per-app** include/exclude on Linux (cgroup v2 + nftables marks + policy routing), plus route-based include/exclude networks and optional LAN bypass. New processes are moved into the rule by a one-second monitor; explicit leak/DNS warnings are shown. |
 | Kill switch | **Linux only:** opt-in nftables output policy that allows only loopback, the tunnel, DHCP, IPv6 neighbour discovery and the VPN server. A recovery command removes a stale table. |
 | Captive portal | Explicit connectivity probe (204 = internet, redirect/200 = portal); **Pause VPN and sign in**, opens a validated http(s) sign-in page, then **I signed in — reconnect** checks the network and reconnects. The tunnel is never shown as protected while paused. |
-| Tray and startup | System tray with Show/Connect/Disconnect/Quit, optional minimize-to-tray, start-at-login on Linux (XDG), Windows (Run key) and macOS (LaunchAgent), and auto-connect after the vault is unlocked (the master password is never stored). |
+| Tray and startup | System tray with dynamic status and Show/Connect/Disconnect/Check Public IP/Quit; closing or minimizing hides the window to the tray and left-clicking the icon restores it; start-at-login on Linux (XDG), Windows (Run key) and macOS (LaunchAgent), and optional connect automatically when the app starts. |
 | Windows/macOS | Privileged helper **service**: Windows `OpenVPNDesktopHelper` (LocalSystem) and a macOS launchd daemon; token-authenticated loopback jobs, shared sanitization, OpenVPN management and log streaming. The helper is bundled with each installer and installed from the GUI with one administrator prompt. Windows DNS uses TAP + `--block-outside-dns`; macOS DNS uses `networksetup`. |
 | Privacy | No analytics, crash reporter, account or backend. The only network request besides the VPN is the optional public-IP check (`https://api.ipify.org` by default). |
 | Logs | In-memory 500-line ring buffer, credential/key lines redacted, copy/clear from the UI. Nothing is written to disk. |
@@ -59,8 +59,11 @@ where OpenVPN runs as a privileged system process.
 - **Always-on/lockdown** is an Android platform feature. The desktop offers an
   explicit nftables kill switch instead; when it is off, the app does not claim
   system-wide protection.
-- **Vault unlock** uses a master password (no desktop hardware Keystore
-  equivalent is assumed); there is no biometric unlock.
+- **Storage** opens automatically per user: there is no master password,
+  vault screen or recovery key. Profiles, credentials and settings live in one
+  AES-256-GCM file encrypted with a random key protected by DPAPI (Windows),
+  libsecret (Linux when available) or a private `0600` key file. An unreadable
+  legacy password-protected file is backed up and replaced on first launch.
 - **Captive portals** use an explicit HTTP connectivity probe rather than an
   OS connectivity API. The app can pause the tunnel, open the portal's
   validated http(s) URL, and reconnect after a successful check. There is no
@@ -133,12 +136,12 @@ Release flow, signing secrets and the platform verification checklist:
 with free [SignPath Foundation signing](docs/signpath.md); the
 [`code signing policy`](../CODE_SIGNING.md) lists what would be signed.
 
-The packages contain the GUI **and** the platform helper. On first connect,
-open **Settings → Privileged helper** and press **Install privileged helper**.
-The app asks for administrator approval once, installs the helper in a
-privileged location and rechecks it without restarting. The helper writes its
-version next to the installed binary; after an app update, Settings shows
-**Update privileged helper** if the service is stale.
+The packages contain the GUI **and** the platform helper. The first **Connect**
+(or **Settings → Privileged helper → Install privileged helper**) asks for
+administrator approval once, installs the helper in a privileged location and
+rechecks it without restarting. The helper writes its version next to the
+installed binary; after an app update, Settings shows **Update privileged
+helper** if the service is stale.
 
 - **Linux:** the `.deb`/`.rpm` place the root-owned helper in
   `/opt/openvpn-desktop/`; the GUI uses `pkexec` to install a polkit action.
@@ -173,19 +176,19 @@ Run the app:
 ./build/linux-amd64/openvpn-desktop
 ```
 
-On first launch, choose a master password. Then import a `.ovpn` profile (and
-its certificate/key files, if it references them) from **Profiles → Import
-.ovpn**, enter credentials if the profile needs them, and press **Connect**.
+Open the app and import a `.ovpn` profile (and its certificate/key files, if it
+references them) from **Profiles → Import .ovpn**, enter credentials if the
+profile needs them, and press **Connect**. There is no master password prompt:
+the app opens straight to its main window.
 
 For unattended launch, use `--autoconnect` (or
 `OPENVPN_DESKTOP_AUTOCONNECT=1`) and **Install start at login** in Settings
-(Linux XDG, Windows Run key, macOS LaunchAgent). The app opens locked; the
-tunnel connects only after you unlock it. The master password is never stored.
+(Linux XDG, Windows Run key, macOS LaunchAgent).
 
 Data lives in `$XDG_CONFIG_HOME/openvpn-desktop` (normally
-`~/.config/openvpn-desktop`). `OPENVPN_DESKTOP_DATA_DIR` overrides it.
-`OPENVPN_DESKTOP_PASSPHRASE` auto-unlocks an existing vault for automated
-runs; do not use it on a shared machine.
+`~/.config/openvpn-desktop`) on Linux, `%APPDATA%\openvpn-desktop` on Windows,
+or `~/Library/Application Support/openvpn-desktop` on macOS.
+`OPENVPN_DESKTOP_DATA_DIR` overrides it.
 
 ---
 
@@ -193,7 +196,7 @@ runs; do not use it on a shared machine.
 
 ```bash
 cd desktop
-go test ./...                # 102 test functions across 15 packages
+go test ./...                # all packages and unit tests
 go vet ./...
 go build ./...
 go tool mygo build
@@ -241,8 +244,7 @@ public-IP lookup; **Check network** performs the captive-portal probe.
 
 Import, select, edit credentials and delete profiles. Warnings from import
 (legacy ciphers, ignored peer-fingerprint, CA change, removed script directives)
-are shown on the profile card. The master password encrypts everything; deleting
-a profile also deletes its credentials.
+are shown on the profile card. Deleting a profile also deletes its credentials.
 
 ### Logs
 
@@ -256,15 +258,21 @@ DNS fail-closed and fallback resolvers; MTU; compression; cipher policy;
 nftables kill switch; automatic public-IP check and URL; theme; route-based split
 tunneling and LAN bypass; per-app include/exclude with a running-application
 picker and manual paths; captive-portal probe URL and auto-detect; start at
-login, auto-connect after unlock, minimize-to-tray; helper status; vault
-location/fingerprint; lock vault.
+login, auto-connect on launch; helper status; data folder. Closing or minimizing
+the window keeps the app running in the system tray.
 
 ### Menus and notifications
 
-- **File → Import Profile…** (`Ctrl+O`), **Lock Vault** (`Ctrl+L`), **Quit**.
+- **File → Import Profile…** (`Ctrl+O`), **Quit** (`Ctrl+Q`).
 - **Connection → Connect** (`Ctrl+Shift+C`), **Disconnect**
-  (`Ctrl+Shift+D`), **Check Public IP**.
-- Desktop notifications on connect, disconnect and failure.
+  (`Ctrl+Shift+D`), **Check Public IP**. Disconnect stops the tunnel and keeps
+  the app open on the home screen.
+- Desktop notifications on connect, disconnect and failure (clicking one shows
+  the window).
+- System tray: clicking the icon reopens the window; right-click shows the
+  current status, Show Window, Connect or Disconnect, Check Public IP and Quit.
+  Closing or minimizing the main window hides it to the tray instead of
+  quitting; use **File → Quit**, `Ctrl+Q` or the tray **Quit** item to exit.
 
 ---
 
@@ -278,6 +286,11 @@ location/fingerprint; lock vault.
   route-up/down scripts, `auth-nocache`, credentials path) itself.
 - The helper resolves binaries only from fixed root-owned locations and runs
   them with a minimal environment; it never uses a user `PATH`.
+- Profiles, credentials and settings are stored in one AES-256-GCM file. The
+  random data key is protected per user by DPAPI (Windows), libsecret (Linux)
+  or a private `0600` key-file fallback; Windows data/key files use explicit
+  user + SYSTEM ACLs and the in-memory key is zeroed when the app quits. There
+  is no master password or vault screen.
 - Credentials are written to `0600` files for the life of a connection,
   overwritten with zeroes and removed when it ends; `--auth-nocache` keeps
   OpenVPN from caching them.
@@ -305,7 +318,8 @@ Full threat model, cryptographic details, limitations and reporting:
 | Per-app split will not start | It needs Linux cgroup v2 (`/sys/fs/cgroup/cgroup.controllers`), `nft`, `ip`, a non-VPN default route and the privileged helper. The connection is aborted rather than silently ignoring the setting. |
 | A newly started app uses the wrong path for a moment | The monitor scans once per second; there is a short window. Select the real executable (`/proc/PID/exe`), not a wrapper script. |
 | Tray icon does not appear | The desktop needs a StatusNotifier/AppIndicator host. The app logs `tray icon unavailable` and does not hide the window on close in that case. |
-| Start at login opens but does not connect | The vault is intentionally locked at login. Unlock it; **Connect automatically after the vault is unlocked** then connects. The master password is not stored. |
+| Window disappeared after closing or minimizing | The app is still running in the system tray. Left-click the tray icon to restore it, or right-click for Connect, Disconnect and Quit. |
+| Start at login opens but does not connect | Enable **Connect automatically when the app starts** in Settings, or use `--autoconnect`. |
 | Captive portal still detected after signing in | Press **I signed in — reconnect**; it probes the network and only reconnects after a 204. Change the probe URL in Settings if the network blocks the default endpoint. |
 | Connection stops with a DNS message | The server pushed no usable resolver and **Require tunnel DNS** is on. Add a fallback resolver in Settings or use a profile that pushes DNS. This is fail-closed by design. |
 | Large downloads stall | Lower the MTU (Settings → 1400 or 1280). |
@@ -323,7 +337,7 @@ desktop/
   main.go                     window, menus, data dir, helper discovery
   cmd/openvpn-desktop-helper  privileged helper entry point
   internal/app                service: sessions, retry, logs, importer, public IP
-  internal/appui              MyGo native UI (unlock, Home, Profiles, Logs, Settings)
+  internal/appui              MyGo native UI (Home, Profiles, Logs, Settings)
   internal/ovpn               process/session runner + management protocol client
   internal/helper             root-side sanitizer, DNS script, kill switch
   internal/profile            import/trust/cipher/compression/MTU/split policies
@@ -335,7 +349,7 @@ desktop/
   internal/winhelper          Windows service install/run
   internal/security           log redaction
   internal/settings           validated preferences
-  internal/vault              Argon2id + AES-256-GCM vault
+  internal/vault              automatically opened local encrypted data store
   scripts/                    install/uninstall helper, live tunnel test
   docs/                       architecture, testing, parity, windows-macos
 ```

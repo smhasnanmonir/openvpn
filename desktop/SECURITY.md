@@ -26,7 +26,7 @@ Adversaries considered:
    the helper entry point.
 3. **A network attacker** between the client and the VPN server.
 4. **A malicious VPN server** that pushes routes, DNS, compression or ciphers.
-5. **A stolen disk or backup** containing the vault.
+5. **A stolen disk or backup** containing the local data store.
 6. **A local process that can read the user's memory or files** (same-user
    malware). This is out of scope for any desktop app without OS sandboxing.
 
@@ -97,24 +97,29 @@ The helper's option blacklist is broad but OpenVPN has many options; a future
 OpenVPN option that executes code would need to be added to the blacklist. This
 is why polkit/sudo (with authentication) is preferred over setuid.
 
-## Vault
+## Local data store
 
-- One file: `$XDG_CONFIG_HOME/openvpn-desktop/vault.ovpnx`.
-- Master password → **Argon2id** (`time=3`, `memory=64 MiB`, `threads=4`,
-  `keyLen=32`) → **AES-256-GCM** with a random 16-byte salt and a random
-  12-byte nonce per save.
-- Format: `OVPNDESK` magic, version byte, salt, nonce, ciphertext, with the
-  magic/version as associated data. A wrong password or tampered ciphertext
-  fails authentication.
+- One file: `$XDG_CONFIG_HOME/openvpn-desktop/vault.ovpnx` (the name is kept
+  for compatibility; the app has no master password, lock screen or recovery key).
+- The file is encrypted with **AES-256-GCM** using a random 32-byte data key.
+  The key is stored per user in the OS credential store — DPAPI on Windows,
+  libsecret through `secret-tool` on Linux when available — or in a private
+  `0600` key file fallback next to the data file.
+- Format: `OVPNDESK` magic, version byte, salts, wrapped keys, nonce and
+  ciphertext, with domain-separated associated data. Tampered ciphertext fails
+  authentication.
 - Atomic write: temp file in the same directory, `chmod 0600`, `fsync`, rename,
-  directory `fsync`. The directory is `0700`.
-- The vault holds profiles, credentials and settings together. There is no
+  directory `fsync`. The directory is `0700`. On Windows the directory gets an
+  explicit inheritable DACL for the signed-in user and SYSTEM; legacy files
+  with a broken (empty) DACL are repaired before use.
+- The store holds profiles, credentials and settings together. There is no
   plaintext settings file.
-- **No recovery.** Losing the password loses the profiles and credentials. This
-  is intentional; do not weaken it with an escrow.
-- The key is held in process memory while unlocked. Go cannot guarantee that the
+- If an older password-protected data file cannot be opened automatically, it
+  is renamed to `vault.ovpnx.locked-backup-<timestamp>` and a fresh store is
+  created, so the old ciphertext is never destroyed.
+- The key is held in process memory while running. Go cannot guarantee that the
   key or plaintext is never copied by the garbage collector or swapped; use disk
-  encryption and lock the vault when not in use.
+  encryption for at-rest protection.
 
 ## Credentials and logs
 
@@ -123,7 +128,7 @@ is why polkit/sudo (with authentication) is preferred over setuid.
   directory. On exit the files are overwritten with zeroes and removed.
 - `--auth-nocache` prevents OpenVPN from caching credentials.
 - The static-challenge response is used for one connection and is **not**
-  persisted in the vault.
+  persisted.
 - Log lines containing `password`, `passphrase`, `private key`,
   `begin certificate`, `auth-token`, `session token`, `auth-user-pass`,
   `proxy-password`, `tls-auth`, `tls-crypt`, `static challenge` or
@@ -329,30 +334,27 @@ optional requests exist besides the VPN:
   redirect is the portal signal), and is disabled by clearing/disable the
   setting.
 
-Start at login writes an XDG autostart entry only. By default the app opens
-locked and `--autoconnect` connects only after the user unlocks the vault.
+Start at login writes an XDG autostart entry only. The app opens to its main
+window automatically; `--autoconnect` (or "Connect automatically when the app
+starts") connects the selected profile without a prompt.
 
-The unlock screen offers **Remember on this device**, which is checked by
-default and can be unticked; `--autoconnect` then needs no prompt. It stores the
-master password in the system credential store: DPAPI (bound to the Windows
-user) on Windows, the login keyring through `secret-tool` on Linux. Nothing is
-stored in plaintext, and **Forget saved password** in Settings removes it.
-macOS has no storing path: the keychain tool only accepts a password as an
-argument, which would expose it in the process list.
+The local data key is kept in the system credential store: DPAPI (bound to the
+Windows user) on Windows, the login keyring through `secret-tool` on Linux.
+macOS and Linux without `secret-tool` fall back to a `0600` key file next to the
+data file. Nothing is stored in plaintext beyond that private key file.
 
-Understand the tradeoff: a remembered password protects against a stolen disk or
-backup, not against malware or another process running as the same user. Do not
-extend this to a plaintext file, an exported key or a build-time default.
+Understand the tradeoff: this protects a copied data file against another
+account, not against malware or another process running as the same user. Do not
+export the key or add a build-time default.
 
 ## Limitations
 
 - No independent penetration test or third-party audit yet.
-- The master-password vault is not hardware-backed; a compromised user session
-  can read the decrypted vault from process memory. With **Remember on this
-  device** enabled, it can also recover the master password from the credential
-  store, so the vault is only as strong as the user account.
+- The local store is not hardware-backed; a compromised user session can read
+  the decrypted data from process memory or recover the auto-generated key from
+  the credential store, so it is only as strong as the user account.
 - Go's GC may copy key material; the client zeroes credential files and the
-  in-memory key on lock, but cannot guarantee no copies in swap/core dumps.
+  in-memory key on shutdown, but cannot guarantee no copies in swap/core dumps.
 - DNS application depends on the host's resolver manager. In a container,
   network namespace or unusual distribution, fail-closed may stop a connection
   that would otherwise work; that is intentional and the error explains it.
@@ -364,15 +366,15 @@ extend this to a plaintext file, an exported key or a build-time default.
   service rather than per tunnel.
 - Captive-portal detection is heuristic (a probe response); a portal that
   proxies traffic without redirecting or returning a page can be missed.
-- Start-at-login opens the app locked; it cannot connect before the vault is
-  unlocked. There is no boot-time headless unlock.
+- Start-at-login opens the app on the desktop session; there is no boot-time
+  headless connect before the user signs in.
 - The option blacklist is not a formal OpenVPN sandbox; see the residual trust
   note above.
 
 ## Verification evidence
 
 - Unit tests cover trust, imports, sanitization, DNS decisions, cipher/
-  compression/MTU transforms, the vault, management parsing, retry policy, the
+  compression/MTU transforms, the local store, management parsing, retry policy, the
   helper's rule generation and the UI's viewport layout.
 - A live tunnel test against a local OpenVPN 2.7 server verifies TLS 1.3,
   certificate authentication, `CONNECTED`, tunnel IP `10.8.0.2`, ping through

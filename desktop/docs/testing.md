@@ -272,13 +272,15 @@ Run on a real desktop with a real provider (or the local live-test server):
       browser, sign in, press **I signed in — reconnect**; verify the tunnel
       stays down while paused and reconnects only after a 204.
 - [ ] Portal URL safety: a `javascript:`/`file:` Location is not opened.
-- [ ] Tray: enable minimize-to-tray, close the window, verify the app stays in
-      the tray; Show/Connect/Disconnect/Quit work; without a tray host the
-      window closes normally instead of disappearing.
-- [ ] Start at login: install, log out/in, verify the app opens locked; enable
-      auto-connect, unlock, verify the selected profile connects. Remove the
-      entry and verify it no longer starts.
-- [ ] Lock vault; verify the UI returns to unlock and connections stop.
+- [ ] Tray: close the window and minimize it separately; verify the app stays
+      running in the tray and left-click restores the window; status,
+      Show/Connect/Disconnect/Check Public IP/Quit work; without a tray host
+      the window closes normally instead of disappearing.
+- [ ] Disconnect: verify the app stays open, returns to Not connected, and
+      does not crash or quit.
+- [ ] Start at login: install, log out/in, verify the app opens directly to
+      Home; enable auto-connect, verify the selected profile connects. Remove
+      the entry and verify it no longer starts.
 - [ ] Delete a profile; verify its credentials are gone.
 - [ ] Copy logs; verify credential/key lines are redacted.
 - [ ] Light/dark/system theme; window resize; min size.

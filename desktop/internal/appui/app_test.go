@@ -5,7 +5,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -31,37 +30,36 @@ func writeProfile(t *testing.T, dir string) string {
 	return path
 }
 
-func TestUnlockViewRenders(t *testing.T) {
+func TestAppStartsWithoutPasswordPrompt(t *testing.T) {
 	dir := t.TempDir()
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
-	tt := ui.NewTester(a.View, 1000, 700)
-	if !tt.HasText("OpenVPN Desktop") {
-		t.Fatalf("title missing; texts: %v", tt.Texts())
+	if a.svc == nil {
+		t.Fatalf("app did not open its local data: %q", a.startupError)
 	}
-	if !tt.HasText("Create vault") {
-		t.Fatalf("create-vault button missing; texts: %v", tt.Texts())
+	tt := ui.NewTester(a.View, 1000, 700)
+	tt.Frame()
+	if !tt.HasText("Connection") {
+		t.Fatalf("main view missing; texts: %v", tt.Texts())
+	}
+	for _, forbidden := range []string{"Master password", "Unlock vault", "Create vault", "recovery key"} {
+		if tt.HasText(forbidden) {
+			t.Fatalf("unexpected vault UI %q; texts: %v", forbidden, tt.Texts())
+		}
 	}
 }
 
-func TestCreateVaultThroughViewAndShowTabs(t *testing.T) {
+func TestAppLaunchesAndShowsTabs(t *testing.T) {
 	dir := t.TempDir()
 	a := New(filepath.Join(dir, "vault.ovpnx"), dir, ovpn.HelperInfo{})
-	tt := ui.NewTester(a.View, 1100, 780)
-	if err := tt.Click("Master password"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("test-password-123")
-	if err := tt.Click("Confirm master password"); err != nil {
-		t.Fatal(err)
-	}
-	tt.Type("test-password-123")
-	if err := tt.Click("Create vault"); err != nil {
-		t.Fatal(err)
-	}
 	if a.svc == nil {
-		t.Fatalf("vault was not created; error=%q texts=%v", a.unlockError, tt.Texts())
+		t.Fatalf("app did not open: %q", a.startupError)
 	}
-	if !tt.HasText("Profiles") || !tt.HasText("No profiles yet.") {
+	tt := ui.NewTester(a.View, 1100, 780)
+	if err := tt.Click("Profiles"); err != nil {
+		t.Fatal(err)
+	}
+	tt.Frame()
+	if !tt.HasText("No profiles yet.") {
 		t.Fatalf("profiles tab not shown; texts: %v", tt.Texts())
 	}
 
@@ -85,6 +83,9 @@ func TestCreateVaultThroughViewAndShowTabs(t *testing.T) {
 	if runtime.GOOS == "linux" && !tt.HasText("Kill switch (nftables)") {
 		t.Fatalf("kill-switch setting missing; texts: %v", tt.Texts())
 	}
+	if tt.HasText("Lock vault") || tt.HasText("Vault and data") {
+		t.Fatalf("vault controls should be gone; texts: %v", tt.Texts())
+	}
 
 	if err := tt.Click("Home"); err != nil {
 		t.Fatal(err)
@@ -95,32 +96,39 @@ func TestCreateVaultThroughViewAndShowTabs(t *testing.T) {
 	}
 }
 
-func TestUnlockWrongPassword(t *testing.T) {
+func TestExistingPasswordVaultIsBackedUpAndReplaced(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	if _, err := vault.Create(path, "the-right-password"); err != nil {
+	if _, err := vault.Create(path, "old-master-password"); err != nil {
 		t.Fatal(err)
 	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.password = "the-wrong-password"
-	a.submitUnlock()
-	if a.svc != nil {
-		t.Fatal("a wrong password unlocked the vault")
+	if a.svc == nil {
+		t.Fatalf("app did not create a fresh local store: %q", a.startupError)
 	}
-	if !strings.Contains(a.unlockError, "wrong master password") {
-		t.Fatalf("unlock error = %q", a.unlockError)
+	backups, err := filepath.Glob(path + ".locked-backup-*")
+	if err != nil || len(backups) != 1 {
+		t.Fatalf("backups = %v, err = %v", backups, err)
 	}
+	if _, err := vault.Open(backups[0], "old-master-password"); err != nil {
+		t.Fatalf("old data file was not preserved: %v", err)
+	}
+	// A second launch reopens the new store without prompting.
+	a2 := New(path, dir, ovpn.HelperInfo{})
+	if a2.svc == nil {
+		t.Fatalf("second launch did not reopen: %q", a2.startupError)
+	}
+	a2.svc.Close()
+	a.svc.Close()
 }
 
 func TestRuntimeWarningsRendered(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	v, err := vault.Create(path, "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	out := a.svc.ImportFiles([]string{writeProfile(t, dir)})
 	if len(out) != 1 || !out[0].OK() {
 		t.Fatalf("import = %+v", out)

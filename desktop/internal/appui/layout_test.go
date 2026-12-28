@@ -8,7 +8,6 @@ import (
 	"github.com/egoist/mygo/ui"
 
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
-	"github.com/smhasnanmonir/openvpn/desktop/internal/vault"
 )
 
 // TestContentIsInsideTheViewport catches the Flexbox trap where Fill() on a
@@ -17,12 +16,11 @@ import (
 func TestContentIsInsideTheViewport(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	v, err := vault.Create(path, "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
+	t.Cleanup(a.svc.Close)
 	out := a.svc.ImportFiles([]string{writeProfile(t, dir)})
 	if len(out) != 1 || !out[0].OK() {
 		t.Fatalf("import = %+v", out)

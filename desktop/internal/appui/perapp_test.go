@@ -9,7 +9,6 @@ import (
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/perapp"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/settings"
-	"github.com/smhasnanmonir/openvpn/desktop/internal/vault"
 )
 
 func TestPerAppSelectionSaves(t *testing.T) {
@@ -18,12 +17,10 @@ func TestPerAppSelectionSaves(t *testing.T) {
 	}
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	v, err := vault.Create(path, "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	t.Cleanup(a.svc.Close)
 
 	exe, err := os.Executable()
@@ -65,12 +62,10 @@ func TestPerAppSelectionSaves(t *testing.T) {
 func TestPerAppAddPathValidation(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "vault.ovpnx")
-	v, err := vault.Create(path, "test-password-123")
-	if err != nil {
-		t.Fatal(err)
-	}
 	a := New(path, dir, ovpn.HelperInfo{})
-	a.attach(v)
+	if a.svc == nil {
+		t.Fatalf("app did not open: %q", a.startupError)
+	}
 	t.Cleanup(a.svc.Close)
 
 	a.perAppManual = "relative/path"

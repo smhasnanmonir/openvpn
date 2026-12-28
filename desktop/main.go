@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/egoist/mygo"
 	"github.com/egoist/mygo/plugins/updater"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/smhasnanmonir/openvpn/desktop/internal/app"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/appui"
+	"github.com/smhasnanmonir/openvpn/desktop/internal/model"
 	"github.com/smhasnanmonir/openvpn/desktop/internal/ovpn"
 )
 
@@ -32,7 +34,7 @@ func main() {
 	// argument this app does not know (for example macOS's old -psn_… token).
 	flags := flag.NewFlagSet("openvpn-desktop", flag.ContinueOnError)
 	flags.SetOutput(io.Discard)
-	autoConnectFlag := flags.Bool("autoconnect", false, "connect the selected profile after the vault is unlocked")
+	autoConnectFlag := flags.Bool("autoconnect", false, "connect the selected profile when the app starts")
 	_ = flags.Parse(os.Args[1:])
 	autoConnect := *autoConnectFlag || os.Getenv("OPENVPN_DESKTOP_AUTOCONNECT") == "1"
 
@@ -47,7 +49,11 @@ func main() {
 	a := appui.New(vaultPath, dataDir, helper, autoConnect)
 	a.SetPaths(executableDir(), resources)
 
-	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { a.ForceQuit() })
+	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) {
+		a.ForceQuit()
+		a.Shutdown()
+	})
+	mygo.App.OnNotificationClick(func(string) { a.ShowWindow() })
 
 	mygo.App.WhenReady(func() {
 		mygo.App.SetMenu(mygo.NewMenu([]*mygo.MenuItem{
@@ -55,9 +61,6 @@ func main() {
 			{Label: "File", Submenu: []*mygo.MenuItem{
 				{Label: "Import Profile…", Accelerator: "CmdOrCtrl+O", Click: func(*mygo.MenuItem, *mygo.Window) {
 					a.OpenImportDialog()
-				}},
-				{Label: "Lock Vault", Accelerator: "CmdOrCtrl+L", Click: func(*mygo.MenuItem, *mygo.Window) {
-					a.LockVault()
 				}},
 				mygo.Separator(),
 				updater.MenuItem(),
@@ -98,31 +101,100 @@ func main() {
 				a.HideWindow()
 			}
 		})
+		w.OnMinimize(func() {
+			if a.ShouldHideOnClose() {
+				a.HideWindow()
+			}
+		})
 
 		tray, err := mygo.NewTray(mygo.TrayOptions{
 			ID:      "openvpn-desktop",
 			Icon:    trayIcon(appIconPNG),
-			ToolTip: "OpenVPN Desktop",
-			Menu: mygo.NewMenu([]*mygo.MenuItem{
-				{Label: "Show Window", Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowWindow() }},
-				{Label: "Connect", Click: func(*mygo.MenuItem, *mygo.Window) { a.ConnectFromMenu() }},
-				{Label: "Disconnect", Click: func(*mygo.MenuItem, *mygo.Window) { a.DisconnectFromMenu() }},
-				mygo.Separator(),
-				{Label: "Check Public IP", Click: func(*mygo.MenuItem, *mygo.Window) { a.CheckPublicIPFromMenu() }},
-				mygo.Separator(),
-				{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.Quit() }},
-			}),
+			ToolTip: trayToolTip(a.TrayStatus()),
+			Menu:    trayMenu(a),
 		})
 		if err != nil {
 			log.Println("tray icon unavailable:", err)
 		} else {
 			a.SetTrayAvailable(true)
-			_ = tray
+			tray.OnClick(func() { a.ShowWindow() })
+			tray.SetMenu(trayMenu(a))
+			go func() {
+				ticker := time.NewTicker(500 * time.Millisecond)
+				defer ticker.Stop()
+				last := trayKey(a.TrayStatus())
+				for range ticker.C {
+					st := a.TrayStatus()
+					if key := trayKey(st); key != last {
+						last = key
+						tray.SetToolTip(trayToolTip(st))
+						tray.SetMenu(trayMenu(a))
+					}
+				}
+			}()
 		}
 	})
 	if err := mygo.App.Run(); err != nil {
 		log.Fatal(err)
 	}
+}
+
+func trayKey(st appui.TrayStatus) string {
+	paused := "0"
+	if st.PausedForPortal {
+		paused = "1"
+	}
+	return string(st.State) + "\x00" + st.ProfileName + "\x00" + paused
+}
+
+func trayToolTip(st appui.TrayStatus) string {
+	status := st.State.Label()
+	if st.PausedForPortal {
+		status = "Paused for portal sign-in"
+	}
+	text := "OpenVPN Desktop — " + status
+	if st.ProfileName != "" {
+		text += " (" + st.ProfileName + ")"
+	}
+	return text
+}
+
+func trayMenu(a *appui.App) *mygo.Menu {
+	st := a.TrayStatus()
+	status := st.State.Label()
+	if st.PausedForPortal {
+		status = "Paused for portal sign-in"
+	}
+	if st.ProfileName != "" {
+		status += " — " + st.ProfileName
+	}
+	var connection *mygo.MenuItem
+	if st.State.CanDisconnect() {
+		label := "Disconnect"
+		if st.State == model.StateDisconnecting {
+			label = "Disconnecting…"
+		}
+		connection = &mygo.MenuItem{
+			Label:    label,
+			Disabled: st.State == model.StateDisconnecting,
+			Click:    func(*mygo.MenuItem, *mygo.Window) { a.DisconnectFromMenu() },
+		}
+	} else {
+		connection = &mygo.MenuItem{
+			Label: "Connect",
+			Click: func(*mygo.MenuItem, *mygo.Window) { a.ConnectFromMenu() },
+		}
+	}
+	return mygo.NewMenu([]*mygo.MenuItem{
+		{Label: status, Disabled: true},
+		mygo.Separator(),
+		{Label: "Show Window", Click: func(*mygo.MenuItem, *mygo.Window) { a.ShowWindow() }},
+		connection,
+		mygo.Separator(),
+		{Label: "Check Public IP", Click: func(*mygo.MenuItem, *mygo.Window) { a.CheckPublicIPFromMenu() }},
+		mygo.Separator(),
+		{Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) { a.Quit() }},
+	})
 }
 
 func resolveDataDir() string {
