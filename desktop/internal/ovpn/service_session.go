@@ -29,9 +29,8 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 	}
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
-	// Service dial and job/token handshake (DH owns the D12 mutual-auth
-	// change; keep this block isolated).
-	conn, err := (&net.Dialer{Timeout: 10 * time.Second}).DialContext(ctx, "tcp", spec.Helper.ServiceAddr)
+	// Service dial with the mutual-auth handshake (D12).
+	conn, err := serviceproto.Dial(ctx, serviceproto.Config{Addr: spec.Helper.ServiceAddr, Token: spec.Helper.ServiceToken})
 	if err != nil {
 		return nil, fmt.Errorf("connect to the helper service: %w", err)
 	}

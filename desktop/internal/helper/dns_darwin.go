@@ -11,52 +11,175 @@ import (
 	"strings"
 )
 
-type macDNSState struct {
+// macDNSServiceState is the previous resolver configuration of one active
+// macOS network service.
+type macDNSServiceState struct {
 	Service       string   `json:"service"`
 	Servers       []string `json:"servers,omitempty"`
 	Search        []string `json:"search,omitempty"`
 	SearchChanged bool     `json:"searchChanged,omitempty"`
 }
 
+// macDNSState holds all services changed by a session. The legacy
+// single-service fields allow a state file written by an older version to be
+// restored after an upgrade.
+type macDNSState struct {
+	Services      []macDNSServiceState `json:"services,omitempty"`
+	Service       string               `json:"service,omitempty"`
+	Servers       []string             `json:"servers,omitempty"`
+	Search        []string             `json:"search,omitempty"`
+	SearchChanged bool                 `json:"searchChanged,omitempty"`
+}
+
+func (s macDNSState) serviceStates() []macDNSServiceState {
+	if len(s.Services) > 0 {
+		return s.Services
+	}
+	if s.Service != "" {
+		return []macDNSServiceState{{Service: s.Service, Servers: s.Servers, Search: s.Search, SearchChanged: s.SearchChanged}}
+	}
+	return nil
+}
+
 func macDNSStatePath(dev string) string {
 	return filepath.Join(StateDir, "dns-macos-"+sanitizeDev(dev)+".json")
 }
 
-// applyDNS configures the primary network service with networksetup. macOS
-// resolves DNS per service, not per utun link, so the resolvers apply to the
-// active physical service; domain search lists are set when the server pushes
-// them. The previous values are saved and restored on teardown.
+func writeFileExclusive(path string, data []byte, mode os.FileMode) error {
+	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = os.Remove(path)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(path)
+		return err
+	}
+	return nil
+}
+
+// macActiveServices returns every enabled network service that currently has
+// an IP address. Applying DNS to all of them avoids leaking through the
+// primary service when redirect-gateway changes the default route.
+func macActiveServices() ([]string, error) {
+	networksetup, err := findTrusted("networksetup")
+	if err != nil {
+		return nil, err
+	}
+	out, err := runTrustedOutput(networksetup, "-listallnetworkservices")
+	if err != nil {
+		return nil, err
+	}
+	var active []string
+	for _, raw := range strings.Split(out, "\n") {
+		line := strings.TrimSpace(raw)
+		if line == "" || strings.Contains(line, "denotes") || strings.HasPrefix(line, "*") {
+			continue
+		}
+		info, err := runTrustedOutput(networksetup, "-getinfo", line)
+		if err != nil {
+			continue
+		}
+		if serviceHasIP(info) {
+			active = append(active, line)
+		}
+	}
+	return active, nil
+}
+
+func serviceHasIP(info string) bool {
+	for _, raw := range strings.Split(info, "\n") {
+		line := strings.TrimSpace(raw)
+		lower := strings.ToLower(line)
+		if !strings.HasPrefix(lower, "ip address:") && !strings.HasPrefix(lower, "ipv6 ip address:") {
+			continue
+		}
+		parts := strings.SplitN(line, ":", 2)
+		if len(parts) != 2 {
+			continue
+		}
+		value := strings.TrimSpace(parts[1])
+		if value == "" || strings.EqualFold(value, "none") {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// applyDNS configures every active network service with networksetup. macOS
+// resolves DNS per service, not per utun link, so the resolvers apply to all
+// active services. The first original configuration seen for a session is
+// saved (O_EXCL) and restored on teardown; a persist-tun restart does not
+// overwrite the saved original.
 func applyDNS(dev string, servers, domains []string, full bool) error {
 	_ = full
-	service, err := macServiceForDevice(dev)
+	services, err := macActiveServices()
 	if err != nil {
 		return err
 	}
-	oldServers, err := macGetList("-getdnsservers", service)
-	if err != nil {
-		return err
+	if len(services) == 0 {
+		return errors.New("could not find an active macOS network service with an IP address")
 	}
-	oldSearch, err := macGetList("-getsearchdomains", service)
-	if err != nil {
-		return err
-	}
-	state := macDNSState{Service: service, Servers: oldServers, Search: oldSearch}
-	if len(domains) > 0 {
-		state.SearchChanged = true
-	}
-	data, _ := json.Marshal(state)
-	if err := writeFile(macDNSStatePath(dev), data, 0o600); err != nil {
-		return err
-	}
-	if err := macSetList("-setdnsservers", service, servers); err != nil {
-		return err
-	}
-	if len(domains) > 0 {
-		if err := macSetList("-setsearchdomains", service, domains); err != nil {
+	statePath := macDNSStatePath(dev)
+	if _, err := os.Stat(statePath); os.IsNotExist(err) {
+		var state macDNSState
+		for _, service := range services {
+			oldServers, err := macGetList("-getdnsservers", service)
+			if err != nil {
+				return err
+			}
+			oldSearch, err := macGetList("-getsearchdomains", service)
+			if err != nil {
+				return err
+			}
+			entry := macDNSServiceState{Service: service, Servers: oldServers, Search: oldSearch}
+			if len(domains) > 0 {
+				entry.SearchChanged = true
+			}
+			state.Services = append(state.Services, entry)
+		}
+		data, _ := json.Marshal(state)
+		if err := writeFileExclusive(statePath, data, 0o600); err != nil && !os.IsExist(err) {
 			return err
 		}
 	}
+	var applied []macDNSServiceState
+	for _, service := range services {
+		serversBefore, _ := macGetList("-getdnsservers", service)
+		searchBefore, _ := macGetList("-getsearchdomains", service)
+		if err := macSetList("-setdnsservers", service, servers); err != nil {
+			restoreAppliedServices(applied)
+			return err
+		}
+		entry := macDNSServiceState{Service: service, Servers: serversBefore, Search: searchBefore, SearchChanged: len(domains) > 0}
+		if len(domains) > 0 {
+			if err := macSetList("-setsearchdomains", service, domains); err != nil {
+				restoreAppliedServices(append(applied, entry))
+				return err
+			}
+		}
+		applied = append(applied, entry)
+	}
 	return nil
+}
+
+func restoreAppliedServices(states []macDNSServiceState) {
+	for _, state := range states {
+		_ = macSetList("-setdnsservers", state.Service, state.Servers)
+		if state.SearchChanged {
+			_ = macSetList("-setsearchdomains", state.Service, state.Search)
+		}
+	}
 }
 
 func revertDNS(dev string) {
@@ -66,14 +189,11 @@ func revertDNS(dev string) {
 		return
 	}
 	var state macDNSState
-	if json.Unmarshal(data, &state) != nil || state.Service == "" {
+	if json.Unmarshal(data, &state) != nil {
 		_ = os.Remove(path)
 		return
 	}
-	_ = macSetList("-setdnsservers", state.Service, state.Servers)
-	if state.SearchChanged {
-		_ = macSetList("-setsearchdomains", state.Service, state.Search)
-	}
+	restoreAppliedServices(state.serviceStates())
 	_ = os.Remove(path)
 }
 
@@ -90,52 +210,11 @@ func restoreStaleDNS() {
 			continue
 		}
 		var state macDNSState
-		if json.Unmarshal(data, &state) == nil && state.Service != "" {
-			_ = macSetList("-setdnsservers", state.Service, state.Servers)
-			if state.SearchChanged {
-				_ = macSetList("-setsearchdomains", state.Service, state.Search)
-			}
+		if json.Unmarshal(data, &state) == nil {
+			restoreAppliedServices(state.serviceStates())
 		}
 		_ = os.Remove(path)
 	}
-}
-
-func macServiceForDevice(dev string) (string, error) {
-	physical := dev
-	if physical == "" || strings.HasPrefix(physical, "utun") || strings.HasPrefix(physical, "tun") || strings.HasPrefix(physical, "ppp") {
-		if route, err := findTrusted("route"); err == nil {
-			if out, err := runTrustedOutput(route, "-n", "get", "default"); err == nil {
-				for _, line := range strings.Split(out, "\n") {
-					if strings.HasPrefix(strings.TrimSpace(line), "interface:") {
-						physical = strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(line), "interface:"))
-						break
-					}
-				}
-			}
-		}
-	}
-	networksetup, err := findTrusted("networksetup")
-	if err != nil {
-		return "", err
-	}
-	out, err := runTrustedOutput(networksetup, "-listnetworkserviceorder")
-	if err != nil {
-		return "", err
-	}
-	service := ""
-	for _, line := range strings.Split(out, "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "(") {
-			if i := strings.Index(line, ") "); i >= 0 {
-				service = strings.TrimSpace(line[i+2:])
-			}
-			continue
-		}
-		if service != "" && strings.Contains(line, "Device: "+physical+")") {
-			return service, nil
-		}
-	}
-	return "", fmt.Errorf("could not find a macOS network service for %q", physical)
 }
 
 func macGetList(flag, service string) ([]string, error) {
@@ -172,7 +251,7 @@ func macSetList(flag, service string, values []string) error {
 		args = append(args, values...)
 	}
 	if err := runTrusted(networksetup, args...); err != nil {
-		return errors.New("networksetup " + flag + ": " + err.Error())
+		return fmt.Errorf("networksetup %s: %w", flag, err)
 	}
 	return nil
 }

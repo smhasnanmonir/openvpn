@@ -3,10 +3,13 @@
 package serviceinstall
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
+	"unsafe"
 
 	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
@@ -19,43 +22,214 @@ func privileged() bool {
 	return windows.GetCurrentProcessToken().IsElevated()
 }
 
+func resolveUserSID(raw string) (string, error) {
+	if strings.TrimSpace(raw) != "" {
+		sid, err := windows.StringToSid(raw)
+		if err != nil {
+			return "", fmt.Errorf("invalid --user-sid %q: %w", raw, err)
+		}
+		return sid.String(), nil
+	}
+	user, err := windows.GetCurrentProcessToken().GetTokenUser()
+	if err != nil {
+		return "", fmt.Errorf("read the installing user: %w", err)
+	}
+	if user.User.Sid == nil {
+		return "", errors.New("the process token has no user SID")
+	}
+	return user.User.Sid.String(), nil
+}
+
+func rejectReparseComponents(path string) error {
+	clean := filepath.Clean(path)
+	volume := filepath.VolumeName(clean)
+	if volume == "" {
+		return fmt.Errorf("%s is not an absolute path", path)
+	}
+	rest := strings.TrimLeft(strings.TrimPrefix(clean, volume), `\/`)
+	cur := volume + string(filepath.Separator)
+	for _, part := range strings.FieldsFunc(rest, func(r rune) bool { return r == '\\' || r == '/' }) {
+		cur = filepath.Join(cur, part)
+		p, err := windows.UTF16PtrFromString(cur)
+		if err != nil {
+			return err
+		}
+		attrs, err := windows.GetFileAttributes(p)
+		if err != nil {
+			if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
+				return nil
+			}
+			return err
+		}
+		if attrs&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+			return fmt.Errorf("%s is a reparse point; refusing to follow it", cur)
+		}
+	}
+	return nil
+}
+
+// openNoReparse opens path with FILE_FLAG_OPEN_REPARSE_POINT, rejects a
+// reparse point on every component and on the final object, and returns a
+// handle for SetSecurityInfo.
+func openNoReparse(path string, isDir bool, access uint32) (windows.Handle, error) {
+	if err := rejectReparseComponents(filepath.Dir(path)); err != nil {
+		return 0, err
+	}
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return 0, err
+	}
+	flags := uint32(windows.FILE_FLAG_OPEN_REPARSE_POINT)
+	if isDir {
+		flags |= windows.FILE_FLAG_BACKUP_SEMANTICS
+	}
+	h, err := windows.CreateFile(p, access,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
+		nil, windows.OPEN_EXISTING, flags, 0)
+	if err != nil {
+		return 0, err
+	}
+	var info windows.ByHandleFileInformation
+	if err := windows.GetFileInformationByHandle(h, &info); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
+	}
+	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+		windows.CloseHandle(h)
+		return 0, fmt.Errorf("%s is a reparse point", path)
+	}
+	isDirectory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
+	if isDir != isDirectory {
+		windows.CloseHandle(h)
+		if isDir {
+			return 0, fmt.Errorf("%s is not a directory", path)
+		}
+		return 0, fmt.Errorf("%s is a directory", path)
+	}
+	return h, nil
+}
+
+func setHandleProtectedDACL(h windows.Handle, sddl string) error {
+	return setHandleProtectedSecurity(h, sddl, nil)
+}
+
+// setHandleProtectedSecurity applies a protected DACL and, when owner is
+// non-nil, sets the object owner as well. Everything happens on an already
+// opened no-reparse handle.
+func setHandleProtectedSecurity(h windows.Handle, sddl string, owner *windows.SID) error {
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	dacl, _, err := sd.DACL()
+	if err != nil {
+		return err
+	}
+	info := windows.SECURITY_INFORMATION(windows.DACL_SECURITY_INFORMATION | windows.PROTECTED_DACL_SECURITY_INFORMATION)
+	if owner != nil {
+		info |= windows.OWNER_SECURITY_INFORMATION
+	}
+	return windows.SetSecurityInfo(h, windows.SE_FILE_OBJECT, info, owner, nil, dacl, nil)
+}
+
+// systemOwnerSID returns SYSTEM when the helper runs as SYSTEM, otherwise
+// Administrators, matching the explicit owner used for ProgramData.
+func systemOwnerSID() (*windows.SID, error) {
+	if windowsOwnerSID() == "SY" {
+		return windows.StringToSid("S-1-5-18")
+	}
+	return windows.StringToSid("S-1-5-32-544")
+}
+
+func windowsOwnerSID() string {
+	if tok, err := windows.GetCurrentProcessToken().GetTokenUser(); err == nil && tok.User.Sid != nil {
+		if tok.User.Sid.IsWellKnown(windows.WinLocalSystemSid) {
+			return "SY"
+		}
+	}
+	return "BA"
+}
+
+// ensureProgramDataDir creates (or validates) the system config directory
+// with an explicit Administrators/SYSTEM owner and protected DACL. A
+// pre-existing directory owned by anyone else is refused.
+func ensureProgramDataDir(dir string) error {
+	sddl := "O:" + windowsOwnerSID() + "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"
+	sd, err := windows.SecurityDescriptorFromString(sddl)
+	if err != nil {
+		return err
+	}
+	sa := &windows.SecurityAttributes{
+		Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
+		SecurityDescriptor: sd,
+	}
+	p, err := windows.UTF16PtrFromString(dir)
+	if err != nil {
+		return err
+	}
+	if err := windows.CreateDirectory(p, sa); err != nil {
+		if !errors.Is(err, windows.ERROR_ALREADY_EXISTS) && !errors.Is(err, windows.ERROR_FILE_EXISTS) {
+			return fmt.Errorf("create %s: %w", dir, err)
+		}
+	}
+	h, err := openNoReparse(dir, true, windows.READ_CONTROL|windows.WRITE_DAC|windows.FILE_READ_ATTRIBUTES)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", dir, err)
+	}
+	defer windows.CloseHandle(h)
+	sec, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
+	if err != nil {
+		return fmt.Errorf("read the owner of %s: %w", dir, err)
+	}
+	owner, _, err := sec.Owner()
+	if err != nil || owner == nil {
+		return fmt.Errorf("read the owner of %s: %w", dir, err)
+	}
+	if !owner.IsWellKnown(windows.WinLocalSystemSid) && !owner.IsWellKnown(windows.WinBuiltinAdministratorsSid) {
+		return fmt.Errorf("%s is owned by %s, not SYSTEM or Administrators; remove it and reinstall", dir, owner.String())
+	}
+	if err := setHandleProtectedDACL(h, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)"); err != nil {
+		return fmt.Errorf("protect %s: %w", dir, err)
+	}
+	return nil
+}
+
 // protectConfigFiles applies explicit DACLs to the system and per-user token
-// files and their directories. SDDL SIDs are language independent, unlike the
-// localized "Administrators" account name.
+// files and their directories, opening each path without following junctions
+// or symlinks and applying the ACL on the opened handle.
 func protectConfigFiles(systemPath, userConfig, userSID string) error {
 	if userSID == "" {
-		user, err := windows.GetCurrentProcessToken().GetTokenUser()
+		resolved, err := resolveUserSID("")
 		if err != nil {
-			return fmt.Errorf("read the installing user: %w", err)
+			return err
 		}
-		userSID = user.User.Sid.String()
+		userSID = resolved
 	}
-	systemDDL := "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;S-1-5-32-544)"
-	userDDL := "D:P(A;;FA;;;S-1-5-18)(A;;FA;;;" + userSID + ")"
-	for _, item := range []struct {
-		path string
-		sddl string
-	}{
-		{filepath.Dir(systemPath), systemDDL},
-		{systemPath, systemDDL},
-		{filepath.Dir(userConfig), userDDL},
-		{userConfig, userDDL},
-	} {
-		sd, err := windows.SecurityDescriptorFromString(item.sddl)
+	sysOwner, err := systemOwnerSID()
+	if err != nil {
+		return err
+	}
+	type item struct {
+		path  string
+		isDir bool
+		sddl  string
+		owner *windows.SID
+	}
+	items := []item{
+		{filepath.Dir(systemPath), true, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)", sysOwner},
+		{systemPath, false, "D:P(A;;FA;;;SY)(A;;FA;;;BA)", sysOwner},
+		{filepath.Dir(userConfig), true, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;" + userSID + ")", nil},
+		{userConfig, false, "D:P(A;;FA;;;SY)(A;;FA;;;" + userSID + ")", nil},
+	}
+	for _, it := range items {
+		h, err := openNoReparse(it.path, it.isDir, windows.READ_CONTROL|windows.WRITE_DAC|windows.WRITE_OWNER|windows.FILE_READ_ATTRIBUTES)
 		if err != nil {
-			return fmt.Errorf("build ACL for %s: %w", item.path, err)
+			return fmt.Errorf("protect %s: %w", it.path, err)
 		}
-		dacl, _, err := sd.DACL()
+		err = setHandleProtectedSecurity(h, it.sddl, it.owner)
+		windows.CloseHandle(h)
 		if err != nil {
-			return fmt.Errorf("read ACL for %s: %w", item.path, err)
-		}
-		if err := windows.SetNamedSecurityInfo(
-			item.path,
-			windows.SE_FILE_OBJECT,
-			windows.DACL_SECURITY_INFORMATION|windows.PROTECTED_DACL_SECURITY_INFORMATION,
-			nil, nil, dacl, nil,
-		); err != nil {
-			return fmt.Errorf("protect %s: %w", item.path, err)
+			return fmt.Errorf("protect %s: %w", it.path, err)
 		}
 	}
 	return nil
@@ -71,24 +245,40 @@ func InstalledVersion() string {
 }
 
 func installedHelperPath() (string, error) {
-	base := envOr(os.Getenv("ProgramFiles"), `C:\Program Files`)
+	base, err := windows.KnownFolderPath(windows.FOLDERID_ProgramFiles, 0)
+	if err != nil || base == "" {
+		return "", fmt.Errorf("locate Program Files: %w", err)
+	}
 	return filepath.Join(base, "OpenVPN Desktop", "openvpn-desktop-helper.exe"), nil
 }
 
-// Install copies the helper into Program Files, writes the system and per-user
-// tokens, and creates or replaces the automatic LocalSystem service. An
-// existing service is stopped before the executable is replaced, so an upgrade
-// does not hit a locked binary.
+// Install copies the helper into Program Files, verifies the copy's signature
+// against the running executable, writes the system and per-user tokens, and
+// creates or replaces the automatic LocalSystem service. An existing service
+// is stopped before the executable is replaced, so an upgrade does not hit a
+// locked binary.
 func Install(opts Options) error {
 	if !privileged() {
 		return fmt.Errorf("install-service must run as administrator")
 	}
-	opts, err := normalize(opts)
+	userSID, err := resolveUserSID(opts.UserSID)
+	if err != nil {
+		return err
+	}
+	opts.UserSID = userSID
+	opts, err = normalize(opts)
 	if err != nil {
 		return err
 	}
 	target, err := installedHelperPath()
 	if err != nil {
+		return err
+	}
+	systemPath, err := serviceproto.SystemPath()
+	if err != nil {
+		return err
+	}
+	if err := ensureProgramDataDir(filepath.Dir(systemPath)); err != nil {
 		return err
 	}
 	m, err := mgr.Connect()
@@ -103,11 +293,14 @@ func Install(opts Options) error {
 			return fmt.Errorf("install helper to %s: %w", target, err)
 		}
 	}
-	if _, err := ensureConfig(opts); err != nil {
+	running, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("locate the running helper: %w", err)
+	}
+	if err := verifySignedCopy(target, running); err != nil {
 		return err
 	}
-	systemPath, err := serviceproto.SystemPath()
-	if err != nil {
+	if _, err := ensureConfig(opts); err != nil {
 		return err
 	}
 	if err := protectConfigFiles(systemPath, opts.UserConfig, opts.UserSID); err != nil {
@@ -127,6 +320,13 @@ func Install(opts Options) error {
 		return fmt.Errorf("create service: %w", err)
 	}
 	defer s.Close()
+	if err := s.SetRecoveryActions([]mgr.RecoveryAction{
+		{Type: mgr.ServiceRestart, Delay: 5 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 15 * time.Second},
+		{Type: mgr.ServiceRestart, Delay: 60 * time.Second},
+	}, 86400); err != nil {
+		return fmt.Errorf("set service recovery actions: %w", err)
+	}
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("start service: %w", err)
 	}
@@ -195,10 +395,51 @@ func Uninstall(opts Options) error {
 		}
 		_ = os.Remove(userPath)
 		if target, err := installedHelperPath(); err == nil {
-			_ = os.Remove(target)
-			_ = os.Remove(filepath.Join(filepath.Dir(target), "helper.version"))
-			_ = os.Remove(filepath.Dir(target))
+			// When the installed helper runs uninstall-service it is deleting
+			// its own running image, which Windows refuses with
+			// ACCESS_DENIED. Schedule that image (and any locked file or the
+			// directory that contains it) for deletion at reboot instead.
+			if err := removeOrSchedule(target, sameRunningExecutable(target)); err != nil {
+				return err
+			}
+			version := filepath.Join(filepath.Dir(target), "helper.version")
+			if err := removeOrSchedule(version, true); err != nil {
+				return err
+			}
+			if err := removeOrSchedule(filepath.Dir(target), true); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
+}
+
+func sameRunningExecutable(path string) bool {
+	exe, err := os.Executable()
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(filepath.Clean(path), filepath.Clean(exe))
+}
+
+// removeOrSchedule removes path; when removal fails and scheduling is allowed
+// (the running image, or a file/directory locked by it), it schedules the
+// deletion for the next reboot and reports that in the command output.
+func removeOrSchedule(path string, allowSchedule bool) error {
+	err := os.Remove(path)
+	if err == nil || errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if !allowSchedule {
+		return err
+	}
+	p, convErr := windows.UTF16PtrFromString(path)
+	if convErr != nil {
+		return err
+	}
+	if moveErr := windows.MoveFileEx(p, nil, windows.MOVEFILE_DELAY_UNTIL_REBOOT); moveErr != nil {
+		return fmt.Errorf("remove %s: %w (could not schedule deletion at reboot: %v)", path, err, moveErr)
+	}
+	fmt.Printf("scheduled %s for deletion on reboot\n", path)
 	return nil
 }

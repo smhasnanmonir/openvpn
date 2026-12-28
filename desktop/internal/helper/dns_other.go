@@ -12,4 +12,4 @@ func revertDNS(string) {}
 
 func restoreResolvBackup() error { return nil }
 
-func restoreStaleDNS() {}
+func restoreStaleDNS() { _ = restoreResolvBackup() }
