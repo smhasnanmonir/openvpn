@@ -373,11 +373,57 @@ func TestFindTrustedRejectsMissing(t *testing.T) {
 }
 
 func TestFindTrustedRejectsRelativeAndUntrustedParents(t *testing.T) {
-	if _, err := findTrusted("sh"); err == nil {
-		if runtime.GOOS != "windows" {
-			t.Fatal("a bare name must not be resolved through PATH")
+	// Bare names are looked up only in the fixed trustedDirs, never through
+	// PATH. Put decoys on PATH and verify none of them are used.
+	decoyDir := t.TempDir()
+	decoySh := filepath.Join(decoyDir, "sh")
+	if err := os.WriteFile(decoySh, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	unique := filepath.Join(decoyDir, "openvpn-helper-path-lookup-test")
+	if err := os.WriteFile(unique, []byte("#!/bin/sh\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", decoyDir)
+
+	// A name that exists only on PATH must never be resolved.
+	if got, err := findTrusted(filepath.Base(unique)); err == nil {
+		t.Fatalf("a bare name was resolved through PATH to %s", got)
+	}
+	// A system binary such as "sh" may be found in trustedDirs on Unix, but it
+	// must come from there and pass the trusted check, never from PATH.
+	if got, err := findTrusted("sh"); err == nil {
+		if got == decoySh {
+			t.Fatalf("a bare name was resolved through PATH to %s", got)
+		}
+		if !filepath.IsAbs(got) {
+			t.Fatalf("findTrusted returned a relative path %q", got)
+		}
+		if err := checkTrusted(got); err != nil {
+			t.Fatalf("findTrusted returned an untrusted path %q: %v", got, err)
+		}
+		inTrustedDirs := false
+		for _, dir := range trustedDirs {
+			if got == filepath.Join(dir, "sh") {
+				inTrustedDirs = true
+				break
+			}
+		}
+		if !inTrustedDirs {
+			t.Fatalf("sh resolved outside trustedDirs: %q", got)
+		}
+	} else if runtime.GOOS != "windows" {
+		// On Unix a root-owned /bin/sh or /usr/bin/sh is expected.
+		t.Fatalf("sh was not found in trustedDirs: %v", err)
+	}
+
+	// Relative paths must never be resolved against cwd or trustedDirs.
+	for _, rel := range []string{"./sh", "../sh", "bin/sh"} {
+		if got, err := findTrusted(rel); err == nil {
+			t.Fatalf("relative path %q was accepted as %s", rel, got)
 		}
 	}
+
 	if runtime.GOOS != "windows" {
 		if _, err := findTrusted("/tmp/definitely-not-trusted"); err == nil {
 			t.Fatal("a path under /tmp was accepted")

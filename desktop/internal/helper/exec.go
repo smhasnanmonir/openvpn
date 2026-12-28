@@ -17,10 +17,19 @@ var trustedDirs = []string{
 // other. The helper must never execute a binary from a user-controlled PATH:
 // it may be running with elevated privileges.
 func findTrusted(name string) (string, error) {
+	if name == "" {
+		return "", fmt.Errorf("empty binary name")
+	}
 	if filepath.IsAbs(name) {
-		if err := checkTrusted(name); err == nil {
-			return name, nil
+		if err := checkTrusted(name); err != nil {
+			return "", err
 		}
+		return name, nil
+	}
+	// Only a bare binary name is looked up in trustedDirs. Never accept a
+	// relative path such as ./sh or ../bin/sh.
+	if name != filepath.Base(name) || name == "." || name == ".." {
+		return "", fmt.Errorf("%s is a relative path; expected an absolute path or a bare binary name", name)
 	}
 	for _, dir := range trustedDirs {
 		p := filepath.Join(dir, name)
