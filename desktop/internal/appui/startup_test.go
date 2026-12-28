@@ -1,7 +1,10 @@
 package appui
 
 import (
+	"fmt"
+	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"github.com/egoist/mygo/ui"
@@ -27,8 +30,12 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 		t.Fatal("no tray and default settings must close")
 	}
 	a.SetTrayAvailable(true)
-	if a.ShouldHideOnClose() {
-		t.Fatal("minimize-to-tray is off by default")
+	if minimizeToTrayByDefault() {
+		if !a.ShouldHideOnClose() {
+			t.Fatal("Windows/macOS should close to the tray by default")
+		}
+	} else if a.ShouldHideOnClose() {
+		t.Fatal("minimize-to-tray is off by default on Linux")
 	}
 	if err := a.svc.UpdateSettings(func(s *settings.Settings) error {
 		s.MinimizeToTray = true
@@ -48,6 +55,18 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 func TestInstallAutostartFromUI(t *testing.T) {
 	dir := t.TempDir()
 	t.Setenv("XDG_CONFIG_HOME", dir)
+	switch runtime.GOOS {
+	case "windows":
+		restore := autostart.SetRunValueNameForTest(fmt.Sprintf("OpenVPN Desktop Test %d", os.Getpid()))
+		t.Cleanup(func() {
+			_ = autostart.Remove()
+			restore()
+		})
+	case "darwin":
+		restore := autostart.SetLaunchAgentForTest("com.example.openvpn-desktop.test",
+			filepath.Join(dir, "test.plist"))
+		t.Cleanup(restore)
+	}
 	v, err := vault.Create(filepath.Join(dir, "vault.ovpnx"), "test-password-123")
 	if err != nil {
 		t.Fatal(err)

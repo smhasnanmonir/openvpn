@@ -27,6 +27,7 @@ func (a *App) View(c *ui.Context) {
 		dark = a.svc.Settings().Theme == settings.ThemeDark
 	}
 	c.SetTheme(appTheme(dark))
+	a.UpdateTray()
 
 	if a.svc == nil {
 		a.viewUnlock(c)
@@ -37,6 +38,17 @@ func (a *App) View(c *ui.Context) {
 		a.connect()
 	}
 	a.viewMain(c)
+	if a.quitConfirm {
+		open := true
+		res := ui.AlertDialog(c, &open, "Quit while connected?",
+			"Quitting disconnects the VPN, stops the session and locks the vault.", "Cancel", "Quit")
+		if res == 1 {
+			a.quitConfirm = false
+			a.Quit()
+		} else if res != -1 {
+			a.quitConfirm = false
+		}
+	}
 	c.After(750 * time.Millisecond)
 }
 
@@ -92,7 +104,7 @@ func (a *App) viewUnlock(c *ui.Context) {
 			if vault.RememberSupported() {
 				ui.Box(c).Height(12)
 				ui.Checkbox(c, &a.remember, "Remember on this device")
-				ui.Text(c, "Stores the password in your system credential store so the app opens without asking. Anyone who can sign in as this user can then open the vault.").
+				ui.Text(c, "Off by default. If you turn this on, the master password is stored in your system credential store so the app opens without asking. Anyone who can sign in as this user can then open the vault.").
 					FontSize(11).TextColor(t.TextMuted).Wrap()
 			}
 			ui.Box(c).Height(18)
@@ -575,12 +587,21 @@ func (a *App) warningsCard(c *ui.Context) {
 		})
 		if (!a.helper.Available && a.helper.InstallAvailable) || (a.helper.VersionMismatch && a.helper.InstallAvailable) {
 			ui.Row(c).Gap(10).Wrap().AlignItems(ui.Center).Children(func() {
-				if ui.PrimaryButton(c, "Install privileged helper").Padding(8, 14).Radius(8).Clicked() {
+				if a.helperInstalling {
+					ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
+				} else if ui.PrimaryButton(c, "Install privileged helper").Padding(8, 14).Radius(8).Clicked() {
 					a.InstallHelper()
 				}
 				ui.Text(c, "One administrator prompt; the app rechecks without restarting.").
 					FontSize(11).TextColor(t.TextMuted)
 			})
+			if a.helperInstalling {
+				ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+					ui.Spinner(c)
+					ui.Text(c, "Installing helper… approve the administrator prompt to continue.").
+						FontSize(11.5).TextColor(t.TextMuted).Wrap()
+				})
+			}
 		}
 		if a.helperError != "" {
 			ui.Text(c, a.helperError).FontSize(11.5).TextColor(t.Danger).Wrap()
@@ -1026,10 +1047,15 @@ func (a *App) settings(c *ui.Context) {
 	})
 
 	a.settingsCard(c, "Startup and system tray", func() {
-		a.switchRow(c, &a.minimizeTray, "Keep running in the system tray when the window is closed",
-			"The tray icon offers Show Window, Connect, Disconnect and Quit.")
+		if minimizeToTrayByDefault() {
+			ui.Text(c, "Closing the window keeps OpenVPN Desktop in the system tray when a tray is available. Use Quit to exit.").
+				FontSize(12).TextColor(t.TextMuted).Wrap()
+		} else {
+			a.switchRow(c, &a.minimizeTray, "Keep running in the system tray when the window is closed",
+				"The tray icon offers Show Window, Connect, Disconnect and Quit.")
+		}
 		a.switchRow(c, &a.autoConnect, "Connect automatically after the vault is unlocked",
-			"The master password is never stored. Start at login opens the app locked; the tunnel connects only after you unlock it.")
+			"Unless you opt in to Remember on this device, the master password is not stored. Start at login opens minimized to the tray when a tray is available and the vault stays locked; the tunnel connects only after you unlock it.")
 		status := "not installed"
 		if a.autostartInstalled {
 			status = "installed for this user"
@@ -1061,7 +1087,8 @@ func (a *App) settings(c *ui.Context) {
 			if ui.Button(c, "Check for updates").Padding(8, 13).Radius(8).Clicked() {
 				updater.CheckForUpdates()
 			}
-			ui.Text(c, "Updates are signed and installed from desktop-v* releases.").FontSize(11.5).TextColor(t.TextMuted)
+			ui.Text(c, "Update archives are Ed25519-signed and installed from desktop-v* releases; the manifest metadata itself is not signed.").
+				FontSize(11.5).TextColor(t.TextMuted).Wrap()
 		})
 	})
 
@@ -1071,7 +1098,9 @@ func (a *App) settings(c *ui.Context) {
 		ui.Text(c, app.HelperHint(a.helper)).FontSize(12.5).TextColor(t.Text).Wrap()
 		ui.Text(c, "Engine: "+ovpn.EngineLabel()+".").FontSize(11.5).TextColor(t.TextMuted).Wrap()
 		ui.Row(c).Gap(8).Wrap().AlignItems(ui.Center).Children(func() {
-			if a.helper.InstallAvailable {
+			if a.helperInstalling {
+				ui.PrimaryButton(c, "Installing helper…").Padding(8, 14).Radius(8).Disabled(true)
+			} else if a.helper.InstallAvailable {
 				label := "Install privileged helper"
 				if a.helper.VersionMismatch {
 					label = "Update privileged helper"
@@ -1098,6 +1127,13 @@ func (a *App) settings(c *ui.Context) {
 		if a.helper.InstalledVersion != "" {
 			ui.Text(c, fmt.Sprintf("Installed helper version: %s. App version: %s.",
 				a.helper.InstalledVersion, mygo.App.Version())).FontSize(11.5).TextColor(t.TextMuted)
+		}
+		if a.helperInstalling {
+			ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
+				ui.Spinner(c)
+				ui.Text(c, "Installing helper… approve the administrator prompt to continue.").
+					FontSize(11.5).TextColor(t.TextMuted).Wrap().Grow(1)
+			})
 		}
 		if a.helper.InstallAvailable {
 			ui.Text(c, "Installing asks for administrator approval once, then the helper starts connections for this user. The helper binary is installed in a privileged location and the GUI never runs as root.").

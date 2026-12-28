@@ -13,11 +13,12 @@ export CGO_ENABLED=0
 VERSION="$(python3 -c 'import json; print(json.load(open("mygo.json"))["version"])')"
 LDFLAGS="-s -w -X github.com/smhasnanmonir/openvpn/desktop/internal/helper.Version=${VERSION}"
 
+# Windows packages are amd64 only; do not build a windows/arm64 helper that is
+# never shipped.
 TARGETS=(
   "linux/amd64"
   "linux/arm64"
   "windows/amd64"
-  "windows/arm64"
   "darwin/arm64"
   "darwin/amd64"
 )

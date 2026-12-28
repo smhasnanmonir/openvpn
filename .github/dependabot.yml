@@ -42,6 +42,10 @@ updates:
       go-minor-patch:
         patterns:
           - "*"
+        exclude-patterns:
+          # MyGo 0.x minor bumps can change the native UI API; keep them as
+          # individual PRs instead of bundling them with routine updates.
+          - "github.com/egoist/mygo"
         update-types:
           - "minor"
           - "patch"
