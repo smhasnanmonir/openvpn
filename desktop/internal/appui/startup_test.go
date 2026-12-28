@@ -27,8 +27,12 @@ func TestShouldHideOnCloseRequiresTrayAndSetting(t *testing.T) {
 		t.Fatal("no tray and default settings must close")
 	}
 	a.SetTrayAvailable(true)
-	if a.ShouldHideOnClose() {
-		t.Fatal("minimize-to-tray is off by default")
+	if minimizeToTrayByDefault() {
+		if !a.ShouldHideOnClose() {
+			t.Fatal("Windows/macOS should close to the tray by default")
+		}
+	} else if a.ShouldHideOnClose() {
+		t.Fatal("minimize-to-tray is off by default on Linux")
 	}
 	if err := a.svc.UpdateSettings(func(s *settings.Settings) error {
 		s.MinimizeToTray = true

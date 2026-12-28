@@ -30,6 +30,24 @@ type perAppEntry struct {
 
 func (e perAppEntry) Name() string { return filepath.Base(e.Path) }
 
+// installHelper runs the platform elevation flow. Tests replace it to drive
+// the asynchronous install state without opening a UAC/polkit prompt.
+var installHelper = ovpn.InstallHelper
+
+// openImportFiles shows the native file picker. Tests replace it.
+var openImportFiles = func(parent *mygo.Window) ([]string, error) {
+	return mygo.Dialog.Open(mygo.OpenDialogOptions{
+		Parent:  parent,
+		Title:   "Import an OpenVPN profile",
+		Message: "Select the .ovpn profile and, if it references them, its certificate/key files.",
+		Filters: []mygo.FileFilter{
+			{Name: "OpenVPN profiles and keys", Extensions: []string{"ovpn", "crt", "pem", "key", "txt"}},
+			{Name: "All files", Extensions: []string{"*"}},
+		},
+		Multiple: true,
+	})
+}
+
 // App is the state of the single window.
 type App struct {
 	win          *mygo.Window
@@ -103,19 +121,35 @@ type App struct {
 	pendingAutoConnect bool
 	trayAvailable      bool
 	forceQuit          atomic.Bool
+	tray               *mygo.Tray
+	trayMenu           *mygo.Menu
+	trayConnect        *mygo.MenuItem
+	trayDisconnect     *mygo.MenuItem
+	traySynced         bool
+	trayTip            string
+	trayConnectOn      bool
+	trayDisconnectOn   bool
+
+	// Helper install is asynchronous so the window stays responsive while the
+	// administrator prompt and installer run.
+	helperInstalling           bool
+	pendingConnectAfterInstall bool
+	runOnUI                    func(func())
+	quitConfirm                bool
 }
 
-// New builds the app state. If OPENVPN_DESKTOP_PASSPHRASE is set and a vault
-// exists, it is unlocked automatically (useful for tests and headless runs).
+// New builds the app state. The remembered-password option is off by default.
+// A build tagged "testenv" also honors OPENVPN_DESKTOP_PASSPHRASE to unlock an
+// existing vault for automated runs; release builds ignore it.
 func New(vaultPath, dataDir string, helper ovpn.HelperInfo, autoConnect ...bool) *App {
 	a := &App{vaultPath: vaultPath, dataDir: dataDir, helper: helper}
 	if len(autoConnect) > 0 {
 		a.autoConnectFlag = autoConnect[0]
 	}
-	a.remember = vault.RememberSupported()
+	a.remember = false
 	if !vault.Exists(vaultPath) {
 		a.creating = true
-	} else if pass := os.Getenv("OPENVPN_DESKTOP_PASSPHRASE"); pass != "" {
+	} else if pass := envPassphrase(); pass != "" {
 		if v, err := vault.Open(vaultPath, pass); err == nil {
 			a.attach(v)
 		} else {
@@ -142,11 +176,40 @@ func (a *App) SetPaths(selfDir, resourcesDir string) {
 	a.resourcesDir = resourcesDir
 }
 
-// InstallHelper runs the one-time elevation flow and refreshes discovery.
-func (a *App) InstallHelper() {
+// InstallHelper starts the one-time elevation flow in the background and
+// refreshes discovery when it finishes. The UI shows an "Installing helper…"
+// state while the prompt and installer run.
+func (a *App) InstallHelper() { a.startInstallHelper(false) }
+
+func (a *App) startInstallHelper(connectAfter bool) {
+	if a.helperInstalling {
+		return
+	}
 	a.helperError = ""
-	if err := ovpn.InstallHelper(a.helper); err != nil {
+	a.helperInstalling = true
+	if connectAfter {
+		a.pendingConnectAfterInstall = true
+	}
+	helper := a.helper
+	a.setToast("Installing the privileged helper…")
+	go func() {
+		err := installHelper(helper)
+		a.onUI(func() { a.finishInstallHelper(err) })
+	}()
+}
+
+// finishInstallHelper applies the installer result on the UI thread.
+func (a *App) finishInstallHelper(err error) {
+	a.helperInstalling = false
+	connectAfter := a.pendingConnectAfterInstall
+	a.pendingConnectAfterInstall = false
+	if err != nil {
 		a.helperError = err.Error()
+		if connectAfter {
+			a.setToast("Connecting needs administrator approval once. " + err.Error())
+		} else {
+			a.setToast("Could not install the privileged helper.")
+		}
 		return
 	}
 	a.recheckHelper()
@@ -155,6 +218,23 @@ func (a *App) InstallHelper() {
 		return
 	}
 	a.setToast("Privileged helper installed.")
+	if connectAfter {
+		a.connect()
+	}
+}
+
+// onUI runs fn on the UI thread: through a test hook when set, through the
+// window when attached, or directly before a window exists.
+func (a *App) onUI(fn func()) {
+	if a.runOnUI != nil {
+		a.runOnUI(fn)
+		return
+	}
+	if a.win != nil {
+		a.win.Update(fn)
+		return
+	}
+	fn()
 }
 
 func (a *App) recheckHelper() {
@@ -274,6 +354,11 @@ func (a *App) lock() {
 	a.password = ""
 	a.confirm = ""
 	a.unlockError = ""
+	a.credUsername = ""
+	a.credPassword = ""
+	a.credKeyPass = ""
+	a.credResponse = ""
+	a.quitConfirm = false
 	a.settingsLoaded = false
 	a.tab = 0
 }
@@ -297,12 +382,8 @@ func (a *App) connect() {
 	// One administrator prompt, on the first connect, instead of asking the
 	// user to find a Settings button first.
 	if !a.helper.Available && a.helper.InstallAvailable {
-		a.InstallHelper()
-		if !a.helper.Available {
-			a.tab = 0
-			a.setToast("Connecting needs administrator approval once. " + a.helper.Detail)
-			return
-		}
+		a.startInstallHelper(true)
+		return
 	}
 	snap := a.svc.Snapshot()
 	profiles := a.svc.Profiles()
@@ -363,27 +444,18 @@ func (a *App) disconnect() {
 }
 
 func (a *App) openImportDialog() {
-	if a.svc == nil {
+	svc := a.svc
+	if svc == nil {
 		return
 	}
+	win := a.win
 	go func() {
-		paths, err := mygo.Dialog.Open(mygo.OpenDialogOptions{
-			Parent:  a.win,
-			Title:   "Import an OpenVPN profile",
-			Message: "Select the .ovpn profile and, if it references them, its certificate/key files.",
-			Filters: []mygo.FileFilter{
-				{Name: "OpenVPN profiles and keys", Extensions: []string{"ovpn", "crt", "pem", "key", "txt"}},
-				{Name: "All files", Extensions: []string{"*"}},
-			},
-			Multiple: true,
-		})
+		paths, err := openImportFiles(win)
 		if err != nil || len(paths) == 0 {
 			return
 		}
-		outcomes := a.svc.ImportFiles(paths)
-		if a.win != nil {
-			a.win.Update(func() { a.applyImport(outcomes) })
-		}
+		outcomes := svc.ImportFiles(paths)
+		a.onUI(func() { a.applyImport(outcomes) })
 	}()
 }
 
@@ -742,13 +814,88 @@ func (a *App) removeAutostart() {
 // the window must quit rather than hide and strand the user.
 func (a *App) SetTrayAvailable(v bool) { a.trayAvailable = v }
 
+// AttachTray records the tray icon and its menu so the tooltip and menu enabled
+// state follow the session snapshot. The menu items are identified by ID.
+func (a *App) AttachTray(t *mygo.Tray, menu *mygo.Menu) {
+	a.tray = t
+	a.trayMenu = menu
+	if menu != nil {
+		a.trayConnect = menu.ItemByID("tray-connect")
+		a.trayDisconnect = menu.ItemByID("tray-disconnect")
+	}
+}
+
+func trayPresentation(locked bool, snap model.Snapshot) (tip string, connectOn, disconnectOn bool) {
+	if locked {
+		return "OpenVPN Desktop — locked", false, false
+	}
+	label := snap.State.Label()
+	if snap.PausedForPortal {
+		label = "Paused for sign-in"
+	}
+	tip = "OpenVPN Desktop — " + label
+	if name := strings.TrimSpace(snap.ProfileName); name != "" {
+		tip += " · " + name
+	}
+	connectOn = !snap.State.IsActive() && !snap.IsBusy()
+	disconnectOn = snap.State.CanDisconnect()
+	return tip, connectOn, disconnectOn
+}
+
+// updateTray reflects the current snapshot in the tray tooltip and menu. It
+// runs on the UI thread from View.
+func (a *App) updateTray() {
+	if a.tray == nil {
+		return
+	}
+	locked := a.svc == nil
+	var snap model.Snapshot
+	if !locked {
+		snap = a.svc.Snapshot()
+	}
+	tip, connectOn, disconnectOn := trayPresentation(locked, snap)
+	changed := !a.traySynced
+	if tip != a.trayTip {
+		a.tray.SetToolTip(tip)
+		a.trayTip = tip
+		changed = true
+	}
+	if !a.traySynced || connectOn != a.trayConnectOn {
+		if a.trayConnect != nil {
+			a.trayConnect.SetEnabled(connectOn)
+		}
+		a.trayConnectOn = connectOn
+		changed = true
+	}
+	if !a.traySynced || disconnectOn != a.trayDisconnectOn {
+		if a.trayDisconnect != nil {
+			a.trayDisconnect.SetEnabled(disconnectOn)
+		}
+		a.trayDisconnectOn = disconnectOn
+		changed = true
+	}
+	a.traySynced = true
+	if changed && a.trayMenu != nil {
+		a.tray.SetMenu(a.trayMenu)
+	}
+}
+
+// minimizeToTrayByDefault keeps the app in the tray when the window is closed
+// on platforms where the tray is the normal background affordance.
+func minimizeToTrayByDefault() bool {
+	return runtime.GOOS == "windows" || runtime.GOOS == "darwin"
+}
+
 // ShouldHideOnClose decides whether closing the window keeps the app in the
 // tray. A real quit (menu/tray/OS session end) always closes.
 func (a *App) ShouldHideOnClose() bool {
-	if a.forceQuit.Load() || !a.trayAvailable || a.svc == nil {
+	if a.forceQuit.Load() || !a.trayAvailable {
 		return false
 	}
-	return a.svc.Settings().MinimizeToTray
+	if minimizeToTrayByDefault() {
+		return true
+	}
+	return a.svc != nil && a.svc.Settings().MinimizeToTray
 }
 
 // ShowWindow brings the hidden window back.
@@ -769,10 +916,71 @@ func (a *App) HideWindow() {
 // ForceQuit allows the close handler to proceed during a real quit.
 func (a *App) ForceQuit() { a.forceQuit.Store(true) }
 
-// Quit exits immediately without trapping the user in the tray.
+// shouldConfirmQuit reports whether closing/quit should ask first because a
+// session is starting, active or reconnecting.
+func shouldConfirmQuit(snap model.Snapshot) bool { return snap.State.IsActive() }
+
+// ShouldConfirmClose reports whether a window close needs confirmation.
+func (a *App) ShouldConfirmClose() bool {
+	if a.forceQuit.Load() || a.svc == nil {
+		return false
+	}
+	return shouldConfirmQuit(a.svc.Snapshot())
+}
+
+// OnBeforeQuit closes the service (bounded) and asks before quitting while a
+// VPN session is active. OS session end cannot be canceled, so it only closes
+// the service.
+func (a *App) OnBeforeQuit(e *mygo.QuitEvent) {
+	if e.SessionEnding {
+		a.forceQuit.Store(true)
+		a.closeService()
+		return
+	}
+	if !a.forceQuit.Load() && a.ShouldConfirmClose() {
+		e.PreventDefault()
+		a.RequestQuitConfirmation()
+		return
+	}
+	a.forceQuit.Store(true)
+	a.closeService()
+}
+
+// RequestQuitConfirmation shows the in-app quit confirmation, surfacing the
+// window if it was hidden in the tray.
+func (a *App) RequestQuitConfirmation() {
+	if a.forceQuit.Load() {
+		return
+	}
+	a.quitConfirm = true
+	a.ShowWindow()
+	if a.win != nil {
+		a.win.Update(func() {})
+	}
+}
+
+// closeService stops any session and locks the vault synchronously (bounded by
+// the service's shutdown timeout).
+func (a *App) closeService() {
+	if a.svc != nil {
+		a.svc.Close()
+	}
+}
+
+// Quit exits through the normal quit path so OnBeforeQuit closes the service
+// and releases foreground resources without trapping the user in the tray.
 func (a *App) Quit() {
 	a.forceQuit.Store(true)
-	mygo.App.Exit(0)
+	a.closeService()
+	mygo.App.Quit()
+}
+
+// StartPendingAutoConnect starts a pending auto-connect from the startup path,
+// including when the window starts hidden in the tray.
+func (a *App) StartPendingAutoConnect() {
+	if a.takePendingAutoConnect() {
+		a.connect()
+	}
 }
 
 func (a *App) takePendingAutoConnect() bool {
