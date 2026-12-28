@@ -85,7 +85,7 @@ Legend:
 | Foreground service and notification | ✅ | `specialUse`/`vpn` FGS type, notification channel, Disconnect/Reconnect actions, tile. |
 | Always-on VPN start | 🟡 | `VpnService.SERVICE_INTERFACE` connects the persisted selected profile and the service returns `START_STICKY` for that start; a null-intent redelivery is honoured only when `isAlwaysOn`. Device verification (boot/unlock and process death) is still pending (#9). |
 | Always-on/lockdown onboarding | 🟡 | Linked in Settings; readiness detection is tracked in #9. |
-| Network transitions | ✅ | NetworkMonitor re-applies the underlying network; post-connect timeouts pause and resume with bounded backoff (ADR-007). |
+| Network transitions | 🟡 code / device pending | NetworkMonitor picks the underlying network via a NOT_VPN callback and re-applies it; post-connect timeouts pause and resume with bounded backoff while the persistent TUN blocks traffic (ADR-007 addendum). Handover/rebuild/hostname-resume device rows L-48–L-51 pending. |
 | Process death / reboot | 🟡 | Persisted desired-connected profile (never a native pointer); Always-on `START_STICKY` restore creates a fresh native session; no boot receiver (Always-on handles boot; Keystore is locked before first unlock). Force-stop/reboot/other-VPN behaviour documented (ADR-013). Device verification pending (#14). |
 | Metered network inheritance | ✅ | `Builder.setMetered()` follows the underlying network on Android 10+ (PR #5). |
 | 16 KB page size | ✅ CI gate | See the dedicated row under "Kill switch and leak protection"; CI rejects misaligned packaged libraries (#12). |
@@ -99,7 +99,7 @@ Legend:
 |---|---|---|
 | Explicit connection state machine | ✅ | `VpnState` with PREPARING/CONNECTING/CONNECTED/RECONNECTING/PAUSED-equivalent/ERROR/AUTH_FAILED; UI only shows CONNECTED from engine events. |
 | UDP/TCP transport | ✅ | Core selects the remote/transport from the profile; the app does not force a protocol. |
-| Reconnection | ✅ (code) / device pending | Post-connect timeouts pause and resume with bounded exponential backoff + bounded jitter (5 s base, 60 s cap, max 6 attempts), then fail visibly because traffic is unprotected while paused (ADR-007, ADR-013). |
+| Reconnection | ✅ (code) / device pending | Persistent TUN (A1) keeps the interface up across pause/resume, network-change reconnect and transport/ping/RESTART retries, so ordinary traffic is blocked while reconnecting; split-tunnel excluded apps bypass (UI states it). Retries use bounded exponential backoff + bounded jitter (5 s base, 60 s cap, max 6 attempts); on give-up the TUN closes and the error says traffic is no longer protected (ADR-007 addendum, ADR-013). Device rows L-48–L-51 pending (hostname `remote` + `resume()` is a known risk). |
 | MTU/fragmentation | ✅ (code) / device pending | Pushed MTU by default; fixed 1500/1400/1280 override appends `pull-filter ignore tun-mtu` + `tun-mtu N` so the pushed value cannot override it; chosen MTU shown in details; one EMSGSIZE hint per connection; no auto-reconnect loop (ADR-010 / #10). Path-MTU verification pending. |
 | Traffic counters | ✅ | Download/upload direction fixed and tested (PR #5). |
 | Connection health | 🟡 | Engine state, TUN, DNS, stats and public-IP check exist; no continuous gateway/DNS health probe. |

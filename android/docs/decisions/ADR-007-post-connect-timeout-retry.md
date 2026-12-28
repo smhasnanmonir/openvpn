@@ -52,11 +52,11 @@ network transition should not turn into a permanent error banner.
    session is failed visibly with an explicit "traffic is no longer protected"
    error instead of retrying forever. The loop is cancelled on `RESUME`,
    `CONNECTED`, `SESSION_FINISHED`, disconnect and service destruction.
-4. **Keep the TUN policy unchanged.** The app still uses `tunPersist = false`
-   and `tun_builder_persist()` returns `false`. Pausing tears down the old TUN;
-   resuming creates a fresh one through the existing `tun_builder_establish`
-   callback. Enabling persistence would need a separate design review because
-   the app deliberately avoids reusing stale descriptors across sessions.
+4. **Keep the TUN policy unchanged.** *(Historical; superseded by the
+   2026-12-28 addendum below: TUN persistence is now enabled.)* The app used
+   `tunPersist = false` and `tun_builder_persist()` returned `false`. Pausing
+   tore down the old TUN; resuming created a fresh one through the existing
+   `tun_builder_establish` callback.
 
 ## Consequences
 
@@ -67,8 +67,9 @@ network transition should not turn into a permanent error banner.
 - A first connection that times out still produces the existing actionable
   error; the change is deliberately scoped to sessions that have already
   reached `CONNECTED`.
-- **The VPN is down while paused, so traffic is not protected during the retry
-  window.** Core's `pause()` closes the TUN (the app keeps `tunPersist = false`),
+- **Historical (superseded by the addendum below): the VPN is down while
+  paused, so traffic is not protected during the retry window.** Core's
+  `pause()` closed the TUN (the app kept `tunPersist = false`),
   and Android restores the underlying network when the TUN descriptor is closed.
   On devices without Always-on lockdown, traffic can therefore use the
   underlying network while the UI says "Reconnecting". Retries use backoff and
@@ -92,6 +93,78 @@ network transition should not turn into a permanent error banner.
 - The new JNI `resume` method is additive; `reconnect` remains unchanged for the
   notification and tile actions.
 
+## Addendum (2026-12-28): TUN persistence (A1)
+
+The android-native branch enabled OpenVPN Core's persistent TUN
+(`cfg.tunPersist = true` and `tun_builder_persist()` returns true). This
+**supersedes decision item 4** above ("Keep the TUN policy unchanged") and the
+consequences that described a torn-down TUN and an unprotected retry window.
+The retry policy (bounded backoff + jitter + explicit give-up error) is
+unchanged.
+
+**When the TUN fd is kept.** Core keeps and reuses the same TUN fd across
+in-session reconnects:
+
+- `PAUSE` → `RESUME` after a post-connect connection timeout;
+- `reconnect(0)` after a network change (Wi-Fi ↔ cellular handover);
+- automatic restarts after transport errors, ping timeouts, or a server
+  `RESTART`.
+
+If the TunBuilder options change, Core builds a new interface and switches to it
+with no gap rather than reusing mismatched options.
+
+**When the fd is closed.** The persistent fd is closed on:
+
+- final disconnect (user Disconnect, notification/tile action, service stop);
+- captive-portal pause ("Pause VPN to sign in" deliberately tears the tunnel
+  down so the portal is reachable);
+- a fatal error or the bounded retry give-up;
+- a dynamic-challenge restart;
+- `onRevoke` (VPN permission revoked or another VPN takes over).
+
+The fd is never persisted across process death or a fresh service start (see
+ADR-013): a restarted service creates a fresh native session and a fresh TUN.
+
+**Traffic exposure during reconnect.** While the persistent TUN is up and the
+VPN transport is reconnecting, Android keeps routing ordinary internet traffic
+into the TUN and Core drops it; it is **blocked**, not leaked. Home shows
+"Reconnecting…" with "Internet traffic is blocked until the VPN is back." When
+per-app split tunneling is active, apps excluded from the VPN still use the
+underlying connection and the screen adds that caveat. A captive-portal pause or
+a retry give-up closes the TUN, after which traffic is no longer protected (and
+the give-up error says so); Always-on lockdown keeps its own system-level
+block. The app still makes no guaranteed-kill-switch claim.
+
+**Known risk — hostname `remote` resuming after `PAUSE`.** Core's `resume()`
+clears the cached server address, so a profile whose `remote` is a hostname may
+re-resolve DNS while the persistent TUN is blocking the network; the resumed
+connection can then fail or time out. This needs device testing (leak-test
+matrix L-51) and is flagged here rather than treated as verified. IP-literal
+`remote` profiles are unaffected.
+
+**Related changes landed with the same branch:**
+
+- **TLS 1.2 floor:** the native config sets `tlsVersionMinOverride = "tls_1_2"`
+  (Core keyword `tls_1_2`), refusing TLS < 1.2 regardless of profile options;
+  TLS 1.3 is still negotiated when the server offers it.
+- **JNI text encoding:** error/server text crosses JNI as UTF-8 byte arrays
+  (decoded leniently in Kotlin) and credentials are passed as UTF-8 bytes,
+  rather than modified UTF-8 strings.
+- **A13 quiet stop on Android 12+:** a background sticky restart without
+  Always-on hits `ForegroundServiceStartNotAllowedException`; the service now
+  stops quietly, clears the persisted desired-connected choice, and does not
+  show a scary ERROR state.
+- **Underlying network selection:** a `NOT_VPN` callback (INTERNET + NOT_VPN,
+  validated) selects the underlying network instead of the default-network
+  callback that follows the VPN itself.
+- **Always-on/lockdown publication:** the service publishes `VpnService.isAlwaysOn()`
+  / `isLockdownEnabled()` (API 29+) in `VpnSnapshot.alwaysOn`/`.lockdown`.
+- **Unwiped Core copies:** the config and credentials copies inside Core
+  (`ovpncli.cpp`) and `JniSession::config_` in `native_bridge.cpp` are not wiped;
+  `JniSession::config_` is retained so a dynamic challenge can restart the
+  session. They remain process-memory only and are documented in
+  `docs/security.md`.
+
 ## References
 
 - Issue: [#4](https://github.com/smhasnanmonir/openvpn/issues/4)
@@ -100,6 +173,9 @@ network transition should not turn into a permanent error banner.
   (`conn_timer_callback`, `pause`, `resume`)
 - `app/src/main/cpp/engine_adapter/ovpn_client.cpp`
   (`pause_on_connection_timeout`)
+- `app/src/main/cpp/engine_adapter/ovpn_client.cpp`
+  (`tun_builder_persist`, `tunPersist`)
+- `app/src/main/cpp/native_bridge.cpp` (`JniSession::config_`)
 - `app/src/main/java/com/smhasnan/openvpn/vpn/MyVpnService.kt`
-  (`onPaused`, resume loop)
+  (`onPaused`, resume loop, TUN establish)
 - `app/src/main/java/com/smhasnan/openvpn/vpn/EngineEventMapper.kt`

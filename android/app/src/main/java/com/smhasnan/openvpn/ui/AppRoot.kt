@@ -62,6 +62,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.smhasnan.openvpn.appContainer
 import com.smhasnan.openvpn.config.ImportOutcome
 import com.smhasnan.openvpn.nativevpn.NativeEngine
+import com.smhasnan.openvpn.settings.SplitTunnelMode
 import com.smhasnan.openvpn.ui.components.ChallengeDialog
 import com.smhasnan.openvpn.ui.components.CredentialsDialog
 import com.smhasnan.openvpn.ui.components.DividerLine
@@ -244,6 +245,7 @@ fun AppRoot(
                     importing = importing,
                     portalState = portalState,
                     splitTunnelWarning = splitTunnelWarning,
+                    splitTunnelingActive = settings.splitTunnelMode != SplitTunnelMode.OFF,
                     onConnect = viewModel::requestConnect,
                     onDisconnect = viewModel::disconnect,
                     onReconnect = viewModel::reconnect,

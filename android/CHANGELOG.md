@@ -6,6 +6,18 @@ All notable changes to this project are documented here.
 
 ### Security
 
+- **Reconnect and TUN-persistence documentation (android-native A1).** The
+  persistent TUN keeps the interface up across in-session reconnects
+  (`PAUSE`/`RESUME`, network-change `reconnect(0)`, transport/ping/`RESTART`
+  retries; option changes rebuild with no gap) and closes it on final
+  disconnect, captive-portal pause, fatal error, dynamic-challenge restart,
+  `onRevoke` and retry give-up. Home now says "Reconnecting…" + "Internet
+  traffic is blocked until the VPN is back." (plus "Apps excluded from the VPN
+  still use your normal connection." when split tunneling is active);
+  CONNECTING stays neutral. Added ADR-007 addendum, ADR-002 update, security.md
+  reconnect/TLS 1.2 floor (`tls_1_2`)/unwiped Core copies/A13 notes, and leak-test
+  matrix rows L-48–L-51 (including the known hostname-`remote` resume risk).
+  `android/README.md` now says targetSdk 36.
 - **Server-certificate usage is always enforced.** Profiles with a CA have any
   `remote-cert-tls`, `remote-cert-ku` or `remote-cert-eku` lines removed and the
   canonical `remote-cert-tls server` appended at import (previously any
@@ -124,8 +136,9 @@ All notable changes to this project are documented here.
   intent URI filtering, updated trust/import policy tests, and new tests for
   settings diffing, Always-on status parsing/merge, associated-data binding and
   legacy re-encryption in the stores/codec, connect-request expiry, and the new
-  log redaction markers (298 tests in 32 suites, counted statically; the fix
-  branch was prepared on a host without the Android SDK).
+  log redaction markers (302 tests in 33 suites, counted statically; the fix
+  branch was prepared on a host without the Android SDK). Also covers the
+  reconnect wording (blocked traffic + split-tunnel caveat, neutral Connecting).
 
 ## [1.5.1] - 2026-11-12
 

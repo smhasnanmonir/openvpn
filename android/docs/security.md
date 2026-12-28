@@ -54,12 +54,23 @@ private, and avoid overstating what Android and the server guarantee.
   a custom `remote-cert-eku` (or `remote-cert-ku`) check alone is rewritten to
   the canonical `remote-cert-tls server`; its server may now fail the handshake
   if the certificate lacks the standard `serverAuth` EKU / key usage.
-- **Paused reconnect window.** After a post-connect connection timeout Core
-  pauses the session and closes the TUN; Android restores the underlying
-  network, so traffic is not protected until a resume attempt succeeds. The
-  service retries with exponential backoff and gives up with an explicit
-  "traffic is no longer protected" error after a bounded number of attempts.
-  Always-on lockdown keeps its system-level block during this window.
+- **In-session reconnect window (persistent TUN).** Since the android-native
+  branch (A1), `cfg.tunPersist = true` and `tun_builder_persist()` returns true
+  (ADR-007 addendum). During in-session reconnects — `PAUSE`/`RESUME`,
+  `reconnect(0)` after a network change, and restarts after transport errors,
+  ping timeouts or a server `RESTART` — Core keeps the TUN fd and Android keeps
+  routing ordinary traffic into it, where Core drops it until the tunnel is
+  back: internet traffic is **blocked**, not leaked. If TunBuilder options
+  change, Core builds a new interface and switches with no gap. The TUN is
+  closed on final disconnect, captive-portal pause, fatal error,
+  dynamic-challenge restart, `onRevoke`, and the bounded retry give-up; the
+  give-up error says traffic is no longer protected. Split-tunnel excluded apps
+  still bypass the VPN to the normal connection during the reconnect window and
+  the UI says so. Always-on lockdown keeps its system-level block.
+- **Known risk — hostname `remote` after `PAUSE`.** Core's `resume()` clears its
+  cached server address, so a profile with a hostname `remote` may re-resolve
+  DNS while the persistent TUN blocks the network and fail to resume. Flagged
+  for device testing (leak-test matrix L-51); not claimed as verified.
 - **System-level kill switch support.** The service handles Android's
   Always-on/lockdown start action (`VpnService.SERVICE_INTERFACE`) and connects
   the persisted selected profile with stored credentials. Settings exposes a
@@ -67,8 +78,12 @@ private, and avoid overstating what Android and the server guarantee.
   `always_on_vpn_app`/`always_on_vpn_lockdown` settings where readable
   (UNKNOWN otherwise), explains the trade-offs, and links to system VPN
   settings. The app **does not** claim a guaranteed kill switch: when lockdown
-  is off, Android restores the underlying network whenever the tunnel is down
-  (including the pause/reconnect window).
+  is off, Android restores the underlying network whenever the TUN is closed
+  (final disconnect, captive-portal pause, fatal error, challenge restart,
+  `onRevoke`, or retry give-up), and split-tunnel excluded apps always use the
+  normal connection. During an in-session reconnect the persistent TUN blocks
+  ordinary traffic, but that is a Core/TUN behaviour, not a system kill
+  switch.
 - **Tunnel DNS fail-closed by default.** `Require tunnel DNS` defaults to ON: a
   connection that would have no usable pushed resolver (and no validated
   user-configured fallback) is refused instead of silently falling back to the
@@ -146,6 +161,10 @@ channel crypto are performed by OpenVPN 3 Core 3.9 with mbedTLS 3.6.2.
 
 The app:
 
+- sets a **TLS 1.2 floor**: the native connect config sets
+  `tlsVersionMinOverride = "tls_1_2"` (Core's `tls_1_2` keyword), so TLS 1.0/1.1
+  is refused regardless of profile options; TLS 1.3 is still negotiated when
+  offered;
 - never disables certificate verification;
 - never sets an "accept all certificates" option;
 - never sets `tls-cert-profile insecure`;
@@ -212,9 +231,14 @@ explicit policy choices (ADR-010):
   `ConcurrentHashMap` (`CredentialHandoff`), not Intent extras, notification
   text, logs, or command-line arguments. The entry is removed as soon as the
   service starts.
-- Native JNI receives secret strings as JVM strings and copies them into the
+- Native JNI receives secret text as UTF-8 byte arrays and copies them into the
   OpenVPN `Config`/`ProvideCreds` structures. They are not written to disk by
-  native code.
+  native code. **Residual copies:** the config and credentials inside Core
+  (`ovpncli.cpp`) and `JniSession::config_` in `native_bridge.cpp` are not
+  wiped after use; `JniSession::config_` is deliberately retained so a dynamic
+  challenge can restart the session. These copies exist only in process memory
+  and disappear with the process; the app does not claim all native credential
+  copies are zeroized.
 - Credentials that Core inlines into a merged profile from an
   `auth-user-pass <file>` companion are extracted during import, the inline
   `<auth-user-pass>` block is replaced by a bare `auth-user-pass` directive, and
@@ -323,13 +347,14 @@ traffic.
 ## Captive portals
 
 When Android reports a captive-portal/unvalidated network, the app can offer an
-explicit "Pause VPN to sign in" action. Pausing deliberately tears the tunnel
-down so the portal can complete on the underlying network; the UI then says
-traffic is **not** protected and never shows Protected/Connected while paused.
-Once the network validates, the app reconnects the same profile with a fresh
-session. Portal detection is best-effort and OEM-dependent; the manual sign-in
-URL `http://connectivitycheck.gstatic.com/generate_204` is offered as a
-fallback. See ADR-012.
+explicit "Pause VPN to sign in" action. Unlike an in-session reconnect, a
+captive-portal pause closes the persistent TUN so the portal can complete on the
+underlying network; the UI then says traffic is **not** protected and never
+shows Protected/Connected while paused. Once the network validates, the app
+reconnects the same profile with a fresh session and TUN. Portal detection is
+best-effort and OEM-dependent; the manual sign-in URL
+`http://connectivitycheck.gstatic.com/generate_204` is offered as a fallback.
+See ADR-012.
 
 ## MTU and path-MTU black holes
 
@@ -347,15 +372,24 @@ connection and does not auto-reconnect on MTU errors.
 The app persists the profile the user asked to connect
 (`desiredConnectedProfileId`) separately from the native session. An Always-on
 system start / handled null-intent redelivery returns `START_STICKY` and
-restores a **fresh** native session from the encrypted profile and stored
-credentials; a stale fd or native pointer is never restored. A bounded
-exponential backoff with bounded jitter (5 s base, 60 s cap, 6 attempts) is used
-for post-connect pauses, then an explicit "traffic is no longer protected"
-error (ADR-007/ADR-013). There is no boot receiver: boot recovery depends on
-Android Always-on, and before the first unlock the app cannot decrypt its
-Keystore material. Force-stop disables background starts; another VPN app taking
-over stops this app's service. While reconnecting or paused there is no tunnel
-and only Android lockdown protects traffic.
+restores a **fresh** native session and **fresh** TUN from the encrypted profile
+and stored credentials; a stale fd or native pointer is never restored across
+process death or service restart. A bounded exponential backoff with bounded
+jitter (5 s base, 60 s cap, 6 attempts) is used for post-connect pauses, then an
+explicit "traffic is no longer protected" error (ADR-007/ADR-007 addendum/
+ADR-013). **During in-session reconnects** (pause/resume, network-change
+reconnect, transport/ping/RESTART retries) the persistent TUN stays up and
+ordinary traffic is blocked/dropped until the tunnel returns; split-tunnel
+excluded apps still use the underlying connection (the UI states both). **After
+the retry give-up, a fatal error, a dynamic-challenge restart, a captive-portal
+pause or `onRevoke`** the TUN is closed and only Android lockdown (if enabled)
+protects traffic. **Android 12+ background sticky restart:** when the app is not
+the Always-on VPN, a background restart that would throw
+`ForegroundServiceStartNotAllowedException` stops quietly, clears the persisted
+desired-connected choice, and shows no error banner (A13). There is no boot
+receiver: boot recovery depends on Android Always-on, and before the first
+unlock the app cannot decrypt its Keystore material. Force-stop disables
+background starts; another VPN app taking over stops this app's service.
 
 ## Supply chain and release gates
 

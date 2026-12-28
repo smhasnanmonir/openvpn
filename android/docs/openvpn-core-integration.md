@@ -268,7 +268,12 @@ bounded, backed-off retry (`PauseRetryPolicy`: 5 s initial delay, doubling to
 60 s, at most six attempts per connected session) while the network is online.
 An initial connection timeout still returns `false` and is shown as an error,
 and an exhausted retry budget fails visibly with a "traffic is no longer
-protected" message. See ADR-007.
+protected" message. With TUN persistence the interface stays up during
+`PAUSE`/`RESUME` and `resume()` clears Core's cached server address (a known
+hostname-`remote` risk; matrix L-51). See ADR-007 and its addendum.
+
+The config also sets `tlsVersionMinOverride = "tls_1_2"` (Core keyword
+`tls_1_2`) for a TLS 1.2 floor.
 
 ## Native dependency build
 
@@ -372,12 +377,16 @@ plus the submodule.
   the control-channel protection used for the initial handshake; a server that
   requires dynamic tls-crypt cannot complete a rekey with this build. See
   ADR-006.
-- **Paused reconnect gap:** a post-connect connection timeout enters Core's
-  `PAUSE` state, which tears down the old TUN. Android then restores the
-  underlying network, so traffic is not protected until a resume attempt
-  succeeds; the service retries with bounded backoff + bounded jitter and a cap,
-  then surfaces an explicit "not protected" error. A fresh TUN is created on
-  resume; `tunPersist` remains disabled by design. See ADR-007/ADR-013.
+- **In-session reconnect (persistent TUN):** `cfg.tunPersist = true` and
+  `tun_builder_persist()` returns true (A1, ADR-007 addendum). Core keeps and
+  reuses the TUN fd across `PAUSE`/`RESUME`, `reconnect(0)` after a network
+  change, and restarts after transport errors, ping timeouts or a server
+  `RESTART`; option changes rebuild the interface with no gap. Ordinary traffic
+  is blocked in the TUN while reconnecting (split-tunnel excluded apps still
+  bypass). The fd is closed on final disconnect, captive-portal pause, fatal
+  error, dynamic-challenge restart, `onRevoke` and retry give-up; after give-up
+  the service surfaces an explicit "traffic is no longer protected" error. See
+  ADR-007/ADR-013.
 - **MTU:** the pushed MTU is used by default; a fixed 1500/1400/1280 override
   is applied with `pull-filter ignore tun-mtu` + `tun-mtu N`. No automatic
   PMTU discovery or auto-reconnect fallback (ADR-010 scope; MTU is issue #10).
@@ -385,7 +394,11 @@ plus the submodule.
   enforced server/PKI-side (ADR-009).
 - **DCO** is not enabled for Android; packet processing uses the core's TUN
   path.
-- **`tunPersist`** is false; TUN is recreated per connection.
+- **`tunPersist`** is true: the TUN fd is created per session/process and reused
+  across in-session reconnects, never restored across process death/service
+  restart (ADR-002, ADR-007 addendum).
+- **TLS 1.2 floor:** the config sets `tlsVersionMinOverride = "tls_1_2"` (Core
+  keyword `tls_1_2`); TLS < 1.2 is refused, TLS 1.3 is still negotiated.
 - Android 14+ foreground service uses `specialUse`/`vpn` subtype. This requires
   a Play Console declaration for distribution; it does not use
   `systemExempted`.

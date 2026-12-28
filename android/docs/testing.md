@@ -405,19 +405,55 @@ Manual checks still required:
       server: after six bounded attempts the app must show the explicit
       "could not reconnect / traffic is no longer protected" error and stop
       claiming "Reconnecting".
-- [ ] Confirm that while paused (no tunnel) the notification/state do not claim
-      the device is protected; on a non-lockdown Always-on device Android
-      restores the underlying network as soon as the TUN descriptor closes.
+- [ ] Confirm that while reconnecting the notification/state do not claim the
+      device is protected; with TUN persistence the interface stays up and
+      ordinary traffic is dropped/blocked until the tunnel returns (see
+      "TUN persistence manual checks" below).
 - [ ] Download a known file and confirm the Home "Download" counter grows;
       upload a file and confirm "Upload" grows.
 - [ ] Confirm a first connection to an unreachable server still ends with the
       actionable connection-timeout error.
 
-Residual risk: a paused session tears down the old TUN, and Android restores
-the underlying network, so traffic is unprotected until a resume attempt
-succeeds. Retries are bounded and end with an explicit error; the app keeps
-`tunPersist = false` by design, so there is no persistent tunnel during the
-pause. See ADR-007.
+Residual risk (historical for that 2026-11-10 branch): a paused session tore
+down the old TUN, and Android restored the underlying network, so traffic was
+unprotected until a resume attempt succeeded and the app forced
+`tunPersist = false`. **That is superseded by the android-native TUN
+persistence change (A1, ADR-007 addendum):** in-session reconnects now keep the
+TUN up and ordinary traffic is blocked until the tunnel is back; the TUN is
+closed on final disconnect, captive-portal pause, fatal error,
+dynamic-challenge restart, `onRevoke` and retry give-up. See the section below
+and matrix rows L-48–L-51.
+
+## TUN persistence manual checks (android-native A1)
+
+The leak-test matrix rows live in
+[`docs/security/leak-test-matrix.md`](security/leak-test-matrix.md) §5.11:
+
+- [ ] **L-48 Pause/resume:** force a post-connect `PAUSE`, restore the network.
+      The TUN/fd stays up; ordinary traffic is dropped/blocked while Home says
+      "Reconnecting…" + "Internet traffic is blocked until the VPN is back.";
+      split-tunnel excluded apps still bypass (and the UI adds the caveat);
+      after retry give-up the TUN closes and the error says traffic is no
+      longer protected.
+- [ ] **L-49 Wi-Fi ↔ cellular handover:** `reconnect(0)` after the network
+      change reuses the TUN; no plaintext leak during reconnect; traffic
+      resumes through the tunnel.
+- [ ] **L-50 Option-change rebuild:** when TunBuilder options change across a
+      reconnect (server `RESTART` pushing changed routes/DNS, or changed
+      connect-time option), Core builds a new interface with no gap and no
+      direct leak.
+- [ ] **L-51 Hostname `remote` resuming after `PAUSE` (⚠ known risk):**
+      `resume()` clears Core's cached server address, so DNS may be resolved
+      inside the blocked persistent TUN and the resume may fail/time out.
+      Device-test with a hostname (not IP literal) `remote` and record DNS and
+      reconnect behaviour before claiming this works.
+
+Also verify on a real device/emulator: TLS 1.2 floor (`tls_1_2`) still
+negotiates TLS 1.3 when offered but refuses TLS < 1.2; on Android 12+ a
+background sticky restart without Always-on stops quietly (no ERROR banner) and
+clears the persisted desired-connected choice (A13). The unwiped Core copies
+(`ovpncli.cpp` config/credentials, `JniSession::config_` retained for challenge
+restart) stay in process memory only and are documented in `docs/security.md`.
 
 ## Security hardening pass (2026-11-10)
 
