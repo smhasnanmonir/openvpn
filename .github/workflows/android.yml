@@ -4,7 +4,13 @@ on:
   push:
     branches: ["**"]
     tags: ["v*"]
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
   pull_request:
+    paths:
+      - "android/**"
+      - ".github/workflows/android.yml"
   workflow_dispatch:
 
 concurrency:
@@ -30,19 +36,19 @@ jobs:
       JAVA_OPTS: "-Djava.net.preferIPv4Stack=true"
     steps:
       - name: Checkout with pinned OpenVPN Core submodule
-        uses: actions/checkout@v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           submodules: recursive
           fetch-depth: 0
 
       - name: Set up JDK 17
-        uses: actions/setup-java@v6
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6
         with:
           distribution: temurin
           java-version: "17"
 
       - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
+        uses: gradle/actions/setup-gradle@e8fca55a592a1b6a1217db26eec54c8faaf5aceb # v6
         with:
           # Use the project wrapper instead of a CI-preinstalled Gradle so that
           # wrapper bumps (Dependabot PRs) are actually exercised by CI.
@@ -75,7 +81,10 @@ jobs:
             "ndk;27.2.12479018" "cmake;3.22.1"
 
       - name: Cache native dependencies
-        uses: actions/cache@v6
+        # Release tags always build the native dependencies from the pinned
+        # sources so a published artifact can never contain a cached binary.
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             android/.native-deps/cache
@@ -142,21 +151,21 @@ jobs:
           GRADLE_BIN=./gradlew bash scripts/generate-sbom.sh --output build/sbom/sbom.cdx.json
 
       - name: Upload SBOM
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: sbom
           path: android/build/sbom/sbom.cdx.json
           if-no-files-found: error
 
       - name: Upload debug APK
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: app-debug
           path: android/app/build/outputs/apk/debug/app-debug.apk
           if-no-files-found: error
 
       - name: Upload test APKs
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: instrumentation-apks
           path: |
@@ -175,7 +184,7 @@ jobs:
           fi
           printf '%s' "${RELEASE_KEYSTORE_BASE64}" | base64 -d > "$RUNNER_TEMP/release.jks"
 
-      - name: Build signed release and gate the release APK
+      - name: Build signed release and gate the release APK and App Bundle
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           RELEASE_KEYSTORE_PATH: ${{ runner.temp }}/release.jks
@@ -189,9 +198,10 @@ jobs:
           export ANDROID_SDK_ROOT="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
           export ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_SDK_ROOT/ndk/27.2.12479018}"
           APK=app/build/outputs/apk/release/app-release.apk
+          AAB=app/build/outputs/bundle/release/app-release.aab
           BUILD_TOOLS="$ANDROID_SDK_ROOT/build-tools/37.0.0"
 
-          ./gradlew --no-daemon :app:assembleRelease :app:lintRelease
+          ./gradlew --no-daemon :app:assembleRelease :app:bundleRelease :app:lintRelease
 
           # Same 16 KB gate and ABI assertion as the debug APK: the artifact that
           # is published must not rely on debug-only checks.
@@ -202,6 +212,35 @@ jobs:
               exit 1
             fi
           done
+
+          # Android App Bundle (Play upload artifact): require both ABIs and run
+          # the same ELF LOAD-alignment check on every .so packaged in the bundle.
+          # (AAB zip alignment is produced by bundletool/Play, so only ELF checks
+          # apply to the .aab itself.)
+          if [[ ! -f "$AAB" ]]; then
+            echo "::error::release App Bundle not found: $AAB"
+            exit 1
+          fi
+          AAB_DIR="$RUNNER_TEMP/aab"
+          rm -rf "$AAB_DIR"
+          mkdir -p "$AAB_DIR"
+          unzip -q "$AAB" 'base/lib/*/*.so' -d "$AAB_DIR"
+          for abi in arm64-v8a x86_64; do
+            if [[ ! -f "$AAB_DIR/base/lib/${abi}/libnativevpn.so" ]]; then
+              echo "::error::expected base/lib/${abi}/libnativevpn.so in the release App Bundle"
+              exit 1
+            fi
+          done
+          mapfile -t AAB_LIBS < <(find "$AAB_DIR/base/lib" -type f -name '*.so' | sort)
+          if [[ ${#AAB_LIBS[@]} -eq 0 ]]; then
+            echo "::error::no native libraries found in the release App Bundle"
+            exit 1
+          fi
+          ELF_ARGS=()
+          for so in "${AAB_LIBS[@]}"; do
+            ELF_ARGS+=(--elf "$so")
+          done
+          bash scripts/check-16kb-alignment.sh "${ELF_ARGS[@]}"
 
           # Signature + certificate identity.
           #
@@ -272,10 +311,18 @@ jobs:
 
       - name: Upload signed release APK
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: app-release
           path: android/app/build/outputs/apk/release/app-release.apk
+          if-no-files-found: error
+
+      - name: Upload signed release App Bundle
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: app-release-bundle
+          path: android/app/build/outputs/bundle/release/app-release.aab
           if-no-files-found: error
 
   release:
@@ -287,22 +334,29 @@ jobs:
       contents: write
     steps:
       - name: Download signed APK
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: app-release
           path: release
 
+      - name: Download signed App Bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: app-release-bundle
+          path: release
+
       - name: Download SBOM
-        uses: actions/download-artifact@v8
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: sbom
           path: release
 
       - name: Publish release
-        uses: softprops/action-gh-release@v3
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3
         with:
           files: |
             release/app-release.apk
+            release/app-release.aab
             release/sbom.cdx.json
           generate_release_notes: true
           fail_on_unmatched_files: true
