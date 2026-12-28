@@ -11,7 +11,7 @@ on:
         default: "1.0.0"
 
 permissions:
-  contents: write
+  contents: read
   actions: read
 
 concurrency:
@@ -34,10 +34,9 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           cache: true
@@ -47,7 +46,9 @@ jobs:
       - name: Set release version
         run: python3 scripts/set-version.py "$TAG"
       - name: Require update signing key for a tag
-        if: github.ref_type == 'tag'
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: test -n "$MYGO_UPDATER_PRIVATE_KEY" || { echo "::error::set MYGO_UPDATER_PRIVATE_KEY"; exit 1; }
       - name: Vet and test (race)
         run: |
@@ -56,13 +57,15 @@ jobs:
           go build ./...
       - name: Vulnerability scan
         run: |
-          go install golang.org/x/vuln/cmd/govulncheck@latest
+          go install golang.org/x/vuln/cmd/govulncheck@v1.11.0
           "$(go env GOPATH)/bin/govulncheck" ./...
       - name: Build bundled helpers and SBOM
         run: |
           ./scripts/build-helpers.sh
           python3 scripts/gen-sbom.py -o build/sbom.cdx.json
       - name: Build Linux packages
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && secrets.MYGO_UPDATER_PRIVATE_KEY || '' }}
         run: go tool mygo build -platform linux/amd64,linux/arm64
       - name: Verify packages carry the helper
         run: |
@@ -73,11 +76,11 @@ jobs:
           for tar in build/linux-*/*.tar.gz; do
             tar tzf "$tar" | grep -F 'openvpn-desktop-helper' >/dev/null
           done
-          if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/desktop-v* ]]; then
             test -f build/linux-amd64/update-linux-amd64.json
             test -f build/linux-arm64/update-linux-arm64.json
           fi
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-linux
           path: |
@@ -96,7 +99,6 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
       WINDOWS_CERT_PFX_BASE64: ${{ secrets.WINDOWS_CERT_PFX_BASE64 }}
       MYGO_WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERT_PASSWORD }}
       SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
@@ -106,8 +108,8 @@ jobs:
       SIGNPATH_APP_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_APP_ARTIFACT_CONFIGURATION_SLUG || 'windows-app' }}
       SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG: ${{ vars.SIGNPATH_INSTALLER_ARTIFACT_CONFIGURATION_SLUG || 'windows-installer' }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           cache: true
@@ -117,7 +119,9 @@ jobs:
           python3 scripts/set-version.py "$TAG"
           echo "RELEASE_VERSION=${TAG#desktop-v}" >> "$GITHUB_ENV"
       - name: Check release secrets for a tag
-        if: github.ref_type == 'tag'
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           test -n "$MYGO_UPDATER_PRIVATE_KEY" || { echo "::error::set MYGO_UPDATER_PRIVATE_KEY"; exit 1; }
           # Authenticode signing is optional. The release still builds and
@@ -233,7 +237,7 @@ jobs:
       - name: Upload the unsigned app files for SignPath
         if: env.SIGNPATH_API_TOKEN != ''
         id: upload-unsigned-app
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-app-unsigned
           path: desktop/signpath-app
@@ -241,7 +245,7 @@ jobs:
 
       - name: Sign app, helper and uninstaller with SignPath
         if: env.SIGNPATH_API_TOKEN != ''
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
@@ -302,6 +306,8 @@ jobs:
 
       - name: Build the release installer with signed files
         if: env.SIGNPATH_API_TOKEN != ''
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && secrets.MYGO_UPDATER_PRIVATE_KEY || '' }}
         run: go tool mygo build -platform windows/amd64
 
       - name: Verify the release app and helper signatures
@@ -334,7 +340,7 @@ jobs:
       - name: Upload the unsigned installer for SignPath
         if: env.SIGNPATH_API_TOKEN != ''
         id: upload-unsigned-installer
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: windows-installer-unsigned
           path: desktop/signpath-installer
@@ -342,7 +348,7 @@ jobs:
 
       - name: Sign the installer with SignPath
         if: env.SIGNPATH_API_TOKEN != ''
-        uses: signpath/github-action-submit-signing-request@v3
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb # v3.3
         with:
           api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
           organization-id: ${{ env.SIGNPATH_ORGANIZATION_ID }}
@@ -377,6 +383,8 @@ jobs:
 
       - name: Build Windows app and installer
         if: env.SIGNPATH_API_TOKEN == ''
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && secrets.MYGO_UPDATER_PRIVATE_KEY || '' }}
         run: go tool mygo build -platform windows/amd64
       - name: Verify the installer and bundled helper
         run: |
@@ -384,14 +392,14 @@ jobs:
           ls build/windows-amd64/*-setup-*.exe
           test -f build/windows-amd64/openvpn-desktop-helper.exe
           test -f build/windows-amd64/OpenVPN\ Desktop.exe
-          if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/desktop-v* ]]; then
             test -f build/windows-amd64/update-windows-amd64.json
           fi
       - name: Smoke-test the real Windows service
         shell: pwsh
         working-directory: desktop
         run: ./scripts/test-windows-service.ps1
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-windows
           path: desktop/build/windows-amd64
@@ -407,7 +415,6 @@ jobs:
         shell: bash
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
       MACOS_CERT_P12_BASE64: ${{ secrets.MACOS_CERT_P12_BASE64 }}
       MACOS_CERT_PASSWORD: ${{ secrets.MACOS_CERT_PASSWORD }}
       MACOS_SIGNING_IDENTITY: ${{ secrets.MACOS_SIGNING_IDENTITY }}
@@ -415,8 +422,8 @@ jobs:
       MACOS_NOTARY_TEAM_ID: ${{ secrets.MACOS_NOTARY_TEAM_ID }}
       MACOS_NOTARY_PASSWORD: ${{ secrets.MACOS_NOTARY_PASSWORD }}
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
         with:
           go-version: "${{ env.GO_VERSION }}"
           cache: true
@@ -424,7 +431,9 @@ jobs:
       - name: Set release version
         run: python3 scripts/set-version.py "$TAG"
       - name: Check release secrets for a tag
-        if: github.ref_type == 'tag'
+        if: startsWith(github.ref, 'refs/tags/desktop-v')
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ secrets.MYGO_UPDATER_PRIVATE_KEY }}
         run: |
           test -n "$MYGO_UPDATER_PRIVATE_KEY" || { echo "::error::set MYGO_UPDATER_PRIVATE_KEY"; exit 1; }
           # Developer ID signing and notarization need a paid Apple account. The
@@ -475,6 +484,8 @@ jobs:
       - name: Build bundled helpers
         run: ./scripts/build-helpers.sh
       - name: Build macOS app and disk image
+        env:
+          MYGO_UPDATER_PRIVATE_KEY: ${{ startsWith(github.ref, 'refs/tags/desktop-v') && secrets.MYGO_UPDATER_PRIVATE_KEY || '' }}
         run: |
           ARGS=(-platform darwin/universal)
           if [[ -n "$MACOS_SIGNING_IDENTITY" ]]; then
@@ -486,7 +497,7 @@ jobs:
           set -e
           test -d "build/darwin-universal/OpenVPN Desktop.app"
           test -f "build/darwin-universal/OpenVPN Desktop.app/Contents/Resources/openvpn-desktop-helper"
-          if [[ -n "${MYGO_UPDATER_PRIVATE_KEY:-}" ]]; then
+          if [[ "${GITHUB_REF}" == refs/tags/desktop-v* ]]; then
             test -f build/darwin-universal/update-darwin-universal.json
           fi
           ls build/darwin-universal/*.dmg
@@ -504,7 +515,7 @@ jobs:
           test -d build/darwin-universal
           printf 'Built without Developer ID signing or notarization.\n' > build/darwin-universal/UNSIGNED.txt
 
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: desktop-macos
           path: desktop/build/darwin-universal
@@ -512,13 +523,16 @@ jobs:
 
   release:
     name: Draft GitHub release
-    if: github.ref_type == 'tag'
+    if: startsWith(github.ref, 'refs/tags/desktop-v')
     needs: [linux, windows, macos]
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
     steps:
-      - uses: actions/checkout@v7
-      - uses: actions/download-artifact@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
         with:
           path: dist
       - name: Assemble a deterministic asset set
@@ -528,15 +542,15 @@ jobs:
           unsigned_macos=0
           if [[ -n "$(find dist -name UNSIGNED.txt -print -quit)" ]]; then
             unsigned_macos=1
-            echo "Skipping the macOS disk image: it is not signed or notarized."
+            echo "Skipping all macOS assets: the build is not signed or notarized."
           fi
           while IFS= read -r -d '' f; do
             base="$(basename "$f")"
+            if [[ $unsigned_macos -eq 1 && "$f" == *"/desktop-macos/"* ]]; then
+              continue
+            fi
             case "$base" in
               *.dmg)
-                if [[ $unsigned_macos -eq 1 ]]; then
-                  continue
-                fi
                 cp "$f" "release-assets/$base"
                 ;;
               *.tar.gz|*.deb|*.rpm|*-setup-*.exe|update-*.json|*.delta|install.ps1|PKGBUILD|openvpn-desktop-helper.exe|sbom.cdx.json)
@@ -566,7 +580,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -e
-          if ! gh release view "$TAG" >/dev/null 2>&1; then
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            is_draft="$(gh release view "$TAG" --json isDraft --jq .isDraft)"
+            if [[ "$is_draft" != "true" ]]; then
+              echo "::error::release $TAG is already published; refusing to modify its assets"
+              exit 1
+            fi
+          else
             prerelease=""
             if [[ "${VERSION#desktop-v}" == *-* ]]; then
               prerelease="--prerelease"
