@@ -62,12 +62,12 @@ func Main(args []string, env []string) int {
 				fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
 				return 1
 			}
-			releaseLock, err := acquireSessionLockForCleanup(invokingUID(envm))
+			lock, err := acquireSessionLockForCleanup(invokingUID(envm))
 			if err != nil {
 				fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
 				return 1
 			}
-			defer releaseLock()
+			defer lock.Release()
 			_ = RemoveKillSwitch()
 			_ = restoreResolvBackup()
 			restoreStaleDNS()
@@ -138,14 +138,17 @@ func Main(args []string, env []string) int {
 
 // invokingUID returns the uid of the unprivileged caller that asked for a
 // session. Under setuid Main clears the environment and getuid() is the only
-// source; under sudo SUDO_UID is set by sudo; under pkexec PKEXEC_UID (and
-// SUDO_UID for compatibility) is set by pkexec.
+// source; under sudo SUDO_UID is set by sudo and is authoritative; under
+// pkexec PKEXEC_UID is set by pkexec. When SUDO_UID is present, PKEXEC_UID is
+// ignored.
 func invokingUID(env map[string]string) int {
-	for _, key := range []string{"PKEXEC_UID", "SUDO_UID"} {
-		if raw := strings.TrimSpace(env[key]); raw != "" {
-			if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
-				return n
-			}
+	if raw := strings.TrimSpace(env["SUDO_UID"]); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			return n
+		}
+	} else if raw := strings.TrimSpace(env["PKEXEC_UID"]); raw != "" {
+		if n, err := strconv.Atoi(raw); err == nil && n >= 0 {
+			return n
 		}
 	}
 	if uid := os.Getuid(); uid > 0 {
@@ -330,12 +333,12 @@ func runCommand(args []string, env map[string]string) int {
 		return 1
 	}
 	ownerUID := invokingUID(env)
-	releaseLock, err := acquireSessionLock(ownerUID)
+	lock, err := acquireSessionLock(ownerUID)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "openvpn-desktop helper:", err)
 		return 1
 	}
-	defer releaseLock()
+	defer lock.Release()
 	removeStaleSessions()
 	// Only one session may run at a time, so any DNS state on disk is stale.
 	restoreStaleDNS()
@@ -504,6 +507,9 @@ func runCommand(args []string, env map[string]string) int {
 	}
 
 	cmd := exec.Command(openvpn, argsOpenVPN...)
+	// The lock fd is inherited by OpenVPN (Unix) so a SIGKILLed helper does
+	// not release the session lock while OpenVPN keeps running.
+	inheritSessionLock(cmd, lock)
 	cmd.Dir = workDir
 	cmd.Env = minimalEnv(opt)
 	cmd.Stdout = os.Stdout

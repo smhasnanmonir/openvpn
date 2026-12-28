@@ -391,7 +391,10 @@ func terminateServiceChild(cmd *exec.Cmd, stopIO func() error, done <-chan struc
 // The event is created here first with a SYSTEM-only DACL; OpenVPN runs as
 // SYSTEM under the service and can open it, and no other user can signal it.
 type runStop struct {
-	event windows.Handle
+	mu     sync.Mutex
+	event  windows.Handle
+	closed bool
+	stopWG sync.WaitGroup
 }
 
 func prepareRunStop() (*runStop, []string, error) {
@@ -414,15 +417,35 @@ func prepareRunStop() (*runStop, []string, error) {
 	}
 	h, err := windows.CreateEvent(sa, 1, 0, namePtr)
 	if err != nil {
+		// CreateEvent can return a valid handle together with
+		// ERROR_ALREADY_EXISTS; do not leak it on the error path.
+		if h != 0 {
+			_ = windows.CloseHandle(h)
+		}
 		return nil, nil, fmt.Errorf("create the OpenVPN stop event: %w", err)
 	}
 	return &runStop{event: h}, []string{"--service", name, "0"}, nil
 }
 
 func (r *runStop) Close() {
-	if r != nil && r.event != 0 {
-		_ = windows.CloseHandle(r.event)
-		r.event = 0
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	if r.closed {
+		r.mu.Unlock()
+		return
+	}
+	r.closed = true
+	r.mu.Unlock()
+	// Wait for an in-flight Stop before closing the event it may be signaling.
+	r.stopWG.Wait()
+	r.mu.Lock()
+	h := r.event
+	r.event = 0
+	r.mu.Unlock()
+	if h != 0 {
+		_ = windows.CloseHandle(h)
 	}
 }
 
@@ -434,8 +457,20 @@ func (r *runStop) Stop(cmd *exec.Cmd, mgmtAddr, mgmtPass string, done <-chan str
 	if cmd == nil || cmd.Process == nil {
 		return
 	}
-	if r != nil && r.event != 0 {
-		_ = windows.SetEvent(r.event)
+	var h windows.Handle
+	if r != nil {
+		r.mu.Lock()
+		if r.closed {
+			r.mu.Unlock()
+			return
+		}
+		h = r.event
+		r.stopWG.Add(1)
+		r.mu.Unlock()
+		defer r.stopWG.Done()
+	}
+	if h != 0 {
+		_ = windows.SetEvent(h)
 	}
 	timer := time.NewTimer(5 * time.Second)
 	defer timer.Stop()

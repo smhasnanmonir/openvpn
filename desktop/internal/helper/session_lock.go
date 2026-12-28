@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -41,14 +42,35 @@ func readLockOwner(path string) (int, int) {
 	return 0, -1
 }
 
+// sessionLock owns the OS file lock on the state directory. The file is also
+// passed to OpenVPN (cmd.ExtraFiles on Unix) so the lock stays held if the
+// helper process dies while OpenVPN survives.
+type sessionLock struct {
+	file *os.File
+	once sync.Once
+}
+
+// Release unlocks and closes the lock file. It is safe to call more than once.
+func (l *sessionLock) Release() {
+	if l == nil {
+		return
+	}
+	l.once.Do(func() {
+		if l.file != nil {
+			_ = unlockFile(l.file)
+			_ = l.file.Close()
+		}
+	})
+}
+
 // acquireSessionLock refuses a second concurrent session. The lock is an OS
 // file lock (flock on Unix, LockFileEx on Windows) held for the life of the
 // run process, so the kernel releases it automatically if the helper dies
 // instead of relying on a reusable pid.
-func acquireSessionLock(ownerUID int) (func(), error) {
-	release, err := acquireSessionLockFile(ownerUID)
+func acquireSessionLock(ownerUID int) (*sessionLock, error) {
+	lock, err := acquireSessionLockFile(ownerUID)
 	if err == nil {
-		return release, nil
+		return lock, nil
 	}
 	var held *lockHeldError
 	if errors.As(err, &held) {
@@ -57,25 +79,22 @@ func acquireSessionLock(ownerUID int) (func(), error) {
 	return nil, err
 }
 
-// acquireSessionLockForCleanup takes the session lock for `run --cleanup`. A
-// live session is refused with "a session is active" unless its recorded uid
-// matches the invoking uid.
-func acquireSessionLockForCleanup(uid int) (func(), error) {
-	release, err := acquireSessionLockFile(uid)
+// acquireSessionLockForCleanup takes the session lock for `run --cleanup`. Any
+// live session refuses cleanup, even when its recorded uid matches the caller:
+// removing the table or DNS state of an active session would tear it down.
+func acquireSessionLockForCleanup(uid int) (*sessionLock, error) {
+	lock, err := acquireSessionLockFile(uid)
 	if err == nil {
-		return release, nil
+		return lock, nil
 	}
 	var held *lockHeldError
 	if errors.As(err, &held) {
-		if held.uid == uid {
-			return func() {}, nil
-		}
-		return nil, fmt.Errorf("a session is active (pid %d, uid %d); refusing to clean up while it is running", held.pid, held.uid)
+		return nil, fmt.Errorf("a session is active (pid %d); refusing to clean up", held.pid)
 	}
 	return nil, err
 }
 
-func acquireSessionLockFile(ownerUID int) (func(), error) {
+func acquireSessionLockFile(ownerUID int) (*sessionLock, error) {
 	lockPath, ownerPath := sessionLockPaths()
 	f, err := os.OpenFile(lockPath, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -97,13 +116,5 @@ func acquireSessionLockFile(ownerUID int) (func(), error) {
 		_ = f.Close()
 		return nil, err
 	}
-	released := false
-	return func() {
-		if released {
-			return
-		}
-		released = true
-		_ = unlockFile(f)
-		_ = f.Close()
-	}, nil
+	return &sessionLock{file: f}, nil
 }
