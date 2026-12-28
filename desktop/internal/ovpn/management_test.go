@@ -1,6 +1,10 @@
 package ovpn
 
 import (
+	"bufio"
+	"encoding/base64"
+	"fmt"
+	"net"
 	"strings"
 	"testing"
 	"time"
@@ -95,18 +99,14 @@ func TestRetryPolicy(t *testing.T) {
 	}
 }
 
-func TestCredentialsFileSCRV1(t *testing.T) {
+func TestCredentialsFileAlwaysPlain(t *testing.T) {
 	got := credentialsFile(model.Credentials{Username: "user", Password: "pass", Response: "123456"}, true)
 	lines := strings.Split(got, "\n")
-	if len(lines) < 3 || lines[0] != "user" {
+	if len(lines) < 3 || lines[0] != "user" || lines[1] != "pass" {
 		t.Fatalf("unexpected credentials file %q", got)
 	}
-	if !strings.HasPrefix(lines[1], "SCRV1:") {
-		t.Fatalf("expected SCRV1, got %q", lines[1])
-	}
-	plain := credentialsFile(model.Credentials{Username: "user", Password: "pass"}, false)
-	if strings.Contains(plain, "SCRV1:") {
-		t.Fatalf("unexpected SCRV1 in plain credentials: %q", plain)
+	if strings.Contains(got, "SCRV1:") {
+		t.Fatalf("credentials file must not wrap SCRV1: %q", got)
 	}
 }
 
@@ -119,5 +119,63 @@ func TestClassifyLog(t *testing.T) {
 	}
 	if classifyLog("OpenVPN 2.7.0 started") != model.LogInfo {
 		t.Fatal("start line should be info")
+	}
+}
+
+func TestManagementStaticChallengeResponse(t *testing.T) {
+	cases := []struct {
+		name   string
+		flags  int
+		expect string
+	}{
+		{"scrv1", 0, "SCRV1:" + base64.StdEncoding.EncodeToString([]byte("pass")) + ":" + base64.StdEncoding.EncodeToString([]byte("654321"))},
+		{"concat", 2, "pass654321"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			client, server := net.Pipe()
+			got := make(chan []string, 1)
+			go func() {
+				defer server.Close()
+				r := bufio.NewReader(server)
+				for i := 0; i < 3; i++ {
+					if _, err := r.ReadString('\n'); err != nil {
+						return
+					}
+				}
+				_, _ = server.Write([]byte("SUCCESS: state on\nSUCCESS: bytecount interval changed\nEND\n"))
+				_, _ = server.Write([]byte(fmt.Sprintf(">PASSWORD:Need 'Auth' username/password SC:%d,Enter token\n", tc.flags)))
+				var lines []string
+				for i := 0; i < 2; i++ {
+					l, err := r.ReadString('\n')
+					if err != nil {
+						return
+					}
+					lines = append(lines, strings.TrimSpace(l))
+				}
+				_, _ = server.Write([]byte("SUCCESS: 'Auth' username entered, but not yet verified\nSUCCESS: 'Auth' password entered, but not yet verified\n"))
+				got <- lines
+			}()
+			c, err := newManagementClient(client, "", AuthCredentials{Username: "user", Password: "pass", Response: "654321"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer c.Close()
+			select {
+			case lines := <-got:
+				if len(lines) != 2 {
+					t.Fatalf("lines = %v", lines)
+				}
+				if lines[0] != `username "Auth" "user"` {
+					t.Fatalf("username line = %q", lines[0])
+				}
+				wantPass := `password "Auth" "` + tc.expect + `"`
+				if lines[1] != wantPass {
+					t.Fatalf("password line = %q, want %q", lines[1], wantPass)
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("timed out waiting for management password response")
+			}
+		})
 	}
 }

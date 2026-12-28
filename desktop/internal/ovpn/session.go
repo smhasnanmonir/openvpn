@@ -4,7 +4,6 @@ import (
 	"bufio"
 	"context"
 	"crypto/rand"
-	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -225,9 +224,12 @@ func startLocal(ctx context.Context, spec Spec, useStdinEOF bool) (*Session, err
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	credsPath := ""
-	if spec.Credentials.Username != "" || spec.Credentials.Password != "" || spec.Credentials.Response != "" {
+	// Static-challenge profiles answer the username/password/response over the
+	// management interface (--management-query-passwords); no auth file is
+	// written so OpenVPN cannot wrap an SCRV1 value a second time.
+	if !spec.StaticChallenge && (spec.Credentials.Username != "" || spec.Credentials.Password != "" || spec.Credentials.Response != "") {
 		credsPath = filepath.Join(tempDir, "credentials")
-		if err := writePrivate(credsPath, credentialsFile(spec.Credentials, spec.StaticChallenge)); err != nil {
+		if err := writePrivate(credsPath, credentialsFile(spec.Credentials, false)); err != nil {
 			s.cleanup()
 			return nil, err
 		}
@@ -321,7 +323,11 @@ func startLocal(ctx context.Context, spec Spec, useStdinEOF bool) (*Session, err
 	mgmtCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
 	dialCh := make(chan mgmtDialResult, 1)
 	go func() {
-		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second)
+		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second, AuthCredentials{
+			Username: spec.Credentials.Username,
+			Password: spec.Credentials.Password,
+			Response: spec.Credentials.Response,
+		})
 		dialCh <- mgmtDialResult{mgmt: mgmt, err: err}
 	}()
 	select {
@@ -847,13 +853,11 @@ func writePrivate(path, content string) error {
 }
 
 func credentialsFile(c model.Credentials, staticChallenge bool) string {
-	pass := c.Password
-	if staticChallenge && c.Response != "" {
-		// OpenVPN's SCRV1 format: SCRV1:<base64(password)>:<base64(response)>.
-		pass = "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(c.Password)) +
-			":" + base64.StdEncoding.EncodeToString([]byte(c.Response))
-	}
-	return c.Username + "\n" + pass + "\n"
+	// Static-challenge profiles use --management-query-passwords instead of an
+	// auth file (OpenVPN would otherwise wrap the response on stdin a second
+	// time). The file always holds the plain username/password.
+	_ = staticChallenge
+	return c.Username + "\n" + c.Password + "\n"
 }
 
 func freePort() (int, error) {

@@ -119,9 +119,10 @@ EOF
     need visudo
     echo "==> installing the sudoers rule ${SUDOERS_FILE}"
     cat > "$SUDOERS_FILE" <<EOF
-# OpenVPN Desktop privileged helper. Only this root-owned binary's `run`
-# subcommand may run as root without a password; install/uninstall, dns-up,
-# cleanup and kill-switch commands require a real root invocation.
+# OpenVPN Desktop privileged helper. Only this root-owned binary's run
+# subcommand may run as root without a password. This file replaces any older
+# broad rule that allowed arbitrary helper arguments (for example install
+# --helper or cleanup).
 ALL ALL=(root) NOPASSWD: ${HELPER} run *
 EOF
     chmod 0440 "$SUDOERS_FILE"

@@ -12,6 +12,7 @@ import (
 	"unsafe"
 
 	"golang.org/x/sys/windows"
+	"golang.org/x/sys/windows/registry"
 	"golang.org/x/sys/windows/svc"
 	"golang.org/x/sys/windows/svc/mgr"
 
@@ -97,6 +98,10 @@ func openNoReparse(path string, isDir bool, access uint32) (windows.Handle, erro
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_REPARSE_POINT != 0 {
 		windows.CloseHandle(h)
 		return 0, fmt.Errorf("%s is a reparse point", path)
+	}
+	if err := serviceproto.VerifyFinalPath(h, path); err != nil {
+		windows.CloseHandle(h)
+		return 0, err
 	}
 	isDirectory := info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0
 	if isDir != isDirectory {
@@ -235,6 +240,50 @@ func protectConfigFiles(systemPath, userConfig, userSID string) error {
 	return nil
 }
 
+// validateUserConfigProfile requires the per-user token file to lie under the
+// profile directory registered for the installing SID. With over-the-shoulder
+// UAC the elevated process otherwise sees the administrator's identity; the
+// unelevated GUI must pass its own SID and cannot use it to write a token file
+// into another account's profile or an arbitrary location.
+func validateUserConfigProfile(userConfig, userSID string) error {
+	profileDir, err := userProfileDir(userSID)
+	if err != nil {
+		return err
+	}
+	if !pathWithinProfile(userConfig, profileDir) {
+		return fmt.Errorf("--user-config %s is not under the profile directory %s of user %s; pass the current user's --user-sid", userConfig, profileDir, userSID)
+	}
+	return nil
+}
+
+func userProfileDir(userSID string) (string, error) {
+	if strings.TrimSpace(userSID) == "" {
+		return "", errors.New("user SID is required to validate --user-config")
+	}
+	k, err := registry.OpenKey(registry.LOCAL_MACHINE,
+		`SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\`+userSID,
+		registry.QUERY_VALUE)
+	if err != nil {
+		return "", fmt.Errorf("look up the profile directory for %s: %w", userSID, err)
+	}
+	defer k.Close()
+	dir, _, err := k.GetStringValue("ProfileImagePath")
+	if err != nil || strings.TrimSpace(dir) == "" {
+		return "", fmt.Errorf("read ProfileImagePath for %s: %w", userSID, err)
+	}
+	return filepath.Clean(dir), nil
+}
+
+func pathWithinProfile(path, profileDir string) bool {
+	p := filepath.Clean(path)
+	base := filepath.Clean(profileDir)
+	if p == "" || base == "" || !filepath.IsAbs(p) || !filepath.IsAbs(base) {
+		return false
+	}
+	prefix := base + string(filepath.Separator)
+	return len(p) > len(prefix) && strings.EqualFold(p[:len(prefix)], prefix)
+}
+
 // InstalledVersion returns the version written by the last install, or "".
 func InstalledVersion() string {
 	target, err := installedHelperPath()
@@ -268,6 +317,9 @@ func Install(opts Options) error {
 	opts.UserSID = userSID
 	opts, err = normalize(opts)
 	if err != nil {
+		return err
+	}
+	if err := validateUserConfigProfile(opts.UserConfig, opts.UserSID); err != nil {
 		return err
 	}
 	target, err := installedHelperPath()
@@ -326,6 +378,9 @@ func Install(opts Options) error {
 		{Type: mgr.ServiceRestart, Delay: 60 * time.Second},
 	}, 86400); err != nil {
 		return fmt.Errorf("set service recovery actions: %w", err)
+	}
+	if err := s.SetRecoveryActionsOnNonCrashFailures(true); err != nil {
+		return fmt.Errorf("set service recovery on non-crash failures: %w", err)
 	}
 	if err := s.Start(); err != nil {
 		return fmt.Errorf("start service: %w", err)

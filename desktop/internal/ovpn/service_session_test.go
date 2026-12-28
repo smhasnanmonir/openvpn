@@ -4,8 +4,12 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +31,50 @@ func serviceSpec(addr string) Spec {
 		Settings: settings.Default(),
 		DataDir:  "",
 	}
+}
+
+const testServiceToken = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+// listenFakeService runs a fake helper service over the same transport that
+// serviceproto.Dial uses on this platform (named pipe, Unix socket or TCP),
+// with the production mutual-auth handshake. The Endpoint override is a
+// test-only field that is never read from the JSON config.
+func listenFakeService(t *testing.T) (net.Listener, serviceproto.Config) {
+	t.Helper()
+	cfg := serviceproto.Config{Addr: serviceproto.ListenAddr, Token: testServiceToken}
+	switch runtime.GOOS {
+	case "windows":
+		sid, err := serviceproto.ProcessUserSID()
+		if err != nil {
+			t.Fatal(err)
+		}
+		cfg.UserSID = sid
+		cfg.Endpoint = fmt.Sprintf(`\\.\pipe\OpenVPNDesktopTest-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	case "darwin":
+		cfg.Endpoint = filepath.Join(t.TempDir(), "helper.sock")
+	default:
+		probe, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := probe.Addr().String()
+		probe.Close()
+		cfg.Addr = addr
+		cfg.Endpoint = addr
+	}
+	ln, err := serviceproto.Listen(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ln.Close() })
+	return ln, cfg
+}
+
+func serviceSpecForConfig(cfg serviceproto.Config) Spec {
+	spec := serviceSpec(cfg.Addr)
+	spec.Helper.ServiceAddr = cfg.Addr
+	spec.Helper.ServiceEndpoint = cfg.Endpoint
+	return spec
 }
 
 // serveTestMgmt starts a minimal management server on addr. The returned
@@ -77,17 +125,16 @@ func serveTestMgmt(addr, password string) (net.Listener, error) {
 // TestServiceEarlyErrorIsReturned covers D17: a service error/exit before the
 // management dial finishes must be surfaced immediately with its text.
 func TestServiceEarlyErrorIsReturned(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	ln, cfg := listenFakeService(t)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
+		if err := serviceproto.ServerHandshake(conn, cfg.Token); err != nil {
+			return
+		}
 		var job serviceproto.Job
 		if err := json.NewDecoder(conn).Decode(&job); err != nil {
 			return
@@ -96,7 +143,7 @@ func TestServiceEarlyErrorIsReturned(t *testing.T) {
 		_, _ = io.Copy(io.Discard, conn)
 	}()
 	start := time.Now()
-	s, err := Start(context.Background(), serviceSpec(ln.Addr().String()))
+	s, err := Start(context.Background(), serviceSpecForConfig(cfg))
 	if err == nil {
 		s.Stop()
 		t.Fatal("expected an error from the service")
@@ -111,11 +158,7 @@ func TestServiceEarlyErrorIsReturned(t *testing.T) {
 
 // TestServiceStopWaitsForExitMessage covers D18 and D42.
 func TestServiceStopWaitsForExitMessage(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	ln, cfg := listenFakeService(t)
 	stopSeen := make(chan struct{}, 1)
 	go func() {
 		conn, err := ln.Accept()
@@ -123,6 +166,9 @@ func TestServiceStopWaitsForExitMessage(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		if err := serviceproto.ServerHandshake(conn, cfg.Token); err != nil {
+			return
+		}
 		dec := json.NewDecoder(conn)
 		var job serviceproto.Job
 		if err := dec.Decode(&job); err != nil {
@@ -146,7 +192,7 @@ func TestServiceStopWaitsForExitMessage(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s, err := Start(ctx, serviceSpec(ln.Addr().String()))
+	s, err := Start(ctx, serviceSpecForConfig(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -190,17 +236,16 @@ func TestServiceStopTimeoutSurfacesError(t *testing.T) {
 	oldWait := serviceStopWait
 	serviceStopWait = 80 * time.Millisecond
 	defer func() { serviceStopWait = oldWait }()
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	ln, cfg := listenFakeService(t)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
 		defer conn.Close()
+		if err := serviceproto.ServerHandshake(conn, cfg.Token); err != nil {
+			return
+		}
 		dec := json.NewDecoder(conn)
 		var job serviceproto.Job
 		if err := dec.Decode(&job); err != nil {
@@ -218,7 +263,7 @@ func TestServiceStopTimeoutSurfacesError(t *testing.T) {
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	s, err := Start(ctx, serviceSpec(ln.Addr().String()))
+	s, err := Start(ctx, serviceSpecForConfig(cfg))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -245,11 +290,7 @@ func TestServiceStopTimeoutSurfacesError(t *testing.T) {
 }
 
 func TestServiceStartCancelWaitsForStop(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer ln.Close()
+	ln, cfg := listenFakeService(t)
 	stopSeen := make(chan struct{}, 1)
 	go func() {
 		conn, err := ln.Accept()
@@ -257,6 +298,9 @@ func TestServiceStartCancelWaitsForStop(t *testing.T) {
 			return
 		}
 		defer conn.Close()
+		if err := serviceproto.ServerHandshake(conn, cfg.Token); err != nil {
+			return
+		}
 		dec := json.NewDecoder(conn)
 		var job serviceproto.Job
 		if err := dec.Decode(&job); err != nil {
@@ -273,7 +317,7 @@ func TestServiceStartCancelWaitsForStop(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 	defer cancel()
 	start := time.Now()
-	s, err := Start(ctx, serviceSpec(ln.Addr().String()))
+	s, err := Start(ctx, serviceSpecForConfig(cfg))
 	if err == nil {
 		s.Stop()
 		t.Fatal("expected a context error")

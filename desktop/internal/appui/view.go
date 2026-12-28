@@ -963,7 +963,7 @@ func (a *App) settings(c *ui.Context) {
 	a.settingsCard(c, "Kill switch and public IP", func() {
 		if runtime.GOOS == "linux" {
 			a.switchRow(c, &a.killSwitch, "Kill switch (nftables)",
-				"Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `openvpn-desktop-helper cleanup` to restore networking.")
+				"Drop all traffic outside the tunnel except loopback, DHCP, IPv6 neighbour discovery and the VPN server. Off by default. If the app is force-killed while it is on, run `sudo openvpn-desktop-helper run --cleanup` to restore networking.")
 		} else {
 			ui.Text(c, "The nftables kill switch is implemented for Linux only.").FontSize(12).TextColor(t.TextMuted).Wrap()
 		}

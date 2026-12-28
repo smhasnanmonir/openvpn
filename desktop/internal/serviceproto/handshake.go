@@ -17,7 +17,7 @@ import (
 // ProtocolVersion is sent in the first frame and echoed in the server reply.
 // A mismatch fails with an explicit error instead of hanging or
 // misinterpreting the stream.
-const ProtocolVersion uint16 = 2
+const ProtocolVersion uint16 = 3
 
 const (
 	handshakeMagic  = "OVPD"

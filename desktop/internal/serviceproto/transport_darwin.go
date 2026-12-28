@@ -16,29 +16,46 @@ const defaultSocketPath = "/Library/Application Support/OpenVPN Desktop/helper.s
 
 // Listen binds a Unix socket inside the root-owned 0755 helper directory. The
 // socket is mode 0666 so the unprivileged GUI user can connect; the token
-// challenge-response and the root-owned directory prevent impersonation.
+// challenge-response, peer-credential check and the root-owned directory
+// prevent impersonation.
 func Listen(cfg Config) (net.Listener, error) {
-	_ = cfg
-	dir := filepath.Dir(defaultSocketPath)
-	if err := ensureSocketDir(dir); err != nil {
-		return nil, err
-	}
-	if st, err := os.Lstat(defaultSocketPath); err == nil {
-		if st.Mode()&os.ModeSocket == 0 {
-			return nil, fmt.Errorf("%s exists and is not a socket", defaultSocketPath)
+	path := defaultSocketPath
+	if cfg.Endpoint != "" {
+		path = cfg.Endpoint
+		dir := filepath.Dir(path)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			return nil, err
 		}
-		if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Uid != 0 {
-			return nil, fmt.Errorf("%s is not owned by root", defaultSocketPath)
+		if st, err := os.Lstat(dir); err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+			return nil, fmt.Errorf("%s is not a real directory", dir)
 		}
-		if err := os.Remove(defaultSocketPath); err != nil {
+	} else {
+		if err := ensureSocketDir(filepath.Dir(path)); err != nil {
 			return nil, err
 		}
 	}
-	ln, err := net.Listen("unix", defaultSocketPath)
+	if st, err := os.Lstat(path); err == nil {
+		if st.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("%s exists and is not a socket", path)
+		}
+		if cfg.Endpoint == "" {
+			if sys, ok := st.Sys().(*syscall.Stat_t); !ok || sys.Uid != 0 {
+				return nil, fmt.Errorf("%s is not owned by root", path)
+			}
+		}
+		if err := os.Remove(path); err != nil {
+			return nil, err
+		}
+	}
+	ln, err := net.Listen("unix", path)
 	if err != nil {
 		return nil, err
 	}
-	if err := os.Chmod(defaultSocketPath, 0o666); err != nil {
+	mode := os.FileMode(0o666)
+	if cfg.Endpoint != "" {
+		mode = 0o600
+	}
+	if err := os.Chmod(path, mode); err != nil {
 		ln.Close()
 		return nil, err
 	}
@@ -72,7 +89,12 @@ func ensureSocketDir(dir string) error {
 }
 
 func dialTransport(ctx context.Context, cfg Config) (net.Conn, error) {
-	_ = cfg
+	path := defaultSocketPath
+	if cfg.Endpoint != "" {
+		path = cfg.Endpoint
+	}
 	d := net.Dialer{Timeout: 10 * time.Second}
-	return d.DialContext(ctx, "unix", defaultSocketPath)
+	return d.DialContext(ctx, "unix", path)
 }
+
+func ProcessUserSID() (string, error) { return "", nil }

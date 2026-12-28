@@ -31,6 +31,7 @@ type HelperInfo struct {
 	Detail           string
 	ServiceAddr      string
 	ServiceToken     string
+	ServiceEndpoint  string
 	SelfDir          string
 	ResourcesDir     string
 	BundledPath      string
@@ -270,7 +271,15 @@ func findServiceHelper(resourcesDir string) HelperInfo {
 		}
 		return HelperInfo{Detail: "cannot read the helper service configuration: " + err.Error(), BundledPath: bundled}
 	}
-	return HelperInfo{Mode: PrivilegeService, ServiceAddr: cfg.Addr, ServiceToken: cfg.Token, Available: true, Detail: "via the installed helper service", BundledPath: bundled}
+	if (runtime.GOOS == "windows" && cfg.UserSID == "") || (runtime.GOOS == "darwin" && cfg.UserUID == 0) {
+		return HelperInfo{
+			Detail:           "the installed helper service is out of date; update the privileged helper",
+			BundledPath:      bundled,
+			VersionMismatch:  true,
+			InstallAvailable: bundled != "" && installSupported(bundled),
+		}
+	}
+	return HelperInfo{Mode: PrivilegeService, ServiceAddr: cfg.Addr, ServiceToken: cfg.Token, ServiceEndpoint: cfg.Endpoint, Available: true, Detail: "via the installed helper service", BundledPath: bundled}
 }
 
 // Command builds the exec.Cmd that launches the helper. The helper replaces

@@ -108,3 +108,15 @@ func TestInstalledHelperPathInProgramFiles(t *testing.T) {
 		t.Fatalf("path = %q", p)
 	}
 }
+
+func TestPathWithinProfile(t *testing.T) {
+	if !pathWithinProfile(`C:\Users\alice\AppData\Roaming\openvpn-desktop\service.json`, `C:\Users\alice`) {
+		t.Fatal("path under the profile was rejected")
+	}
+	if pathWithinProfile(`C:\Users\alice2\AppData\service.json`, `C:\Users\alice`) {
+		t.Fatal("sibling path was accepted")
+	}
+	if pathWithinProfile(`C:\Users\alice`, `C:\Users\alice`) {
+		t.Fatal("profile directory itself was accepted as a file path")
+	}
+}

@@ -36,6 +36,9 @@ func readConfigFile(path string) ([]byte, error) {
 	if info.FileAttributes&windows.FILE_ATTRIBUTE_DIRECTORY != 0 {
 		return nil, fmt.Errorf("%s is a directory", path)
 	}
+	if err := VerifyFinalPath(h, path); err != nil {
+		return nil, err
+	}
 	sd, err := windows.GetSecurityInfo(h, windows.SE_FILE_OBJECT, windows.OWNER_SECURITY_INFORMATION)
 	if err != nil {
 		return nil, fmt.Errorf("read the owner of %s: %w", path, err)

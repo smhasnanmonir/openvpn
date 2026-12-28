@@ -99,7 +99,39 @@ func New(v *vault.Vault, dataDir string, helper ovpn.HelperInfo, notifier Notifi
 			s.snap.Details.Protocol = p.Summary.Metadata.ProtocolLabel()
 		}
 	}
+	// Recover a kill-switch table left installed by a crash. The helper keeps
+	// the table until `run --cleanup` on the final stop.
+	if runtime.GOOS == "linux" && s.helper.Available && s.helper.Mode != ovpn.PrivilegeService &&
+		v.Settings().KillSwitch {
+		go s.recoverKillSwitch(s.Helper())
+	}
 	return s
+}
+
+func (s *Service) recoverKillSwitch(h ovpn.HelperInfo) {
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := ovpn.CleanupKillSwitch(ctx, h); err != nil && !strings.Contains(strings.ToLower(err.Error()), "canceled") {
+		s.addLog(model.LogWarn, "Kill-switch startup cleanup: "+err.Error())
+	}
+}
+
+// cleanupKillSwitch removes the Linux nftables kill switch after the final
+// stop of a session (Disconnect, fatal failure, retries exhausted, Close or
+// Lock). On other platforms it is a no-op.
+func (s *Service) cleanupKillSwitch(cfg settings.Settings) {
+	if runtime.GOOS != "linux" || !cfg.KillSwitch {
+		return
+	}
+	h := s.Helper()
+	if h.Mode == ovpn.PrivilegeService || !h.Available {
+		return
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	if err := ovpn.CleanupKillSwitch(ctx, h); err != nil {
+		s.addLog(model.LogWarn, "Kill-switch cleanup: "+err.Error())
+	}
 }
 
 // Vault exposes the vault for the settings/profile screens.
@@ -431,6 +463,10 @@ func (s *Service) Connect(profileID string, creds model.Credentials) error {
 }
 
 func (s *Service) runLoop(ctx context.Context, gen uint64, stored model.StoredProfile, creds model.Credentials, runtimeConfig string, fallback []string, cfg settings.Settings) {
+	// Every exit from this loop is a final stop (Disconnect, fatal error,
+	// retries exhausted, or Close/Lock): remove the kill switch table if it
+	// was enabled for this session. In-session retries keep it installed.
+	defer s.cleanupKillSwitch(cfg)
 	policy := retryPolicy()
 	attempts := 0
 	firstAttempt := true
@@ -579,6 +615,11 @@ func (s *Service) consume(ctx context.Context, gen uint64, session *ovpn.Session
 			}
 			switch ev.State {
 			case model.StateConnected:
+				if fatal || stopRequested {
+					// A fatal error already stopped this session; ignore a
+					// late CONNECTED event instead of clearing the fatal flag.
+					continue
+				}
 				s.mu.Lock()
 				if s.gen != gen {
 					s.mu.Unlock()
@@ -921,7 +962,10 @@ func fatalLogReason(line string) (string, bool) {
 	if strings.Contains(lower, "require tunnel dns") ||
 		strings.Contains(lower, "dns-up") ||
 		strings.Contains(lower, "no usable tunnel dns") ||
-		strings.Contains(lower, "dns requests cannot leak") {
+		strings.Contains(lower, "dns requests cannot leak") ||
+		strings.Contains(lower, "dns policy refused") ||
+		strings.Contains(lower, "dns-refused") ||
+		strings.Contains(lower, "fail-closed dns policy") {
 		return dnsPolicyMessage, true
 	}
 	if certificateVerifyFailed(lower) {
@@ -967,6 +1011,9 @@ func fatalConnectError(msg string) bool {
 	for _, marker := range []string{
 		"no ca certificate", "no ca", "peer-fingerprint", "aead-only", "non-aead",
 		"not installed", "privileged helper", "must run as root", "openvpn not found",
+		"dns policy refused", "dns-refused", "dns requests cannot leak", "require tunnel dns",
+		"no usable tunnel dns", "helper service is not running", "reinstall the helper",
+		"update the privileged helper", "out of date",
 	} {
 		if strings.Contains(lower, marker) {
 			return true

@@ -222,19 +222,31 @@ func TestTLSKeyNegotiationFailureIsRetryable(t *testing.T) {
 }
 
 func TestFatalFlagsResetOnConnected(t *testing.T) {
+	// P7: a fatal VERIFY ERROR stops the session immediately. A CONNECTED
+	// event racing behind it must not reset/clear the fatal flag or trigger a
+	// retry; the session ends as a deterministic certificate error.
 	t.Setenv("FAKE_HELPER_MODE", "connected-exit")
 	t.Setenv("FAKE_HELPER_MGMT_LOG", "VERIFY ERROR: depth=0, CN=bad")
-	defer shortRetryPolicy(1)()
+	record := filepath.Join(t.TempDir(), "launches.txt")
+	t.Setenv("FAKE_HELPER_RECORD", record)
+	defer shortRetryPolicy(3)()
 	svc, id, creds := newFakeService(t, "")
 	if err := svc.Connect(id, creds); err != nil {
 		t.Fatal(err)
 	}
 	snap := waitFakeTerminal(t, svc, 5*time.Second)
-	if strings.Contains(strings.ToLower(snap.Error), "certificate") {
-		t.Fatalf("fatal flag was sticky after CONNECTED: %q", snap.Error)
+	if snap.State != model.StateError || !strings.Contains(strings.ToLower(snap.Error), "certificate") {
+		t.Fatalf("expected a fatal certificate error, got state=%s error=%q", snap.State, snap.Error)
 	}
-	if !strings.Contains(snap.Error, "could not be restored") {
-		t.Fatalf("expected a retry-budget error, got %q", snap.Error)
+	if strings.Contains(snap.Error, "could not be restored") {
+		t.Fatalf("fatal certificate error was retried: %q", snap.Error)
+	}
+	data, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if lines := strings.Split(strings.TrimSpace(string(data)), "\n"); len(lines) != 1 {
+		t.Fatalf("expected exactly one launch, got %d:\n%s", len(lines), data)
 	}
 }
 
@@ -277,8 +289,8 @@ func TestStaticChallengeResponseNotReplayed(t *testing.T) {
 	if len(lines) != 1 {
 		t.Fatalf("expected exactly one launch, got %d:\n%s", len(lines), data)
 	}
-	if !strings.Contains(lines[0], "SCRV1:") {
-		t.Fatalf("first launch did not include the SCRV1 response: %s", lines[0])
+	if strings.Contains(lines[0], "--credentials") || strings.Contains(lines[0], "SCRV1") {
+		t.Fatalf("static-challenge profile must not pass an auth file/SCRV1: %s", lines[0])
 	}
 }
 

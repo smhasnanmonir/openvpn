@@ -3,6 +3,7 @@ package ovpn
 import (
 	"bufio"
 	"context"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"net"
@@ -33,10 +34,19 @@ type ManagementEvent struct {
 	Message     string
 }
 
+// AuthCredentials are the user/password/static-challenge response supplied to
+// OpenVPN when --management-query-passwords is used.
+type AuthCredentials struct {
+	Username string
+	Password string
+	Response string
+}
+
 // ManagementClient speaks the OpenVPN 2.x management protocol over TCP.
 type ManagementClient struct {
 	conn      net.Conn
 	password  string
+	auth      *AuthCredentials
 	events    chan ManagementEvent
 	done      chan struct{}
 	gotState  chan struct{}
@@ -48,7 +58,7 @@ type ManagementClient struct {
 // DialManagement connects to a management endpoint, authenticates, enables
 // state and bytecount notifications, and returns a client whose Events channel
 // receives parsed lines.
-func DialManagement(ctx context.Context, addr, password string, timeout time.Duration) (*ManagementClient, error) {
+func DialManagement(ctx context.Context, addr, password string, timeout time.Duration, auth ...AuthCredentials) (*ManagementClient, error) {
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
@@ -58,7 +68,7 @@ func DialManagement(ctx context.Context, addr, password string, timeout time.Dur
 		d := net.Dialer{Timeout: 2 * time.Second}
 		conn, err := d.DialContext(ctx, "tcp", addr)
 		if err == nil {
-			c, err := newManagementClient(conn, password)
+			c, err := newManagementClient(conn, password, auth...)
 			if err == nil {
 				return c, nil
 			}
@@ -81,13 +91,17 @@ func DialManagement(ctx context.Context, addr, password string, timeout time.Dur
 	}
 }
 
-func newManagementClient(conn net.Conn, password string) (*ManagementClient, error) {
+func newManagementClient(conn net.Conn, password string, auth ...AuthCredentials) (*ManagementClient, error) {
 	c := &ManagementClient{
 		conn:     conn,
 		password: password,
 		events:   make(chan ManagementEvent, 256),
 		done:     make(chan struct{}),
 		gotState: make(chan struct{}),
+	}
+	if len(auth) > 0 {
+		a := auth[0]
+		c.auth = &a
 	}
 	reader := bufio.NewReader(conn)
 	if password != "" {
@@ -220,6 +234,10 @@ func (c *ManagementClient) readLoop(reader *bufio.Reader) {
 		if line == "" {
 			continue
 		}
+		if strings.HasPrefix(line, ">PASSWORD:") {
+			c.handlePasswordLine(line)
+			continue
+		}
 		ev, ok := ParseManagementLine(line)
 		if ok && ev.Kind == "state" {
 			c.stateOnce.Do(func() { close(c.gotState) })
@@ -243,6 +261,51 @@ func (c *ManagementClient) readLoop(reader *bufio.Reader) {
 			return
 		}
 	}
+}
+
+// handlePasswordLine answers OpenVPN's >PASSWORD:Need 'Auth' query when
+// --management-query-passwords is enabled. For a static challenge, OpenVPN
+// does not wrap the password itself in the management path, so this client
+// sends SCRV1:<base64(password)>:<base64(response)> (or password||response
+// when the SC flags carry the concat bit, value 2).
+func (c *ManagementClient) handlePasswordLine(line string) {
+	if c.auth == nil || !strings.HasPrefix(line, ">PASSWORD:Need ") {
+		return
+	}
+	rest := strings.TrimPrefix(line, ">PASSWORD:Need ")
+	if !strings.HasPrefix(rest, "'") {
+		return
+	}
+	end := strings.Index(rest[1:], "'")
+	if end < 0 {
+		return
+	}
+	typeName := rest[1 : 1+end]
+	if typeName != "Auth" {
+		return
+	}
+	password := c.auth.Password
+	if idx := strings.Index(line, " SC:"); idx >= 0 {
+		flagsText := line[idx+4:]
+		if comma := strings.IndexByte(flagsText, ','); comma >= 0 {
+			flagsText = flagsText[:comma]
+		}
+		flags, _ := strconv.Atoi(strings.TrimSpace(flagsText))
+		if flags&2 != 0 {
+			password += c.auth.Response
+		} else if c.auth.Response != "" {
+			password = "SCRV1:" + base64.StdEncoding.EncodeToString([]byte(c.auth.Password)) +
+				":" + base64.StdEncoding.EncodeToString([]byte(c.auth.Response))
+		}
+	}
+	_ = c.send("username " + quoteManagementArg(typeName) + " " + quoteManagementArg(c.auth.Username))
+	_ = c.send("password " + quoteManagementArg(typeName) + " " + quoteManagementArg(password))
+}
+
+func quoteManagementArg(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `"`, `\"`)
+	return `"` + s + `"`
 }
 
 // ParseManagementLine parses a ">STATE:", ">BYTECOUNT:" or ">LOG:" line.

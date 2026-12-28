@@ -23,16 +23,26 @@ func checkLoopback(addr string) error {
 // Listen binds the service endpoint. On Linux (used by the live test path)
 // this is the loopback TCP address from the config.
 func Listen(cfg Config) (net.Listener, error) {
-	if err := checkLoopback(cfg.Addr); err != nil {
+	addr := cfg.Addr
+	if cfg.Endpoint != "" {
+		addr = cfg.Endpoint
+	}
+	if err := checkLoopback(addr); err != nil {
 		return nil, err
 	}
-	return net.Listen("tcp", cfg.Addr)
+	return net.Listen("tcp", addr)
 }
 
 func dialTransport(ctx context.Context, cfg Config) (net.Conn, error) {
-	if err := checkLoopback(cfg.Addr); err != nil {
+	addr := cfg.Addr
+	if cfg.Endpoint != "" {
+		addr = cfg.Endpoint
+	}
+	if err := checkLoopback(addr); err != nil {
 		return nil, err
 	}
 	d := net.Dialer{Timeout: 10 * time.Second}
-	return d.DialContext(ctx, "tcp", cfg.Addr)
+	return d.DialContext(ctx, "tcp", addr)
 }
+
+func ProcessUserSID() (string, error) { return "", nil }

@@ -3,8 +3,11 @@
 package serviceinstall
 
 import (
+	"bytes"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/user"
@@ -180,7 +183,12 @@ func chmodChownNoFollowDir(dir string, mode os.FileMode) error {
 func writeUserConfigAsUser(userConfig string, uid, gid int, cfg serviceproto.Config) error {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
+	origGroups, _ := os.Getgroups()
+	if err := syscall.Setgroups([]int{gid}); err != nil {
+		return err
+	}
 	if err := syscall.Setegid(gid); err != nil {
+		_ = syscall.Setgroups(origGroups)
 		return err
 	}
 	dropped := false
@@ -189,6 +197,7 @@ func writeUserConfigAsUser(userConfig string, uid, gid int, cfg serviceproto.Con
 			_ = syscall.Seteuid(0)
 		}
 		_ = syscall.Setegid(0)
+		_ = syscall.Setgroups(origGroups)
 	}
 	if err := syscall.Seteuid(uid); err != nil {
 		restore()
@@ -226,26 +235,7 @@ func otoolDependencies(path string) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("otool -L %s: %w: %s", path, err, strings.TrimSpace(string(out)))
 	}
-	var deps []string
-	lines := strings.Split(string(out), "\n")
-	for i, line := range lines {
-		if i == 0 {
-			continue
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		idx := strings.Index(line, " (")
-		if idx < 0 {
-			idx = len(line)
-		}
-		dep := strings.TrimSpace(line[:idx])
-		if dep != "" {
-			deps = append(deps, dep)
-		}
-	}
-	return deps, nil
+	return parseOtoolDependencies(string(out)), nil
 }
 
 func installNameTool(args ...string) error {
@@ -276,9 +266,9 @@ func bundleMachODeps(path, libDir string, copied map[string]string) error {
 		if dep == path {
 			continue
 		}
-		// Already root-owned (Apple system libraries or a root-owned build):
-		// nothing to copy; verify the path is really root-owned later too.
-		if rootOwnedNoWrite(dep, false) {
+		// Apple system libraries (often only in the macOS 11+ dyld shared
+		// cache, so not stat-able) and root-owned builds are already trusted.
+		if trustedSystemDep(dep) || rootOwnedNoWrite(dep, false) {
 			continue
 		}
 		if strings.HasPrefix(dep, "@") || !filepath.IsAbs(dep) {
@@ -337,6 +327,9 @@ func verifyBundledDeps(path string, seen map[string]bool) error {
 		if dep == path {
 			continue
 		}
+		if trustedSystemDep(dep) {
+			continue
+		}
 		if !rootOwnedNoWrite(dep, false) {
 			return fmt.Errorf("refusing to install: %s still loads %s from a non-root-owned path", path, dep)
 		}
@@ -382,57 +375,68 @@ func copyOpenVPNWithDeps(source, target string) error {
 	return verifyBundledDeps(target, map[string]bool{})
 }
 
-// codesignTeamID reports whether path has a code signature and its Team ID.
-func codesignTeamID(path string) (string, bool) {
+// codesignDetails runs `codesign -dv --verbose=4` and parses the output.
+func codesignDetails(path string) (codesignInfo, bool) {
 	out, err := exec.Command("/usr/bin/codesign", "-dv", "--verbose=4", path).CombinedOutput()
 	if err != nil {
-		return "", false
+		return codesignInfo{}, false
 	}
-	for _, line := range strings.Split(string(out), "\n") {
-		line = strings.TrimSpace(line)
-		if strings.HasPrefix(line, "TeamIdentifier=") {
-			v := strings.TrimSpace(strings.TrimPrefix(line, "TeamIdentifier="))
-			if strings.EqualFold(v, "not set") {
-				return "", true
-			}
-			return v, true
-		}
-	}
-	return "", true
+	return parseCodesignDV(string(out)), true
 }
 
-// verifyHelperSignature verifies the copied helper after copying. When the
-// running helper is signed (or the bundled helper came from an app bundle),
-// the copy must verify strictly and be signed by the same Apple Team ID.
+func sha256File(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return nil, err
+	}
+	return h.Sum(nil), nil
+}
+
+// verifyHelperSignature verifies the copied helper right after copying.
+//
+// If the running helper has a real Developer ID signature, the copy must be
+// signed by the same Team ID and pass `codesign --verify --strict -R=...`.
+// Unsigned and ad-hoc builds (Go ad-hoc signs darwin/arm64) have no Team ID
+// to pin, so the copy must instead be byte-identical (SHA-256) to the running
+// executable. A hash mismatch means the source was swapped during install.
 func verifyHelperSignature(copyPath, sourcePath string) error {
 	runner, err := os.Executable()
 	if err != nil {
-		runner = sourcePath
+		return fmt.Errorf("locate the running helper: %w", err)
 	}
-	runnerTeam, runnerSigned := codesignTeamID(runner)
-	_, sourceSigned := codesignTeamID(sourcePath)
-	require := strings.Contains(sourcePath, ".app/Contents/") || strings.Contains(runner, ".app/Contents/")
-	if !runnerSigned && !sourceSigned && !require {
-		return nil // development terminal build
+	runnerInfo, runnerSigned := codesignDetails(runner)
+	if runnerSigned && runnerInfo.isRealDeveloperID() {
+		copyInfo, copySigned := codesignDetails(copyPath)
+		if !copySigned || copyInfo.Adhoc {
+			return errors.New("the running helper is Developer ID signed but the copied helper is not; refusing to install it")
+		}
+		if copyInfo.TeamID != runnerInfo.TeamID {
+			return fmt.Errorf("the copied helper is signed by Team ID %q, not %q", copyInfo.TeamID, runnerInfo.TeamID)
+		}
+		req := fmt.Sprintf("anchor apple generic and certificate leaf[subject.OU] = %q", runnerInfo.TeamID)
+		out, err := exec.Command("/usr/bin/codesign", "--verify", "--strict", "-R="+req, copyPath).CombinedOutput()
+		if err != nil {
+			return fmt.Errorf("the copied helper's code signature is invalid: %w: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
 	}
-	if runnerSigned && runnerTeam == "" {
-		return errors.New("the running helper is signed without an Apple Team ID; refusing to install an unverifiable copy")
-	}
-	copyTeam, copySigned := codesignTeamID(copyPath)
-	if !copySigned {
-		return errors.New("the running helper is code-signed but the copied helper is not; refusing to install it")
-	}
-	if runnerSigned && copyTeam != runnerTeam {
-		return fmt.Errorf("the copied helper is signed by Team ID %q, not %q", copyTeam, runnerTeam)
-	}
-	req := "anchor apple generic"
-	if runnerTeam != "" {
-		req = fmt.Sprintf("anchor apple generic and certificate leaf[subject.OU] = %q", runnerTeam)
-	}
-	out, err := exec.Command("/usr/bin/codesign", "--verify", "--strict", "-R="+req, copyPath).CombinedOutput()
+	runnerHash, err := sha256File(runner)
 	if err != nil {
-		return fmt.Errorf("the copied helper's code signature is invalid: %w: %s", err, strings.TrimSpace(string(out)))
+		return fmt.Errorf("hash the running helper: %w", err)
 	}
+	copyHash, err := sha256File(copyPath)
+	if err != nil {
+		return fmt.Errorf("hash the copied helper: %w", err)
+	}
+	if !bytes.Equal(runnerHash, copyHash) {
+		return errors.New("the copied helper does not match the running helper byte-for-byte; the source changed during install")
+	}
+	_ = sourcePath
 	return nil
 }
 
@@ -477,6 +481,11 @@ func Install(opts Options) error {
 		return err
 	}
 
+	uid, gid, err := configOwner(opts.UserConfig, opts.UserName)
+	if err != nil {
+		return err
+	}
+	opts.UserUID = uid
 	cfg, err := ensureSystemConfig(opts)
 	if err != nil {
 		return err
@@ -486,10 +495,6 @@ func Install(opts Options) error {
 		return err
 	}
 	if err := chmodChownNoFollow(systemPath, 0o600, 0, 0); err != nil {
-		return err
-	}
-	uid, gid, err := configOwner(opts.UserConfig, opts.UserName)
-	if err != nil {
 		return err
 	}
 	if err := writeUserConfigAsUser(opts.UserConfig, uid, gid, cfg); err != nil {
@@ -519,11 +524,11 @@ func Install(opts Options) error {
 	if err := os.Chown(macPlistPath, 0, 0); err != nil {
 		return err
 	}
-	_ = exec.Command("launchctl", "bootout", "system/"+Label).Run()
+	_ = exec.Command("/bin/launchctl", "bootout", "system/"+Label).Run()
 	var out []byte
 	var errBootstrap error
 	for i := 0; i < 5; i++ {
-		out, errBootstrap = exec.Command("launchctl", "bootstrap", "system", macPlistPath).CombinedOutput()
+		out, errBootstrap = exec.Command("/bin/launchctl", "bootstrap", "system", macPlistPath).CombinedOutput()
 		if errBootstrap == nil {
 			break
 		}
@@ -532,7 +537,7 @@ func Install(opts Options) error {
 	if errBootstrap != nil {
 		return fmt.Errorf("launchctl bootstrap: %w: %s", errBootstrap, strings.TrimSpace(string(out)))
 	}
-	_ = exec.Command("launchctl", "enable", "system/"+Label).Run()
+	_ = exec.Command("/bin/launchctl", "enable", "system/"+Label).Run()
 	return nil
 }
 
@@ -542,7 +547,7 @@ func Uninstall(opts Options) error {
 	if !privileged() {
 		return fmt.Errorf("uninstall-service must run as root")
 	}
-	_ = exec.Command("launchctl", "bootout", "system/"+Label).Run()
+	_ = exec.Command("/bin/launchctl", "bootout", "system/"+Label).Run()
 	_ = os.Remove(macPlistPath)
 	_ = os.Remove(macHelperPath)
 	if opts.Purge {

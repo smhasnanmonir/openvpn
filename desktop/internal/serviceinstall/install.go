@@ -28,6 +28,7 @@ type Options struct {
 	UserConfig  string
 	UserName    string
 	UserSID     string
+	UserUID     int
 	ListenAddr  string
 	OpenVPNPath string
 	Version     string
@@ -87,14 +88,22 @@ func ensureSystemConfig(opts Options) (serviceproto.Config, error) {
 		if tokenErr != nil {
 			return serviceproto.Config{}, tokenErr
 		}
-		cfg = serviceproto.Config{Addr: opts.ListenAddr, Token: token, UserSID: opts.UserSID}
+		cfg = serviceproto.Config{Addr: opts.ListenAddr, Token: token, UserSID: opts.UserSID, UserUID: opts.UserUID}
 		if saveErr := serviceproto.Save(systemPath, cfg); saveErr != nil {
 			return serviceproto.Config{}, fmt.Errorf("write %s: %w", systemPath, saveErr)
 		}
 		return cfg, nil
 	}
+	changed := false
 	if opts.UserSID != "" && cfg.UserSID != opts.UserSID {
 		cfg.UserSID = opts.UserSID
+		changed = true
+	}
+	if opts.UserUID > 0 && cfg.UserUID != opts.UserUID {
+		cfg.UserUID = opts.UserUID
+		changed = true
+	}
+	if changed {
 		if saveErr := serviceproto.Save(systemPath, cfg); saveErr != nil {
 			return serviceproto.Config{}, fmt.Errorf("update %s: %w", systemPath, saveErr)
 		}

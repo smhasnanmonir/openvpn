@@ -30,7 +30,7 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 	mgmtAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
 	// Service dial with the mutual-auth handshake (D12).
-	conn, err := serviceproto.Dial(ctx, serviceproto.Config{Addr: spec.Helper.ServiceAddr, Token: spec.Helper.ServiceToken})
+	conn, err := serviceproto.Dial(ctx, serviceproto.Config{Addr: spec.Helper.ServiceAddr, Token: spec.Helper.ServiceToken, Endpoint: spec.Helper.ServiceEndpoint})
 	if err != nil {
 		return nil, fmt.Errorf("connect to the helper service: %w", err)
 	}
@@ -45,7 +45,6 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 		serviceEnc:  json.NewEncoder(conn),
 	}
 	job := serviceproto.Job{
-		Token:              spec.Helper.ServiceToken,
 		Config:             spec.Config,
 		Username:           spec.Credentials.Username,
 		Password:           spec.Credentials.Password,
@@ -59,6 +58,7 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 		PerAppMode:         spec.PerAppMode,
 		PerAppExecutables:  spec.PerAppExecutables,
 		Verb:               spec.Verb,
+		StaticChallenge:    spec.StaticChallenge,
 	}
 	_ = conn.SetWriteDeadline(time.Now().Add(10 * time.Second))
 	if err := s.serviceEnc.Encode(job); err != nil {
@@ -74,7 +74,11 @@ func startService(ctx context.Context, spec Spec) (*Session, error) {
 	defer cancel()
 	dialCh := make(chan mgmtDialResult, 1)
 	go func() {
-		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second)
+		mgmt, err := DialManagement(mgmtCtx, mgmtAddr, password, 20*time.Second, AuthCredentials{
+			Username: spec.Credentials.Username,
+			Password: spec.Credentials.Password,
+			Response: spec.Credentials.Response,
+		})
 		dialCh <- mgmtDialResult{mgmt: mgmt, err: err}
 	}()
 	// P10: if we leave before consuming dialCh, close a concurrently

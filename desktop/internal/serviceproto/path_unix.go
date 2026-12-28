@@ -77,3 +77,11 @@ func checkTargetPath(path string) error {
 }
 
 func renameSecure(oldpath, newpath string) error { return os.Rename(oldpath, newpath) }
+
+func createTempSecure(dir, pattern string) (*os.File, string, error) {
+	f, err := os.CreateTemp(dir, pattern+"*")
+	if err != nil {
+		return nil, "", err
+	}
+	return f, f.Name(), nil
+}

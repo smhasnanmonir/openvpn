@@ -944,3 +944,40 @@ func TestInlineTLSKeyDirectionConflict(t *testing.T) {
 		t.Fatalf("missing emitted key-direction: err=%v out=%s", err, out)
 	}
 }
+
+func TestAllowlistPortFastIO(t *testing.T) {
+	cfg := "client\ndev tun\nremote vpn.example.com\nport 443\nrport 8443\nlport 1195\nfast-io\n"
+	clean, removed := SanitizeConfig(cfg)
+	for _, want := range []string{"port 443", "rport 8443", "lport 1195", "fast-io"} {
+		if !strings.Contains(clean, want) {
+			t.Fatalf("expected %q kept, removed=%v:\n%s", want, removed, clean)
+		}
+	}
+	for _, bad := range []string{"port 0\n", "port 65536\n", "rport abc\n", "lport 1 2\n", "fast-io 1\n"} {
+		clean, removed := SanitizeConfig("client\ndev tun\nremote vpn.example.com\n" + bad)
+		first := strings.Fields(bad)[0]
+		if len(removed) == 0 {
+			t.Fatalf("invalid %q was not removed:\n%s", bad, clean)
+		}
+		if strings.Contains(clean, first+" ") {
+			t.Fatalf("invalid %q survived:\n%s", bad, clean)
+		}
+	}
+}
+
+func TestConnectionBlockDropped(t *testing.T) {
+	cfg := "client\ndev tun\nremote vpn.example.com\n<connection>\nproto tcp\nport 443\nremote other 8443\n</connection>\n"
+	clean, removed := SanitizeConfig(cfg)
+	if strings.Contains(clean, "<connection>") || strings.Contains(clean, "proto tcp") || strings.Contains(clean, "8443") {
+		t.Fatalf("connection block was not dropped, removed=%v:\n%s", removed, clean)
+	}
+	found := false
+	for _, r := range removed {
+		if r == "<connection>" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("removed list does not mention <connection>: %v", removed)
+	}
+}

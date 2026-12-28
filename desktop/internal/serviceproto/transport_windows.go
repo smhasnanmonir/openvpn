@@ -21,6 +21,11 @@ const defaultPipeName = `\\.\pipe\OpenVPNDesktopHelper`
 // with an installed service.
 var pipeName = defaultPipeName
 
+// ProcessUserSID returns the current process user's SID string (used by
+// tests building Config values; production installers pass the GUI user SID
+// explicitly).
+func ProcessUserSID() (string, error) { return currentUserSID() }
+
 func currentUserSID() (string, error) {
 	tok, err := windows.GetCurrentProcessToken().GetTokenUser()
 	if err != nil {
@@ -37,26 +42,24 @@ type pipeListener struct {
 	sd        *windows.SECURITY_DESCRIPTOR
 	stopEvent windows.Handle
 
-	mu      sync.Mutex
-	pending windows.Handle
-	cur     windows.Handle
-	closed  bool
+	mu        sync.Mutex
+	pending   windows.Handle
+	cur       windows.Handle
+	closed    bool
+	accepting int
 }
 
 // Listen creates the helper named pipe with a DACL allowing SYSTEM plus the
-// installing user's SID. The first instance uses FILE_FLAG_FIRST_PIPE_INSTANCE
-// so a user-level process that squatted the pipe name makes startup fail
-// instead of silently taking connections.
+// installing user's SID (with only the pipe read/write/query rights needed).
+// The first instance uses FILE_FLAG_FIRST_PIPE_INSTANCE so a user-level
+// process that squatted the pipe name makes startup fail instead of silently
+// taking connections. A pre-v2 config without UserSID is rejected instead of
+// falling back to a SYSTEM-only DACL.
 func Listen(cfg Config) (net.Listener, error) {
-	sid := cfg.UserSID
-	if sid == "" {
-		var err error
-		sid, err = currentUserSID()
-		if err != nil {
-			return nil, err
-		}
+	if cfg.UserSID == "" {
+		return nil, errors.New("the service configuration has no userSID (pre-v2 install); reinstall the helper")
 	}
-	sddl := "D:P(A;;FA;;;SY)(A;;FA;;;" + sid + ")"
+	sddl := "D:P(A;;FA;;;SY)(A;;0x12019b;;;" + cfg.UserSID + ")"
 	sd, err := windows.SecurityDescriptorFromString(sddl)
 	if err != nil {
 		return nil, fmt.Errorf("build the helper pipe ACL: %w", err)
@@ -65,7 +68,11 @@ func Listen(cfg Config) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	l := &pipeListener{name: pipeName, sd: sd, stopEvent: stop}
+	name := pipeName
+	if cfg.Endpoint != "" {
+		name = cfg.Endpoint
+	}
+	l := &pipeListener{name: name, sd: sd, stopEvent: stop}
 	h, err := l.newInstance(true)
 	if err != nil {
 		_ = windows.CloseHandle(stop)
@@ -92,7 +99,7 @@ func (l *pipeListener) newInstance(first bool) (windows.Handle, error) {
 		return 0, err
 	}
 	return windows.CreateNamedPipe(namePtr, flags,
-		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT,
+		windows.PIPE_TYPE_BYTE|windows.PIPE_READMODE_BYTE|windows.PIPE_WAIT|windows.PIPE_REJECT_REMOTE_CLIENTS,
 		16, 64*1024, 64*1024, 0, sa)
 }
 
@@ -100,6 +107,14 @@ func (l *pipeListener) isClosed() bool {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	return l.closed
+}
+
+func (l *pipeListener) maybeCloseStopLocked() {
+	if l.closed && l.accepting == 0 && l.stopEvent != 0 {
+		h := l.stopEvent
+		l.stopEvent = 0
+		_ = windows.CloseHandle(h)
+	}
 }
 
 func (l *pipeListener) nextInstance() (windows.Handle, error) {
@@ -134,6 +149,19 @@ func (l *pipeListener) nextInstance() (windows.Handle, error) {
 }
 
 func (l *pipeListener) Accept() (net.Conn, error) {
+	l.mu.Lock()
+	if l.closed {
+		l.mu.Unlock()
+		return nil, net.ErrClosed
+	}
+	l.accepting++
+	l.mu.Unlock()
+	defer func() {
+		l.mu.Lock()
+		l.accepting--
+		l.maybeCloseStopLocked()
+		l.mu.Unlock()
+	}()
 	for {
 		h, err := l.nextInstance()
 		if err != nil {
@@ -146,6 +174,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 			return nil, net.ErrClosed
 		}
 		l.cur = h
+		stopEvent := l.stopEvent
 		l.mu.Unlock()
 
 		ev, err := windows.CreateEvent(nil, 1, 0, nil)
@@ -164,7 +193,7 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 		case errors.Is(err, windows.ERROR_PIPE_CONNECTED):
 			connected = true
 		case errors.Is(err, windows.ERROR_IO_PENDING):
-			idx, werr := windows.WaitForMultipleObjects([]windows.Handle{ev, l.stopEvent}, false, windows.INFINITE)
+			idx, werr := windows.WaitForMultipleObjects([]windows.Handle{ev, stopEvent}, false, windows.INFINITE)
 			if werr == nil && idx == windows.WAIT_OBJECT_0 {
 				var n uint32
 				if gerr := windows.GetOverlappedResult(h, &ov, &n, false); gerr == nil {
@@ -172,6 +201,10 @@ func (l *pipeListener) Accept() (net.Conn, error) {
 				}
 			} else {
 				_ = windows.CancelIoEx(h, &ov)
+				// Wait for the cancelled overlapped operation to complete
+				// before reusing or discarding ov/the event handle.
+				var n uint32
+				_ = windows.GetOverlappedResult(h, &ov, &n, true)
 			}
 		}
 		_ = windows.CloseHandle(ev)
@@ -231,18 +264,17 @@ func (l *pipeListener) Close() error {
 	l.closed = true
 	pending := l.pending
 	l.pending = 0
-	cur := l.cur
-	l.cur = 0
+	stop := l.stopEvent
 	l.mu.Unlock()
-	if l.stopEvent != 0 {
-		_ = windows.SetEvent(l.stopEvent)
-	}
-	if cur != 0 {
-		_ = windows.CloseHandle(cur)
+	if stop != 0 {
+		_ = windows.SetEvent(stop)
 	}
 	if pending != 0 {
 		_ = windows.CloseHandle(pending)
 	}
+	l.mu.Lock()
+	l.maybeCloseStopLocked()
+	l.mu.Unlock()
 	return nil
 }
 
@@ -271,7 +303,8 @@ func dialPipe(ctx context.Context, name string) (net.Conn, error) {
 	deadline := time.Now().Add(750 * time.Millisecond)
 	for {
 		h, err := windows.CreateFile(namePtr, windows.GENERIC_READ|windows.GENERIC_WRITE, 0, nil,
-			windows.OPEN_EXISTING, windows.FILE_FLAG_OVERLAPPED, 0)
+			windows.OPEN_EXISTING,
+			windows.FILE_FLAG_OVERLAPPED|windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION, 0)
 		if err == nil {
 			return &pipeConn{File: os.NewFile(uintptr(h), name), addr: pipeAddr(name)}, nil
 		}
@@ -284,13 +317,16 @@ func dialPipe(ctx context.Context, name string) (net.Conn, error) {
 			}
 		}
 		if errors.Is(err, windows.ERROR_FILE_NOT_FOUND) || errors.Is(err, windows.ERROR_PATH_NOT_FOUND) {
-			return nil, fmt.Errorf("the helper service is not running: %w", err)
+			return nil, fmt.Errorf("the helper service is not running (the installed helper may be an older version); update the privileged helper: %w", err)
 		}
 		return nil, fmt.Errorf("connect to the helper service pipe: %w", err)
 	}
 }
 
 func dialTransport(ctx context.Context, cfg Config) (net.Conn, error) {
-	_ = cfg
-	return dialPipe(ctx, pipeName)
+	name := pipeName
+	if cfg.Endpoint != "" {
+		name = cfg.Endpoint
+	}
+	return dialPipe(ctx, name)
 }

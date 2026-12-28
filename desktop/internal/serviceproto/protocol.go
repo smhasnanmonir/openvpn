@@ -27,9 +27,9 @@ const (
 	MaxJobBytes = 8 << 20
 )
 
-// Job starts one OpenVPN session.
+// Job starts one OpenVPN session. The token is no longer part of the job:
+// the connection is authenticated by the mutual handshake in handshake.go.
 type Job struct {
-	Token              string   `json:"token"`
 	Config             string   `json:"config"`
 	Username           string   `json:"username,omitempty"`
 	Password           string   `json:"password,omitempty"`
@@ -43,6 +43,7 @@ type Job struct {
 	PerAppMode         string   `json:"perAppMode,omitempty"`
 	PerAppExecutables  []string `json:"perAppExecutables,omitempty"`
 	Verb               int      `json:"verb,omitempty"`
+	StaticChallenge    bool     `json:"staticChallenge,omitempty"`
 }
 
 // Message is a service-to-GUI event.
@@ -56,11 +57,17 @@ type Message struct {
 
 // Config is the endpoint/token file. The root-owned copy is used by the
 // service; the per-user copy is used by the GUI. UserSID is the installing
-// user's SID on Windows and is used for the named pipe DACL.
+// user's SID on Windows and is used for the named pipe DACL; UserUID is the
+// installing user's uid on macOS and is used for the peer-credential check.
 type Config struct {
 	Addr    string `json:"addr"`
 	Token   string `json:"token"`
 	UserSID string `json:"userSid,omitempty"`
+	UserUID int    `json:"userUid,omitempty"`
+	// Endpoint overrides the platform endpoint for tests only. It is never
+	// read from JSON (production always uses the named pipe / root Unix
+	// socket / loopback TCP address).
+	Endpoint string `json:"-"`
 }
 
 // NewToken returns a 256-bit random token.
@@ -96,6 +103,9 @@ func (c Config) Validate() error {
 				return errors.New("invalid user SID")
 			}
 		}
+	}
+	if c.UserUID < 0 {
+		return errors.New("invalid user uid")
 	}
 	return nil
 }
@@ -173,11 +183,10 @@ func Save(path string, c Config) error {
 		return err
 	}
 	data = append(data, '\n')
-	tmp, err := os.CreateTemp(dir, ".service-*")
+	tmp, name, err := createTempSecure(dir, ".service-")
 	if err != nil {
 		return err
 	}
-	name := tmp.Name()
 	defer os.Remove(name)
 	if err := tmp.Chmod(0o600); err != nil {
 		tmp.Close()

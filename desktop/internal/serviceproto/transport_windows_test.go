@@ -139,3 +139,38 @@ func TestDialWhenServiceNotRunning(t *testing.T) {
 		t.Fatal("Dial succeeded without a listener")
 	}
 }
+
+func TestListenRejectsPreV2ConfigWithoutUserSID(t *testing.T) {
+	testPipe(t)
+	token, _ := NewToken()
+	if _, err := Listen(Config{Addr: ListenAddr, Token: token}); err == nil || !strings.Contains(err.Error(), "reinstall the helper") {
+		t.Fatalf("Listen without userSID = %v, want reinstall-the-helper error", err)
+	}
+}
+
+func TestPipeListenerCloseUnblocksAccept(t *testing.T) {
+	testPipe(t)
+	token, _ := NewToken()
+	sid, _ := currentUserSID()
+	ln, err := Listen(Config{Addr: ListenAddr, Token: token, UserSID: sid})
+	if err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		_, err := ln.Accept()
+		done <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if err := ln.Close(); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("Accept succeeded on a closed listener")
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("Close did not unblock Accept")
+	}
+}

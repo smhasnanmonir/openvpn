@@ -34,6 +34,10 @@ var allowedDirectives = map[string]bool{
 	"remote-random-hostname":  true,
 	"resolv-retry":            true,
 	"nobind":                  true,
+	"port":                    true,
+	"rport":                   true,
+	"lport":                   true,
+	"fast-io":                 true,
 	"persist-key":             true,
 	"persist-tun":             true,
 	"key-direction":           true,
@@ -258,6 +262,15 @@ func sanitizeDirective(args []string) (bool, string) {
 		}
 	case "http-proxy-option":
 		if !validHTTPProxyOption(args) {
+			return false, name
+		}
+	case "port", "rport", "lport":
+		// Numeric port only; no ranges or option suffixes.
+		if len(args) != 2 || !validPort(args[1]) {
+			return false, name
+		}
+	case "fast-io":
+		if len(args) != 1 {
 			return false, name
 		}
 	}
