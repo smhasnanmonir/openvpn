@@ -8,16 +8,21 @@ import (
 	"io"
 	"os"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"golang.org/x/sys/windows"
 )
 
+// pipeTestSeq makes every test pipe name unique within the process; Windows
+// timestamps can be too coarse to distinguish rapid successive tests.
+var pipeTestSeq atomic.Uint64
+
 func testPipe(t *testing.T) string {
 	t.Helper()
 	old := pipeName
-	pipeName = fmt.Sprintf(`\\.\pipe\OpenVPNDesktopHelperTest-%d-%d`, os.Getpid(), time.Now().UnixNano())
+	pipeName = fmt.Sprintf(`\\.\pipe\OpenVPNDesktopHelperTest-%d-%d-%d`, os.Getpid(), time.Now().UnixNano(), pipeTestSeq.Add(1))
 	t.Cleanup(func() { pipeName = old })
 	return pipeName
 }
