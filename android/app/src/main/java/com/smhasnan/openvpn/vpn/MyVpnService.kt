@@ -39,6 +39,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
@@ -106,6 +107,12 @@ class MyVpnService : VpnService() {
     }
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * Runs native teardown (joining the engine worker and destroying the
+     * session handle). Deliberately never cancelled: onDestroy must not cancel
+     * a join/close that is already handing the native session back.
+     */
+    private val teardownScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val mainHandler = Handler(Looper.getMainLooper())
     private val sessionLock = Any()
     private val starting = AtomicBoolean(false)
@@ -115,6 +122,15 @@ class MyVpnService : VpnService() {
     // Read from the stats coroutine and engine callbacks without the session lock.
     @Volatile private var session: NativeSession? = null
     @Volatile private var resumeJob: Job? = null
+    @Volatile private var pendingNetworkReconnectJob: Job? = null
+    /** Underlying non-VPN network handle the current connection was established on. */
+    @Volatile private var connectedNetworkId: Long? = null
+    /**
+     * Credentials for the current session, kept only so a dynamic challenge
+     * response can supply them again after the native layer wiped its copies.
+     * Cleared as soon as the session ends or teardown starts.
+     */
+    @Volatile private var sessionCredentials: ProfileCredentials? = null
     /** Resume attempts since the session last reached CONNECTED. */
     @Volatile private var resumeAttempts = 0
     /** Set by the engine log so an unhandled-exception event can be identified as a rekey failure. */
@@ -140,6 +156,7 @@ class MyVpnService : VpnService() {
         powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
         networkMonitor = NetworkMonitor(this)
         networkMonitor.start()
+        refreshSystemVpnStatus()
         serviceScope.launch {
             networkMonitor.lastChange.collectLatest { change ->
                 if (change != null) {
@@ -150,6 +167,7 @@ class MyVpnService : VpnService() {
                     applyUnderlyingNetwork()
                     refreshConnectionDetails()
                     updateNotification()
+                    onUnderlyingNetworkChange(change.network?.networkHandle)
                 }
             }
         }
@@ -157,6 +175,7 @@ class MyVpnService : VpnService() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        refreshSystemVpnStatus()
         when (intent?.action) {
             ACTION_CONNECT -> {
                 if (destroyed || finishing.get()) {
@@ -193,10 +212,9 @@ class MyVpnService : VpnService() {
             // app must connect the persisted selected profile without waiting
             // for the user to open the UI.
             VpnService.SERVICE_INTERFACE -> {
-                startFromAlwaysOn()
                 // Ask the system to redeliver a null intent if the process is
                 // killed while the Always-on service is running.
-                return START_STICKY
+                return if (startFromAlwaysOn()) START_STICKY else START_NOT_STICKY
             }
             ACTION_DISCONNECT -> {
                 requestDisconnect(revoked = false)
@@ -207,6 +225,8 @@ class MyVpnService : VpnService() {
                 if (current == null) {
                     stopSelf()
                 } else {
+                    pendingNetworkReconnectJob?.cancel()
+                    pendingNetworkReconnectJob = null
                     VpnController.appendLog(LogLevel.INFO, "Manual reconnect requested")
                     current.reconnect(0)
                 }
@@ -253,9 +273,8 @@ class MyVpnService : VpnService() {
                 // otherwise the last user-requested profile is restored when it
                 // still exists. A dead native pointer is never restored.
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q && isAlwaysOn) {
-                    startFromAlwaysOn()
                     // Keep the Always-on restart mode sticky across process deaths.
-                    return START_STICKY
+                    return if (startFromAlwaysOn()) START_STICKY else START_NOT_STICKY
                 }
                 return restoreDesiredSession()
             }
@@ -273,22 +292,40 @@ class MyVpnService : VpnService() {
     override fun onDestroy() {
         destroyed = true
         resumeJob?.cancel()
-        serviceScope.cancel()
+        pendingNetworkReconnectJob?.cancel()
         networkMonitor.stop()
         val current = synchronized(sessionLock) {
             session.also { session = null }
         }
-        runCatching {
-            current?.disconnect()
-            current?.close()
+        // Only signal the native worker on the main thread. Joining the worker
+        // and releasing the handle happens on the non-cancelled teardown scope
+        // so a slow stop can never block the main thread (ANR).
+        if (current != null) {
+            runCatching { current.requestStop() }
         }
+        serviceScope.cancel()
+        if (current != null) {
+            teardownScope.launch {
+                runCatching {
+                    current.disconnect()
+                    current.close()
+                }
+            }
+        }
+        clearSessionCredentials()
+        connectedNetworkId = null
         val state = VpnController.snapshot.value.state
         if (state != VpnState.ERROR && state != VpnState.AUTH_FAILED) {
             VpnController.disconnected()
         }
+        VpnController.updateSystemVpnStatus(alwaysOn = null, lockdown = null)
         VpnNotification.cancelForeground(this)
         super.onDestroy()
     }
+
+    private fun isForegroundServiceStartNotAllowed(e: Exception): Boolean =
+        Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+            e.javaClass.name == "android.app.ForegroundServiceStartNotAllowedException"
 
     private fun showPreparingForeground(profileId: String): Boolean {
         val summary = appContainer.profiles.summary(profileId)
@@ -312,6 +349,29 @@ class MyVpnService : VpnService() {
             )
             return true
         } catch (e: Exception) {
+            val alwaysOn = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                try {
+                    isAlwaysOn
+                } catch (ignored: Exception) {
+                    false
+                }
+            } else {
+                false
+            }
+            if (isForegroundServiceStartNotAllowed(e) && !alwaysOn) {
+                // Android 12+ blocks background foreground-service starts. A
+                // sticky restart without Always-on cannot legitimately keep the
+                // tunnel alive, so stop quietly instead of showing a scary error
+                // and forget the saved connect choice so it is not retried.
+                VpnController.appendLog(
+                    LogLevel.WARN,
+                    "Android blocked restarting the VPN service in the background; the saved connection was cleared.",
+                )
+                clearDesiredConnection()
+                VpnController.disconnected()
+                stopSelfSafely()
+                return false
+            }
             VpnController.error("Could not start the VPN foreground service: ${e.javaClass.simpleName}")
             stopSelf()
             return false
@@ -323,15 +383,18 @@ class MyVpnService : VpnService() {
      * instead of the app's own ACTION_CONNECT. Use the persisted profile
      * selection and stored credentials so the tunnel comes back after boot or a
      * process restart without requiring the UI.
+     *
+     * @return true when a connect was scheduled or a session is already active
+     *   (sticky restart remains appropriate), false when the service stopped.
      */
-    private fun startFromAlwaysOn() {
-        if (destroyed || finishing.get()) return
-        if (synchronized(sessionLock) { session != null } || starting.get()) return
+    private fun startFromAlwaysOn(): Boolean {
+        if (destroyed || finishing.get()) return false
+        if (synchronized(sessionLock) { session != null } || starting.get()) return true
         // Read the persisted selection before refresh() can reconcile it to a
         // different profile: Always-on must not silently bring up an exit the
         // user did not choose. A deleted selection is surfaced as an error.
         val persistedProfileId = appContainer.settings.selectedProfileIdNow()
-        if (!showPreparingForeground(persistedProfileId ?: "always-on")) return
+        if (!showPreparingForeground(persistedProfileId ?: "always-on")) return false
         serviceScope.launch {
             try {
                 // The process may have just started; make sure the summary index
@@ -353,6 +416,7 @@ class MyVpnService : VpnService() {
                 fail("Could not restore the Always-on VPN profile: ${e.message ?: e.javaClass.simpleName}")
             }
         }
+        return true
     }
 
     /**
@@ -419,6 +483,7 @@ class MyVpnService : VpnService() {
                     return@launch
                 }
                 resumeAttempts = 0
+                connectedNetworkId = null
                 sawKeyingMaterialError = false
                 mtuWarningLogged = false
                 tunError = null
@@ -487,15 +552,26 @@ class MyVpnService : VpnService() {
                 }
 
                 // Issue #11: never connect a profile that carries no trust anchor.
-                // Without a CA, peer-fingerprint pin or tls-remote directive the
-                // server cannot be authenticated, so connecting would be unsafe.
+                // Without a CA the server cannot be authenticated, so connecting
+                // would be unsafe. tls-remote is not accepted as an anchor.
                 if (!ProfileTrustPolicy.trustMaterial(connectConfig).hasServerTrust) {
                     fail(
-                        "This profile has no CA certificate and no peer-fingerprint pin, so the " +
-                            "app cannot verify that it is really connecting to the intended VPN " +
-                            "server. Re-import a profile that includes a <ca> certificate or a " +
-                            "<peer-fingerprint>, then reconnect.",
+                        "This profile has no CA certificate, so the app cannot verify that it is " +
+                            "really connecting to the intended VPN server (tls-remote is no longer " +
+                            "accepted). Re-import a profile that includes a <ca> certificate, " +
+                            "then reconnect.",
                     )
+                    return@launch
+                }
+                // Connect-time re-check of the profile directives trusted by the
+                // importer (validateDirectives / validateServerIdentity are
+                // provided by the AA ProfileImportPolicy change).
+                ProfileImportPolicy.validateDirectives(connectConfig)?.let {
+                    fail(it)
+                    return@launch
+                }
+                ProfileImportPolicy.validateServerIdentity(connectConfig)?.let {
+                    fail(it)
                     return@launch
                 }
 
@@ -545,6 +621,14 @@ class MyVpnService : VpnService() {
                     "TUN MTU: ${MtuPolicy.describe(settings.mtuMode)}",
                 )
 
+                if (destroyed || finishing.get()) {
+                    synchronized(sessionLock) {
+                        if (session === newSession) session = null
+                    }
+                    runCatching { newSession.close() }
+                    return@launch
+                }
+                sessionCredentials = credentials
                 val started = newSession.connect(
                     config = connectConfig,
                     username = credentials.username,
@@ -647,6 +731,7 @@ class MyVpnService : VpnService() {
     }
 
     private fun respondToChallenge(response: String) {
+        if (destroyed || finishing.get()) return
         val current = session
         if (current == null) {
             failFast("The VPN session is no longer active.")
@@ -656,11 +741,24 @@ class MyVpnService : VpnService() {
             failFast("Enter the response requested by the server.")
             return
         }
+        val credentials = sessionCredentials
+        if (credentials == null) {
+            failFast("The VPN session credentials are no longer available. Reconnect and sign in again.")
+            return
+        }
         VpnController.appendLog(LogLevel.INFO, "Submitting challenge response")
         VpnController.engineEvent("CONNECTING", "", false, false)
         updateNotification()
         serviceScope.launch {
-            if (!current.respondToChallenge(response)) {
+            if (destroyed || finishing.get()) return@launch
+            if (session !== current) return@launch
+            if (!current.respondToChallenge(
+                    response,
+                    credentials.username,
+                    credentials.password,
+                    credentials.privateKeyPassword,
+                )
+            ) {
                 fail("The challenge response could not be submitted.")
             }
         }
@@ -677,6 +775,10 @@ class MyVpnService : VpnService() {
         if (!keepDesired) clearDesiredConnection()
         finishing.set(true)
         resumeJob?.cancel()
+        pendingNetworkReconnectJob?.cancel()
+        pendingNetworkReconnectJob = null
+        clearSessionCredentials()
+        connectedNetworkId = null
         if (!revoked && VpnController.snapshot.value.state != VpnState.ERROR) {
             VpnController.disconnecting()
         }
@@ -689,7 +791,7 @@ class MyVpnService : VpnService() {
             stopSelfSafely()
             return
         }
-        serviceScope.launch {
+        teardownScope.launch {
             // Join the retry job before the native session is destroyed: it may
             // otherwise be inside a JNI resume call when close() frees the handle.
             resumeJob?.cancelAndJoin()
@@ -712,8 +814,9 @@ class MyVpnService : VpnService() {
      * Core pauses a session instead of stopping it when a reconnect attempt
      * times out after the connection was already established.
      *
-     * While paused there is no tunnel, so retrying without a bound would leave
-     * the app claiming "Reconnecting" while traffic is unprotected. Retries use
+     * The persisted TUN keeps traffic blocked while paused, but retrying
+     * without a bound would still leave the app claiming "Reconnecting"
+     * indefinitely and postpone the explicit failure teardown. Retries use
      * [PauseRetryPolicy] (exponential backoff, capped attempts); when the budget
      * is exhausted the session fails visibly instead.
      */
@@ -722,11 +825,24 @@ class MyVpnService : VpnService() {
         if (VpnController.snapshot.value.state == VpnState.DISCONNECTING) return
         VpnController.appendLog(
             LogLevel.WARN,
-            "Connection attempt timed out; the tunnel is down and traffic is not protected while retrying.",
+            "Connection attempt timed out; OpenVPN Core is retrying while the VPN interface stays up and blocks traffic.",
         )
         resumeJob?.cancel()
         resumeJob = serviceScope.launch {
             while (isActive) {
+                if (destroyed || finishing.get()) return@launch
+                if (VpnController.snapshot.value.state != VpnState.RECONNECTING) return@launch
+                if (!networkMonitor.isOnline()) {
+                    // Wait for the network callback instead of polling every
+                    // retry interval. Cancellation (disconnect/teardown) ends
+                    // the wait immediately.
+                    VpnController.appendLog(
+                        LogLevel.INFO,
+                        "Waiting for a usable network before resuming the VPN session",
+                    )
+                    networkMonitor.online.first { it }
+                    continue
+                }
                 // Do not trust the JNI resume() result: core silently ignores a
                 // resume that races a stop, so keep retrying until an observed
                 // RESUME/CONNECTED/failure event cancels this job. Jitter spreads
@@ -757,9 +873,13 @@ class MyVpnService : VpnService() {
     private fun onSessionFinished() {
         if (!finishing.compareAndSet(false, true)) return
         resumeJob?.cancel()
+        pendingNetworkReconnectJob?.cancel()
+        pendingNetworkReconnectJob = null
+        clearSessionCredentials()
+        connectedNetworkId = null
         // Do not join the native worker from its own callback thread. The native
         // worker sends SESSION_FINISHED immediately before returning.
-        serviceScope.launch {
+        teardownScope.launch {
             delay(80L)
             resumeJob?.cancelAndJoin()
             val current = synchronized(sessionLock) {
@@ -786,6 +906,9 @@ class MyVpnService : VpnService() {
     }
 
     private fun stopSelfSafely() {
+        // The service is ending: the system Always-on/lockdown reading is no
+        // longer current once this process stops publishing it.
+        VpnController.updateSystemVpnStatus(alwaysOn = null, lockdown = null)
         mainHandler.post {
             runCatching {
                 ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
@@ -804,6 +927,7 @@ class MyVpnService : VpnService() {
         mainHandler.post {
             notificationUpdateScheduled.set(false)
             if (destroyed) return@post
+            refreshSystemVpnStatus()
             val posted = VpnNotification.update(this, VpnController.snapshot.value)
             // The tile renders the same state/profile content as the
             // notification, so stats-only updates must not wake SystemUI.
@@ -815,6 +939,7 @@ class MyVpnService : VpnService() {
         // Every fail() path is terminal for the persistent connect intent: a
         // sticky-service restart must not revive a session that just failed.
         clearDesiredConnection()
+        clearSessionCredentials()
         VpnController.error(message)
         VpnNotification.showError(this, message)
         updateNotification()
@@ -826,13 +951,89 @@ class MyVpnService : VpnService() {
         appContainer.settings.setDesiredConnectedProfile(null)
     }
 
+    private fun clearSessionCredentials() {
+        sessionCredentials = null
+    }
+
     private fun failFast(message: String) {
         fail(message)
     }
 
+    private fun refreshSystemVpnStatus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val alwaysOn = try {
+                isAlwaysOn
+            } catch (ignored: Exception) {
+                null
+            }
+            val lockdown = try {
+                isLockdownEnabled
+            } catch (ignored: Exception) {
+                null
+            }
+            VpnController.updateSystemVpnStatus(alwaysOn = alwaysOn, lockdown = lockdown)
+        } else {
+            VpnController.updateSystemVpnStatus(alwaysOn = null, lockdown = null)
+        }
+    }
+
     private fun applyUnderlyingNetwork() {
-        val network = networkMonitor.currentNetwork.value ?: return
-        runCatching { setUnderlyingNetworks(arrayOf(network)) }
+        val network = networkMonitor.currentNetwork.value
+        runCatching {
+            if (network != null) {
+                setUnderlyingNetworks(arrayOf(network))
+            } else {
+                // The non-VPN network was lost: stop attributing the VPN to a
+                // stale interface. An empty array means "no underlying network"
+                // until the network callback reports a new one.
+                setUnderlyingNetworks(emptyArray())
+            }
+        }
+    }
+
+    /**
+     * A handover to a different non-VPN network while CONNECTED is nudged to
+     * OpenVPN Core with a debounced reconnect so traffic resumes immediately
+     * instead of waiting for the next ping/keepalive timeout.
+     */
+    private fun onUnderlyingNetworkChange(newNetworkId: Long?) {
+        pendingNetworkReconnectJob?.cancel()
+        pendingNetworkReconnectJob = null
+        if (newNetworkId == null) {
+            // Keep connectedNetworkId: a brief blip on the same network must
+            // not trigger an extra reconnect when it returns.
+            return
+        }
+        if (!NetworkReconnectPolicy.shouldScheduleReconnect(
+                VpnController.snapshot.value.state,
+                newNetworkId,
+                connectedNetworkId,
+            )
+        ) {
+            return
+        }
+        pendingNetworkReconnectJob = serviceScope.launch {
+            delay(NetworkReconnectPolicy.DEBOUNCE_MS)
+            if (destroyed || finishing.get()) return@launch
+            val currentNetworkId = networkMonitor.currentNetwork.value?.networkHandle
+            val established = connectedNetworkId
+            if (!NetworkReconnectPolicy.shouldFire(
+                    VpnController.snapshot.value.state,
+                    currentNetworkId,
+                    newNetworkId,
+                    established,
+                )
+            ) {
+                return@launch
+            }
+            val active = session ?: return@launch
+            VpnController.appendLog(
+                LogLevel.INFO,
+                "Underlying network changed; asking OpenVPN Core to reconnect.",
+            )
+            connectedNetworkId = newNetworkId
+            active.reconnect(0)
+        }
     }
 
     /**
@@ -841,6 +1042,13 @@ class MyVpnService : VpnService() {
      * ownership to native Core, which performs all packet I/O.
      */
     private fun establishTun(configJson: String): Int {
+        if (destroyed || finishing.get()) {
+            VpnController.appendLog(
+                LogLevel.WARN,
+                "Ignoring TUN setup request because the VPN session is shutting down",
+            )
+            return -1
+        }
         var pfd: ParcelFileDescriptor? = null
         return try {
             val config = JSONObject(configJson)
@@ -849,13 +1057,9 @@ class MyVpnService : VpnService() {
                 .setConfigureIntent(openAppIntent())
                 .setBlocking(false)
 
-            // Inherit the underlying network's meteredness where the platform
-            // supports it; otherwise the VPN would look unmetered and apps
-            // could ignore the user's data-saver settings.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                runCatching { builder.setMetered(networkMonitor.isMetered()) }
-            }
-
+            // Do not call setMetered(): the platform default follows the
+            // underlying networks set via setUnderlyingNetworks() below, so a
+            // Wi-Fi <-> cellular change is reflected without recreating the VPN.
             val mtu = config.optInt("mtu", 0)
             if (mtu in 576..9000) builder.setMtu(mtu)
 
@@ -1020,10 +1224,22 @@ class MyVpnService : VpnService() {
                 Validation.Ok -> Unit
             }
             if (settings.splitTunnelMode.usesAppList) {
+                val ownPackage = packageName
                 val effective = SplitTunnelPolicy.effectivePackages(
                     settings.splitTunnelPackages,
                     installedPackages,
                 )
+                // In include mode this app's own traffic (for example the
+                // optional public-IP check) must stay inside the tunnel; an
+                // allow-list that omits our package would send it out of the
+                // underlying network and expose the real ISP address.
+                val applied = if (settings.splitTunnelMode == SplitTunnelMode.INCLUDE_SELECTED &&
+                    ownPackage !in effective
+                ) {
+                    (effective + ownPackage).sorted()
+                } else {
+                    effective
+                }
                 val skipped = SplitTunnelPolicy.uninstalled(
                     settings.splitTunnelPackages,
                     installedPackages,
@@ -1031,7 +1247,7 @@ class MyVpnService : VpnService() {
                 VpnController.appendLog(
                     LogLevel.INFO,
                     "Split tunneling (${settings.splitTunnelMode}): " +
-                        "${effective.size} selected app(s) applied" +
+                        "${applied.size} app(s) applied" +
                         if (skipped.isEmpty()) {
                             ""
                         } else {
@@ -1041,8 +1257,8 @@ class MyVpnService : VpnService() {
                 when (settings.splitTunnelMode) {
                     SplitTunnelMode.INCLUDE_SELECTED -> {
                         var refused = 0
-                        for (packageName in effective) {
-                            runCatching { builder.addAllowedApplication(packageName) }
+                        for (pkg in applied) {
+                            runCatching { builder.addAllowedApplication(pkg) }
                                 .onFailure { refused++ }
                         }
                         if (refused > 0) {
@@ -1063,8 +1279,8 @@ class MyVpnService : VpnService() {
                     }
                     SplitTunnelMode.EXCLUDE_SELECTED -> {
                         var failed = 0
-                        for (packageName in effective) {
-                            runCatching { builder.addDisallowedApplication(packageName) }
+                        for (pkg in applied) {
+                            runCatching { builder.addDisallowedApplication(pkg) }
                                 .onFailure { failed++ }
                         }
                         if (failed > 0) {
@@ -1080,7 +1296,7 @@ class MyVpnService : VpnService() {
                     SplitTunnelMode.OFF -> Unit
                 }
                 // The UI must never claim the tunnel covers apps that bypass it.
-                SplitTunnelPolicy.warning(settings.splitTunnelMode, effective.size)?.let {
+                SplitTunnelPolicy.warning(settings.splitTunnelMode, applied.size)?.let {
                     VpnController.appendLog(LogLevel.WARN, it)
                 }
             }
@@ -1109,6 +1325,14 @@ class MyVpnService : VpnService() {
                 }
             }
 
+            if (destroyed || finishing.get()) {
+                VpnController.appendLog(
+                    LogLevel.WARN,
+                    "The VPN session ended before the TUN interface was created",
+                )
+                runCatching { pfd?.close() }
+                return -1
+            }
             pfd = builder.establish()
             if (pfd == null) {
                 VpnController.appendLog(LogLevel.ERROR, "Android VpnService.Builder did not create a TUN interface")
@@ -1135,8 +1359,15 @@ class MyVpnService : VpnService() {
     }
 
     private inner class EngineCallbacks : NativeCallbacks {
-        override fun onEngineEvent(name: String, info: String, error: Boolean, fatal: Boolean) {
+        override fun onEngineEvent(
+            nameBytes: ByteArray,
+            infoBytes: ByteArray,
+            error: Boolean,
+            fatal: Boolean,
+        ) {
             if (destroyed) return
+            val name = String(nameBytes, Charsets.UTF_8)
+            val info = String(infoBytes, Charsets.UTF_8)
             // A PAUSE that races a user disconnect must not resurrect the
             // Reconnecting state or re-arm the retry loop during teardown.
             if (name == "PAUSE" && (finishing.get() || VpnController.snapshot.value.state == VpnState.DISCONNECTING)) {
@@ -1158,16 +1389,31 @@ class MyVpnService : VpnService() {
             when (name) {
                 "CONNECTED" -> {
                     resumeJob?.cancel()
+                    pendingNetworkReconnectJob?.cancel()
+                    pendingNetworkReconnectJob = null
                     resumeAttempts = 0
                     sawKeyingMaterialError = false
+                    connectedNetworkId = networkMonitor.currentNetwork.value?.networkHandle
+                    // Never call into NativeSession from the engine callback
+                    // thread: disconnect/close join this thread and would
+                    // deadlock against a handle-locked callback. Fetch details
+                    // on the service scope instead.
                     val active = session
                     if (active != null) {
-                        // Fetch details once here; the stats loop only reads counters.
-                        runCatching {
-                            val details = NativeEngine.connectionDetails(active.connectionInfoJson())
-                            VpnController.updateDetails(details)
-                            val stats = NativeEngine.stats(active.statsJson())
-                            VpnController.updateStats(stats)
+                        serviceScope.launch {
+                            if (destroyed || finishing.get()) return@launch
+                            if (session !== active) return@launch
+                            if (VpnController.snapshot.value.state != VpnState.CONNECTED) return@launch
+                            runCatching {
+                                val details = NativeEngine.connectionDetails(active.connectionInfoJson())
+                                if (VpnController.snapshot.value.state == VpnState.CONNECTED) {
+                                    VpnController.updateDetails(details)
+                                }
+                                val stats = NativeEngine.stats(active.statsJson())
+                                if (VpnController.snapshot.value.state == VpnState.CONNECTED) {
+                                    VpnController.updateStats(stats)
+                                }
+                            }
                         }
                     }
                 }
@@ -1195,7 +1441,8 @@ class MyVpnService : VpnService() {
             updateNotification()
         }
 
-        override fun onEngineLog(line: String) {
+        override fun onEngineLog(lineBytes: ByteArray) {
+            val line = String(lineBytes, Charsets.UTF_8)
             VpnController.appendLog(LogLevel.INFO, line)
             if (line.contains("TLS Keying material export error", ignoreCase = true) ||
                 line.contains("KEY_EXPANSION_ERROR", ignoreCase = true)) {
@@ -1214,18 +1461,19 @@ class MyVpnService : VpnService() {
             }
         }
 
-        override fun onTunEstablish(configJson: String): Int = establishTun(configJson)
+        override fun onTunEstablish(configJson: ByteArray): Int =
+            establishTun(String(configJson, Charsets.UTF_8))
 
         override fun onProtectSocket(fd: Int): Boolean =
             runCatching { protect(fd) }.getOrDefault(false)
 
         override fun onChallenge(
-            challenge: String,
+            challenge: ByteArray,
             echo: Boolean,
             responseRequired: Boolean,
-            stateId: String,
+            stateId: ByteArray,
         ) {
-            VpnController.setChallenge(challenge)
+            VpnController.setChallenge(String(challenge, Charsets.UTF_8))
             VpnController.appendLog(LogLevel.WARN, "Server requires an additional challenge response")
             updateNotification()
         }

@@ -182,4 +182,33 @@ class VpnControllerTest {
         assertEquals(VpnState.ERROR, snapshot().state)
         assertFalse(snapshot().pausedForPortal)
     }
+
+    @Test
+    fun systemAlwaysOnStatusSurvivesPrepareAndDisconnectAndClearsOnReset() {
+        VpnController.updateSystemVpnStatus(alwaysOn = true, lockdown = false)
+        assertEquals(true, snapshot().alwaysOn)
+        assertEquals(false, snapshot().lockdown)
+
+        VpnController.prepare("profile", "Provider profile", "🛡️")
+        assertEquals("prepare must not drop the running service flags", true, snapshot().alwaysOn)
+        assertEquals(false, snapshot().lockdown)
+
+        VpnController.engineEvent("CONNECTING", "", false, false)
+        VpnController.engineEvent("CONNECTED", "", false, false)
+        assertEquals(true, snapshot().alwaysOn)
+        assertEquals(false, snapshot().lockdown)
+
+        VpnController.disconnected()
+        assertEquals(true, snapshot().alwaysOn)
+        assertEquals(false, snapshot().lockdown)
+
+        VpnController.updateSystemVpnStatus(alwaysOn = null, lockdown = null)
+        assertNull(snapshot().alwaysOn)
+        assertNull(snapshot().lockdown)
+
+        VpnController.updateSystemVpnStatus(alwaysOn = true, lockdown = true)
+        VpnController.reset()
+        assertNull(snapshot().alwaysOn)
+        assertNull(snapshot().lockdown)
+    }
 }
