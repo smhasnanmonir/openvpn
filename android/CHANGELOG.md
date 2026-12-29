@@ -4,6 +4,8 @@ All notable changes to this project are documented here.
 
 ## [Unreleased]
 
+## [1.6.0] - 2026-12-29
+
 ### Security
 
 - **Reconnect and TUN-persistence documentation (android-native A1).** The
