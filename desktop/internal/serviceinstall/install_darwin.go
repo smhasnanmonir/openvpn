@@ -277,16 +277,32 @@ func bundleMachODeps(path, libDir string, copied map[string]string) error {
 		if !rootOwnedNoWrite(dep, false) {
 			target, ok := copied[dep]
 			if !ok {
+				// Homebrew reaches one dylib through several spellings
+				// (opt/openssl@3/lib/... and Cellar/openssl@3/<ver>/lib/...).
+				// Deduplicate by the resolved file so those share one copy;
+				// genuinely different files with the same name still collide.
+				real, err := filepath.EvalSymlinks(dep)
+				if err != nil {
+					return fmt.Errorf("resolve dylib %s: %w", dep, err)
+				}
+				if prevTarget, seen := copied["real:"+real]; seen {
+					copied[dep] = prevTarget
+					if err := installNameTool("-change", dep, prevTarget, path); err != nil {
+						return err
+					}
+					continue
+				}
 				base := filepath.Base(dep)
 				if base == "" || base == "." || base == string(filepath.Separator) {
 					return fmt.Errorf("refusing to install: invalid dependency %s", dep)
 				}
 				target = filepath.Join(libDir, base)
-				if prev, exists := copied["target:"+target]; exists && prev != dep {
-					return fmt.Errorf("dylib name collision for %s", target)
+				if prev, exists := copied["target:"+target]; exists && prev != real {
+					return fmt.Errorf("dylib name collision for %s (%s and %s)", target, prev, real)
 				}
 				copied[dep] = target
-				copied["target:"+target] = dep
+				copied["real:"+real] = target
+				copied["target:"+target] = real
 				if err := copyFile(dep, target, 0o755); err != nil {
 					return fmt.Errorf("copy dylib %s: %w", dep, err)
 				}
