@@ -250,7 +250,9 @@ func validateUserConfigProfile(userConfig, userSID string) error {
 	if err != nil {
 		return err
 	}
-	if !pathWithinProfile(userConfig, profileDir) {
+	// Compare long-form paths: %TEMP% and other user paths are often 8.3
+	// short names (C:\Users\RUNNER~1) while ProfileImagePath is long.
+	if !pathWithinProfile(expandShortNames(userConfig), expandShortNames(profileDir)) {
 		return fmt.Errorf("--user-config %s is not under the profile directory %s of user %s; pass the current user's --user-sid", userConfig, profileDir, userSID)
 	}
 	return nil
@@ -277,6 +279,44 @@ func userProfileDir(userSID string) (string, error) {
 		return "", fmt.Errorf("expand ProfileImagePath for %s: %w", userSID, err)
 	}
 	return filepath.Clean(expanded), nil
+}
+
+// expandShortNames converts 8.3 short components to their long names. The
+// file (and possibly its parent) may not exist yet, so it expands the deepest
+// existing ancestor and re-appends the missing tail unchanged. It only
+// normalizes the spelling for comparison; reparse points are still rejected
+// later when the files are opened.
+func expandShortNames(path string) string {
+	clean := filepath.Clean(path)
+	if !filepath.IsAbs(clean) {
+		return clean
+	}
+	var tail []string
+	cur := clean
+	for {
+		if long, ok := getLongPathName(cur); ok {
+			return filepath.Join(append([]string{long}, tail...)...)
+		}
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			return clean
+		}
+		tail = append([]string{filepath.Base(cur)}, tail...)
+		cur = parent
+	}
+}
+
+func getLongPathName(path string) (string, bool) {
+	p, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return "", false
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetLongPathName(p, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 || int(n) >= len(buf) {
+		return "", false
+	}
+	return windows.UTF16ToString(buf[:n]), true
 }
 
 func pathWithinProfile(path, profileDir string) bool {

@@ -120,3 +120,32 @@ func TestPathWithinProfile(t *testing.T) {
 		t.Fatal("profile directory itself was accepted as a file path")
 	}
 }
+
+func TestExpandShortNamesWithMissingTail(t *testing.T) {
+	long := filepath.Join(t.TempDir(), "averylongdirectoryname")
+	if err := os.Mkdir(long, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	long = expandShortNames(long)
+	p, err := windows.UTF16PtrFromString(long)
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]uint16, windows.MAX_LONG_PATH)
+	n, err := windows.GetShortPathName(p, &buf[0], uint32(len(buf)))
+	if err != nil || n == 0 {
+		t.Skipf("GetShortPathName: %v", err)
+	}
+	short := windows.UTF16ToString(buf[:n])
+	if strings.EqualFold(short, long) {
+		t.Skip("8.3 short names are disabled on this volume")
+	}
+	got := expandShortNames(filepath.Join(short, "missing", "service.json"))
+	want := filepath.Join(long, "missing", "service.json")
+	if !strings.EqualFold(got, want) {
+		t.Fatalf("expandShortNames = %q, want %q", got, want)
+	}
+	if !pathWithinProfile(got, long) {
+		t.Fatalf("%q should be within %q", got, long)
+	}
+}
